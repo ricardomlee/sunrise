@@ -2,6 +2,7 @@ mod capture;
 mod control;
 mod encoder;
 mod identity;
+mod input;
 mod media;
 mod pairing;
 mod rtsp;
@@ -220,6 +221,15 @@ async fn main() -> Result<()> {
         current_game: Arc::new(Mutex::new(0)),
         rtsp: rtsp::RtspState::new(bind_ip),
     };
+
+    #[cfg(all(target_os = "windows", feature = "input-windows"))]
+    {
+        info!("Windows SendInput keyboard and relative mouse injection enabled");
+        tokio::spawn(input::run_input_worker(
+            state.rtsp.subscribe_control_events(),
+            input::WindowsInputSink,
+        ));
+    }
 
     let http_addr = SocketAddr::new(bind_ip, http_port);
     let https_addr = SocketAddr::new(bind_ip, https_port);

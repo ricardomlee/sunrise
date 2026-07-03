@@ -56,6 +56,10 @@ impl RtspState {
     pub(crate) fn clear_control_key(&self) {
         self.control_crypto.clear_key();
     }
+
+    pub(crate) fn subscribe_control_events(&self) -> broadcast::Receiver<control::ControlEvent> {
+        self.control_crypto.subscribe()
+    }
 }
 
 impl Default for RtspState {

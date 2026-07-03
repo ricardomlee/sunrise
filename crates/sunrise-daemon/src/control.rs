@@ -17,6 +17,8 @@ use rusty_enet::{Event, Host, HostSettings};
 use tokio::{sync::broadcast, task::JoinHandle, time::interval};
 use tracing::{debug, info, trace, warn};
 
+use crate::input::{ButtonAction, InputEvent, KeyAction, MouseButton};
+
 const CONTROL_CHANNELS: usize = 2;
 const CONTROL_PEERS: usize = 8;
 const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -318,7 +320,7 @@ pub(crate) enum ControlEvent {
     StartB,
     PeriodicPing,
     Termination,
-    InputData(InputDataType),
+    Input(InputEvent),
 }
 
 fn inspect_control_packet(data: &[u8], crypto: &ControlCryptoState) {
@@ -388,21 +390,20 @@ fn control_event_from_payload(payload: &ControlPayload<'_>) -> Option<ControlEve
         ControlMessageType::StartB => Some(ControlEvent::StartB),
         ControlMessageType::PeriodicPing => Some(ControlEvent::PeriodicPing),
         ControlMessageType::Termination => Some(ControlEvent::Termination),
-        ControlMessageType::InputData => parse_input_data_header(payload.body)
+        ControlMessageType::InputData => parse_input_event(payload.body)
             .ok()
-            .map(|input| ControlEvent::InputData(input.input_type)),
+            .map(ControlEvent::Input),
         _ => None,
     }
 }
 
 fn log_control_payload(payload: &ControlPayload<'_>) {
     if payload.message_type == ControlMessageType::InputData {
-        match parse_input_data_header(payload.body) {
-            Ok(input) => {
+        match parse_input_event(payload.body) {
+            Ok(event) => {
                 debug!(
                     message_type = ?payload.message_type,
-                    input_type = ?input.input_type,
-                    message_size = input.message_size,
+                    ?event,
                     "received decrypted GameStream input payload"
                 );
             }
@@ -683,9 +684,12 @@ fn parse_input_data_header(data: &[u8]) -> Result<InputDataHeader> {
     }
 
     let message_size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
-    if message_size > data.len() {
+    if message_size
+        .checked_add(4)
+        .is_none_or(|packet_size| packet_size > data.len())
+    {
         anyhow::bail!(
-            "input payload size exceeds packet body: declared {message_size}, got {}",
+            "input payload size exceeds packet body: declared {message_size} plus header, got {}",
             data.len()
         );
     }
@@ -696,6 +700,86 @@ fn parse_input_data_header(data: &[u8]) -> Result<InputDataHeader> {
         message_size,
         input_type,
     })
+}
+
+fn parse_input_event(data: &[u8]) -> Result<InputEvent> {
+    let header = parse_input_data_header(data)?;
+    if header.message_size.checked_add(4) != Some(data.len()) {
+        anyhow::bail!(
+            "input payload size mismatch: declared {} plus header, got {}",
+            header.message_size,
+            data.len()
+        );
+    }
+
+    match header.input_type {
+        InputDataType::KeyDown | InputDataType::KeyUp => {
+            parse_keyboard_event(data, header.input_type)
+        }
+        InputDataType::MouseMoveRel => parse_relative_mouse_event(data),
+        InputDataType::MouseButtonDown | InputDataType::MouseButtonUp => {
+            parse_mouse_button_event(data, header.input_type)
+        }
+        input_type => anyhow::bail!("unsupported input packet type: {input_type:?}"),
+    }
+}
+
+fn parse_keyboard_event(data: &[u8], input_type: InputDataType) -> Result<InputEvent> {
+    if data.len() != 14 {
+        anyhow::bail!("keyboard input packet must be 14 bytes, got {}", data.len());
+    }
+
+    let action = match input_type {
+        InputDataType::KeyDown => KeyAction::Down,
+        InputDataType::KeyUp => KeyAction::Up,
+        _ => anyhow::bail!("input packet is not a keyboard event"),
+    };
+
+    Ok(InputEvent::Keyboard {
+        action,
+        flags: data[8],
+        key_code: u16::from_le_bytes([data[9], data[10]]),
+        modifiers: data[11],
+    })
+}
+
+fn parse_relative_mouse_event(data: &[u8]) -> Result<InputEvent> {
+    if data.len() != 12 {
+        anyhow::bail!(
+            "relative mouse input packet must be 12 bytes, got {}",
+            data.len()
+        );
+    }
+
+    Ok(InputEvent::MouseMoveRelative {
+        delta_x: i16::from_be_bytes([data[8], data[9]]),
+        delta_y: i16::from_be_bytes([data[10], data[11]]),
+    })
+}
+
+fn parse_mouse_button_event(data: &[u8], input_type: InputDataType) -> Result<InputEvent> {
+    if data.len() != 9 {
+        anyhow::bail!(
+            "mouse button input packet must be 9 bytes, got {}",
+            data.len()
+        );
+    }
+
+    let action = match input_type {
+        InputDataType::MouseButtonDown => ButtonAction::Down,
+        InputDataType::MouseButtonUp => ButtonAction::Up,
+        _ => anyhow::bail!("input packet is not a mouse button event"),
+    };
+    let button = match data[8] {
+        1 => MouseButton::Left,
+        2 => MouseButton::Middle,
+        3 => MouseButton::Right,
+        4 => MouseButton::X1,
+        5 => MouseButton::X2,
+        value => anyhow::bail!("unsupported mouse button {value}"),
+    };
+
+    Ok(InputEvent::MouseButton { action, button })
 }
 
 impl ControlMessageType {
@@ -876,7 +960,7 @@ mod tests {
         let payload = [
             0x06, 0x02, // INPUT_DATA
             0x08, 0x00, // body len
-            0x00, 0x00, 0x00, 0x08, // input message size, big endian
+            0x00, 0x00, 0x00, 0x04, // bytes after size field, big endian
             0x03, 0x00, 0x00, 0x00, // KEY_DOWN, little endian
         ];
 
@@ -885,8 +969,96 @@ mod tests {
 
         assert_eq!(parsed.message_type, ControlMessageType::InputData);
         assert_eq!(parsed.declared_len, 8);
-        assert_eq!(input.message_size, 8);
+        assert_eq!(input.message_size, 4);
         assert_eq!(input.input_type, InputDataType::KeyDown);
+    }
+
+    #[test]
+    fn parses_keyboard_input_event() {
+        let packet = [
+            0x00, 0x00, 0x00, 0x0a, // bytes after the size field, big endian
+            0x03, 0x00, 0x00, 0x00, // KEY_DOWN, little endian
+            0x01, // Sunshine keyboard flags
+            0x41, 0x00, // Win32 VK_A
+            0x03, // Shift + Ctrl
+            0x00, 0x00, // reserved
+        ];
+
+        assert_eq!(
+            parse_input_event(&packet).unwrap(),
+            crate::input::InputEvent::Keyboard {
+                action: crate::input::KeyAction::Down,
+                key_code: 0x41,
+                modifiers: 0x03,
+                flags: 0x01,
+            }
+        );
+    }
+
+    #[test]
+    fn parses_negative_relative_mouse_motion() {
+        let packet = [
+            0x00, 0x00, 0x00, 0x08, // bytes after the size field, big endian
+            0x07, 0x00, 0x00, 0x00, // relative mouse move, little endian
+            0xff, 0xfb, // -5, big endian
+            0x00, 0x09, // 9, big endian
+        ];
+
+        assert_eq!(
+            parse_input_event(&packet).unwrap(),
+            crate::input::InputEvent::MouseMoveRelative {
+                delta_x: -5,
+                delta_y: 9,
+            }
+        );
+    }
+
+    #[test]
+    fn parses_supported_mouse_buttons() {
+        let cases = [
+            (1, crate::input::MouseButton::Left),
+            (2, crate::input::MouseButton::Middle),
+            (3, crate::input::MouseButton::Right),
+            (4, crate::input::MouseButton::X1),
+            (5, crate::input::MouseButton::X2),
+        ];
+
+        for (button_id, button) in cases {
+            for (magic, action) in [
+                (0x08, crate::input::ButtonAction::Down),
+                (0x09, crate::input::ButtonAction::Up),
+            ] {
+                let packet = [
+                    0x00, 0x00, 0x00, 0x05, // bytes after the size field, big endian
+                    magic, 0x00, 0x00, 0x00, button_id,
+                ];
+
+                assert_eq!(
+                    parse_input_event(&packet).unwrap(),
+                    crate::input::InputEvent::MouseButton { action, button }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_keyboard_packet_with_wrong_declared_size() {
+        let packet = [
+            0x00, 0x00, 0x00, 0x09, // one byte short
+            0x03, 0x00, 0x00, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00, 0x00,
+        ];
+
+        assert!(parse_input_event(&packet).is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_mouse_button() {
+        let packet = [
+            0x00, 0x00, 0x00, 0x05, // bytes after the size field, big endian
+            0x08, 0x00, 0x00, 0x00, 0x06,
+        ];
+
+        assert!(parse_input_event(&packet).is_err());
     }
 
     #[test]
@@ -1002,6 +1174,31 @@ mod tests {
         inspect_control_packet(&packet, &crypto);
 
         assert_eq!(events.try_recv().unwrap(), ControlEvent::IdrFrameRequested);
+    }
+
+    #[test]
+    fn publishes_complete_keyboard_input_event() {
+        let bytes = [
+            0x06, 0x02, // INPUT_DATA
+            0x0e, 0x00, // body length
+            0x00, 0x00, 0x00, 0x0a, // bytes after input size field
+            0x03, 0x00, 0x00, 0x00, // KEY_DOWN
+            0x00, // flags
+            0x41, 0x00, // VK_A
+            0x00, // modifiers
+            0x00, 0x00, // reserved
+        ];
+        let payload = parse_control_payload(&bytes).unwrap();
+
+        assert_eq!(
+            control_event_from_payload(&payload),
+            Some(ControlEvent::Input(InputEvent::Keyboard {
+                action: KeyAction::Down,
+                key_code: 0x41,
+                modifiers: 0,
+                flags: 0,
+            }))
+        );
     }
 
     #[test]

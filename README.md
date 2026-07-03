@@ -266,7 +266,7 @@ This keeps the file-backed H.264 source as an explicit test source while leaving
 - RTSP video can explicitly use an FFmpeg-backed QSV live source with `SUNRISE_VIDEO_SOURCE=qsv`.
 - Native D3D11 NVENC can register captured textures directly with NVENC and uses a GPU BGRA conversion pass for HDR/10-bit desktop frames. It still needs more testing on NVIDIA headless and virtual-display hosts.
 - RTP audio is encrypted with the `/launch` RI key. The default source is still synthetic Opus silence unless `SUNRISE_AUDIO_SOURCE=wasapi` is selected with the `audio-windows` feature.
-- ENet control accepts connections, stores `/launch` `rikey`/`rikeyid`, and attempts AES-GCM control packet decryption before parsing payload headers for diagnostics. Required control replies, outbound control encryption, and input injection are not implemented.
+- ENet control accepts connections, stores `/launch` `rikey`/`rikeyid`, decrypts input packets, and injects keyboard events, relative mouse movement, and five mouse buttons through Windows `SendInput`. Absolute mouse movement, scrolling, text, touch, pen, controllers, required control replies, and outbound control encryption are not implemented. Windows UIPI can reject injection into a process running at a higher integrity level.
 - Live video capture-to-RTSP exists through native NVENC or FFmpeg-backed hardware encoders, but it is still experimental on headless, virtual-display, and multi-adapter systems. Live audio capture currently requires a 48 kHz stereo default render endpoint and still needs resampling/remixing.
 - The XML is plausible and easy to tweak, but may need field/value adjustments after testing against real Moonlight versions.
 
@@ -274,7 +274,7 @@ This keeps the file-backed H.264 source as an explicit test source while leaving
 
 1. Verify the `/launch` and RTSP skeleton against more Moonlight clients.
 2. Gate HTTPS APIs by paired client certificates.
-3. Validate the GameStream control nonce/key handling against real Moonlight packets, then add required control replies, outbound AES-GCM encryption, and Windows input injection.
+3. Validate the GameStream control nonce/key handling against more Moonlight versions, then add required control replies and outbound AES-GCM encryption.
 4. Harden live capture/NVENC across headless, virtual-display, and multi-adapter systems.
 5. Add WASAPI resampling/remixing and audio/video clock drift handling.
-6. Fill out GameStream control messages and input injection.
+6. Add absolute mouse movement, scrolling, text, touch, pen, and virtual gamepad input.

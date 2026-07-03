@@ -36,8 +36,11 @@ pub(crate) enum InputEvent {
 ```
 
 The parser validates the big-endian packet length, little-endian packet type, and exact
-minimum size for each supported packet before reading fields. Unsupported input types
-continue to be classified and logged without being injected.
+minimum size for each supported packet before reading fields. Keyboard virtual-key codes
+are little-endian, while relative mouse deltas are big-endian. The wire length excludes
+the four-byte length field itself, so a packet is valid when `declared_size + 4` equals
+the received byte count. Unsupported input types continue to be classified and logged
+without being injected.
 
 ## Input Dispatch
 

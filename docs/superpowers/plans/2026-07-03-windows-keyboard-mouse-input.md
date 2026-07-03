@@ -25,7 +25,7 @@ Add tests in `control.rs` that call the wished-for `parse_input_event()` API:
 #[test]
 fn parses_keyboard_input_event() {
     let packet = [
-        0x00, 0x00, 0x00, 0x0e,
+        0x00, 0x00, 0x00, 0x0a,
         0x03, 0x00, 0x00, 0x00,
         0x01,
         0x41, 0x00,
@@ -47,10 +47,10 @@ fn parses_keyboard_input_event() {
 #[test]
 fn parses_negative_relative_mouse_motion() {
     let packet = [
-        0x00, 0x00, 0x00, 0x0c,
+        0x00, 0x00, 0x00, 0x08,
         0x07, 0x00, 0x00, 0x00,
-        0xfb, 0xff,
-        0x09, 0x00,
+        0xff, 0xfb,
+        0x00, 0x09,
     ];
 
     assert_eq!(
@@ -127,9 +127,9 @@ In `control.rs`, replace the header-only parser with:
 ```rust
 fn parse_input_event(data: &[u8]) -> Result<input::InputEvent> {
     let header = parse_input_data_header(data)?;
-    if header.message_size != data.len() {
+    if header.message_size.checked_add(4) != Some(data.len()) {
         anyhow::bail!(
-            "input payload size mismatch: declared {}, got {}",
+            "input payload size mismatch: declared {} plus header, got {}",
             header.message_size,
             data.len()
         );
@@ -147,7 +147,8 @@ fn parse_input_event(data: &[u8]) -> Result<input::InputEvent> {
 ```
 
 Read keyboard fields from offsets 8 through 13, relative deltas from offsets 8 through 11,
-and the mouse button byte from offset 8. Require exact packet lengths of 14, 12, and 9 bytes.
+and the mouse button byte from offset 8. Require exact packet lengths of 14, 12, and 9 bytes,
+with declared sizes of 10, 8, and 5 respectively.
 
 - [ ] **Step 5: Run focused tests and verify GREEN**
 
@@ -173,7 +174,7 @@ Add table-driven tests for button IDs 1 through 5 and tests that reject:
 #[test]
 fn rejects_keyboard_packet_with_wrong_declared_size() {
     let packet = [
-        0x00, 0x00, 0x00, 0x0d,
+        0x00, 0x00, 0x00, 0x09,
         0x03, 0x00, 0x00, 0x00,
         0x00, 0x41, 0x00, 0x00, 0x00, 0x00,
     ];
@@ -183,7 +184,7 @@ fn rejects_keyboard_packet_with_wrong_declared_size() {
 #[test]
 fn rejects_unknown_mouse_button() {
     let packet = [
-        0x00, 0x00, 0x00, 0x09,
+        0x00, 0x00, 0x00, 0x05,
         0x08, 0x00, 0x00, 0x00,
         0x06,
     ];
