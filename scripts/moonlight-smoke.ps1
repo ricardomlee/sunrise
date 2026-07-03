@@ -19,7 +19,8 @@ param(
     [switch]$ResetConfig,
     [switch]$RunStream,
     [switch]$UseWasapiAudio,
-    [int]$StreamSeconds = 25
+    [int]$StreamSeconds = 25,
+    [int]$VideoStabilitySeconds = 5
 )
 
 $ErrorActionPreference = "Stop"
@@ -296,7 +297,8 @@ function Invoke-MoonlightStreamSmoke {
     param(
         [string]$StdoutPath,
         [string]$StderrPath,
-        [int]$DurationSeconds = 15
+        [int]$DurationSeconds = 15,
+        [int]$StabilitySeconds = 5
     )
 
     Remove-Item -LiteralPath $StdoutPath, $StderrPath -ErrorAction SilentlyContinue
@@ -312,6 +314,7 @@ function Invoke-MoonlightStreamSmoke {
 
     try {
         $deadline = (Get-Date).AddSeconds($DurationSeconds)
+        $decodeReachedAt = $null
         $streamLog = ""
         while ((Get-Date) -lt $deadline) {
             $streamLog = ""
@@ -322,16 +325,23 @@ function Invoke-MoonlightStreamSmoke {
                 $streamLog += Get-Content -Raw -LiteralPath $StderrPath
             }
 
-            if ($streamLog -match "Failed to decrypt audio packet") {
-                throw "Moonlight reported audio decrypt failures. See $StdoutPath and $StderrPath"
+            if ($streamLog -match "(?i)(Failed to decrypt audio packet|Video stream.*(?:failed|timed out)|Failed to decode|decoder.*failed|No video traffic|Connection terminated unexpectedly)") {
+                throw "Moonlight reported a stream failure. See $StdoutPath and $StderrPath"
             }
 
-            if ($streamLog -match "Launch response" -and
+            if ($null -eq $decodeReachedAt -and
+                $streamLog -match "Launch response" -and
                 $streamLog -match "Starting RTSP handshake" -and
                 $streamLog -match "Starting video stream" -and
                 $streamLog -match "Starting audio stream" -and
                 $streamLog -match "FFmpeg-based video decoder chosen") {
                 Write-Host "Moonlight stream smoke reached video decode."
+                $decodeReachedAt = Get-Date
+            }
+
+            if ($null -ne $decodeReachedAt -and
+                (Get-Date) -ge $decodeReachedAt.AddSeconds([Math]::Max(1, $StabilitySeconds))) {
+                Write-Host "Moonlight video stream remained stable for $StabilitySeconds seconds."
                 return
             }
 
@@ -350,8 +360,11 @@ function Invoke-MoonlightStreamSmoke {
             $streamLog += Get-Content -Raw -LiteralPath $StderrPath
         }
 
-        if ($streamLog -match "Failed to decrypt audio packet") {
-            throw "Moonlight reported audio decrypt failures. See $StdoutPath and $StderrPath"
+        if ($streamLog -match "(?i)(Failed to decrypt audio packet|Video stream.*(?:failed|timed out)|Failed to decode|decoder.*failed|No video traffic|Connection terminated unexpectedly)") {
+            throw "Moonlight reported a stream failure. See $StdoutPath and $StderrPath"
+        }
+        if ($null -ne $decodeReachedAt) {
+            throw "Moonlight exited before the video stream remained stable for $StabilitySeconds seconds. See $StdoutPath and $StderrPath"
         }
 
         throw "Moonlight stream did not reach RTSP audio/video decode within $DurationSeconds seconds. See $StdoutPath and $StderrPath"
@@ -517,7 +530,12 @@ function Test-RtpPacket {
         $payload = [System.Text.Encoding]::ASCII.GetBytes("PING")
         $udp.Send($payload, $payload.Length, $HostAddress, $Port) | Out-Null
         $remote = [System.Net.IPEndPoint]::new([System.Net.IPAddress]::Any, 0)
-        $packet = $udp.Receive([ref]$remote)
+        try {
+            $packet = $udp.Receive([ref]$remote)
+        }
+        catch {
+            throw "Timed out waiting for $Name RTP on UDP port $Port`: $($_.Exception.Message)"
+        }
         if ($packet.Length -lt $MinimumLength) {
             throw "Received short $Name RTP packet: $($packet.Length) bytes"
         }
@@ -649,9 +667,15 @@ try {
         }
 
         Invoke-MoonlightListUntilDesktop -LogPath $listLog
-        Invoke-LaunchAndRtspSmoke
         if ($RunStream) {
-            Invoke-MoonlightStreamSmoke -StdoutPath $streamStdoutLog -StderrPath $streamStderrLog -DurationSeconds $StreamSeconds
+            Invoke-MoonlightStreamSmoke `
+                -StdoutPath $streamStdoutLog `
+                -StderrPath $streamStderrLog `
+                -DurationSeconds $StreamSeconds `
+                -StabilitySeconds $VideoStabilitySeconds
+        }
+        else {
+            Invoke-LaunchAndRtspSmoke
         }
     }
     finally {
