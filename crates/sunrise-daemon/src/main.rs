@@ -194,6 +194,38 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
+    if let Command::VideoRtpInspect(options) = command {
+        let report = media::inspect_video_rtp_dump(&options.dump_dir)
+            .with_context(|| format!("failed to inspect {}", options.dump_dir.display()))?;
+        println!(
+            "video RTP inspect: packets={} frames={} complete_frames={} sequence_gaps={} failures={}",
+            report.packet_count,
+            report.frame_count,
+            report.complete_frame_count,
+            report.sequence_gaps,
+            report.failures.len()
+        );
+        println!(
+            "video RTP frames: first={:?} last={:?}",
+            report.first_frame_index, report.last_frame_index
+        );
+        for failure in &report.failures {
+            println!("failure={failure}");
+        }
+        if options.require_complete_frame && report.complete_frame_count == 0 {
+            return Err(anyhow!(
+                "video RTP inspect did not find any complete frames in {}",
+                options.dump_dir.display()
+            ));
+        }
+        if !report.failures.is_empty() {
+            return Err(anyhow!(
+                "video RTP inspect encountered {} packet failure(s)",
+                report.failures.len()
+            ));
+        }
+        return Ok(());
+    }
     let Command::Serve { config_path } = command else {
         unreachable!("non-daemon command returns before daemon startup");
     };
@@ -318,11 +350,17 @@ enum Command {
     NativeNvencSmoke(encoder::NativeNvencSmokeOptions),
     AudioSmoke(media::AudioSmokeOptions),
     ControlReplay(ControlReplayOptions),
+    VideoRtpInspect(VideoRtpInspectOptions),
 }
 
 struct ControlReplayOptions {
     dump_dir: PathBuf,
     require_input: bool,
+}
+
+struct VideoRtpInspectOptions {
+    dump_dir: PathBuf,
+    require_complete_frame: bool,
 }
 
 fn parse_command() -> Result<Command> {
@@ -381,6 +419,10 @@ fn parse_command() -> Result<Command> {
         Some("control-replay") => {
             args.next();
             parse_control_replay(args).map(Command::ControlReplay)
+        }
+        Some("video-rtp-inspect") => {
+            args.next();
+            parse_video_rtp_inspect(args).map(Command::VideoRtpInspect)
         }
         _ => Err(anyhow!(usage())),
     }
@@ -695,8 +737,35 @@ where
     })
 }
 
+fn parse_video_rtp_inspect<I>(args: I) -> Result<VideoRtpInspectOptions>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut dump_dir = PathBuf::from("target/video-rtp-dumps/latest");
+    let mut require_complete_frame = false;
+    let mut args = args.into_iter();
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--dump-dir" => {
+                let Some(value) = args.next() else {
+                    return Err(anyhow!("missing value after --dump-dir"));
+                };
+                dump_dir = PathBuf::from(value);
+            }
+            "--require-complete-frame" => require_complete_frame = true,
+            _ => return Err(anyhow!(usage())),
+        }
+    }
+
+    Ok(VideoRtpInspectOptions {
+        dump_dir,
+        require_complete_frame,
+    })
+}
+
 fn usage() -> &'static str {
-    "usage: cargo run -p sunrise-daemon -- [--config path/to/sunrise.toml]\n       cargo run -p sunrise-daemon -- control-replay [--dump-dir target/control-dumps/latest] [--require-input]\n       cargo run -p sunrise-daemon --features audio-windows -- audio-smoke [--packets 50]\n       cargo run -p sunrise-daemon --features capture-windows -- capture-list\n       cargo run -p sunrise-daemon --features capture-windows -- capture-smoke [--monitor 1] [--output target/capture-smoke/frame.bmp] [--timeout-ms 33]\n       cargo run -p sunrise-daemon --features capture-windows -- wgc-smoke [--monitor 1] [--output target/capture-smoke/frame.bmp] [--timeout-ms 1000]\n       cargo run -p sunrise-daemon --features capture-windows -- capture-loop [--monitor 1] [--frames 120] [--timeout-ms 33]\n       cargo run -p sunrise-daemon --features capture-windows -- encode-smoke [--monitor 1] [--frames 120] [--fps 30] [--encoder auto|h264_nvenc|h264_qsv|libx264] [--ffmpeg ffmpeg.exe] [--output target/capture-smoke/capture.h264]\n       cargo run -p sunrise-daemon --features capture-windows -- qsv-smoke [--monitor 1] [--frames 120] [--fps 30] [--ffmpeg ffmpeg.exe] [--output target/capture-smoke/qsv.h264]\n       cargo run -p sunrise-daemon --features native-nvenc -- native-nvenc-smoke [--monitor 1] [--frames 120] [--fps 30] [--output target/capture-smoke/native-nvenc.h264]"
+    "usage: cargo run -p sunrise-daemon -- [--config path/to/sunrise.toml]\n       cargo run -p sunrise-daemon -- control-replay [--dump-dir target/control-dumps/latest] [--require-input]\n       cargo run -p sunrise-daemon -- video-rtp-inspect [--dump-dir target/video-rtp-dumps/latest] [--require-complete-frame]\n       cargo run -p sunrise-daemon --features audio-windows -- audio-smoke [--packets 50]\n       cargo run -p sunrise-daemon --features capture-windows -- capture-list\n       cargo run -p sunrise-daemon --features capture-windows -- capture-smoke [--monitor 1] [--output target/capture-smoke/frame.bmp] [--timeout-ms 33]\n       cargo run -p sunrise-daemon --features capture-windows -- wgc-smoke [--monitor 1] [--output target/capture-smoke/frame.bmp] [--timeout-ms 1000]\n       cargo run -p sunrise-daemon --features capture-windows -- capture-loop [--monitor 1] [--frames 120] [--timeout-ms 33]\n       cargo run -p sunrise-daemon --features capture-windows -- encode-smoke [--monitor 1] [--frames 120] [--fps 30] [--encoder auto|h264_nvenc|h264_qsv|libx264] [--ffmpeg ffmpeg.exe] [--output target/capture-smoke/capture.h264]\n       cargo run -p sunrise-daemon --features capture-windows -- qsv-smoke [--monitor 1] [--frames 120] [--fps 30] [--ffmpeg ffmpeg.exe] [--output target/capture-smoke/qsv.h264]\n       cargo run -p sunrise-daemon --features native-nvenc -- native-nvenc-smoke [--monitor 1] [--frames 120] [--fps 30] [--output target/capture-smoke/native-nvenc.h264]"
 }
 
 async fn serve_http(addr: SocketAddr, state: AppState) -> Result<()> {
@@ -838,5 +907,21 @@ mod tests {
             std::path::PathBuf::from("target/control-dumps/latest")
         );
         assert!(options.require_input);
+    }
+
+    #[test]
+    fn parses_video_rtp_inspect_options() {
+        let options = super::parse_video_rtp_inspect([
+            "--dump-dir".to_string(),
+            "target/video-rtp-dumps/latest".to_string(),
+            "--require-complete-frame".to_string(),
+        ])
+        .expect("video-rtp-inspect args should parse");
+
+        assert_eq!(
+            options.dump_dir,
+            std::path::PathBuf::from("target/video-rtp-dumps/latest")
+        );
+        assert!(options.require_complete_frame);
     }
 }

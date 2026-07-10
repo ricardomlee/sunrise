@@ -1,8 +1,10 @@
 use std::{
     collections::HashMap,
-    env,
+    env, fs,
     net::{IpAddr, SocketAddr},
+    path::PathBuf,
     sync::Arc,
+    sync::atomic::{AtomicU32, Ordering},
     time::Duration,
 };
 
@@ -32,6 +34,7 @@ const MAX_RTSP_REQUEST_BYTES: usize = 1024 * 1024;
 const VIDEO_PORT: u16 = 47998;
 const AUDIO_PORT: u16 = 48000;
 const CONTROL_PORT: u16 = 47999;
+const VIDEO_RTP_DUMP_DIR_ENV: &str = "SUNRISE_VIDEO_RTP_DUMP_DIR";
 
 #[derive(Clone)]
 pub struct RtspState {
@@ -446,6 +449,7 @@ async fn stream_video_rtp(
     let client = wait_for_udp_ping(&socket, "video").await?;
     let mut source = video_source_from_env()?;
     let mut packetizer = VideoPacketizer::new();
+    let dump = VideoRtpDump::from_env();
     let mut ticker = interval(source.frame_interval());
 
     info!(
@@ -464,6 +468,11 @@ async fn stream_video_rtp(
         }
         let frame = source.next_frame()?;
         for packet in packetizer.packetize(&frame) {
+            if let Some(dump) = &dump
+                && let Err(err) = dump.write_packet(&packet)
+            {
+                warn!(error = %err, "failed to write video RTP packet dump");
+            }
             socket
                 .send_to(&packet, client)
                 .await
@@ -491,6 +500,42 @@ fn drain_video_control_events(rx: &mut broadcast::Receiver<control::ControlEvent
 
 fn trace_video_control_event(event: control::ControlEvent) {
     debug!(?event, "received non-video-control GameStream event");
+}
+
+#[derive(Clone)]
+struct VideoRtpDump {
+    dir: PathBuf,
+    next_index: Arc<AtomicU32>,
+}
+
+impl VideoRtpDump {
+    fn from_env() -> Option<Self> {
+        let value = env::var(VIDEO_RTP_DUMP_DIR_ENV).ok()?;
+        let value = value.trim();
+        if value.is_empty() {
+            return None;
+        }
+        let dir = PathBuf::from(value);
+        if let Err(err) = fs::create_dir_all(&dir) {
+            warn!(
+                path = %dir.display(),
+                error = %err,
+                "failed to create video RTP dump directory"
+            );
+            return None;
+        }
+        info!(path = %dir.display(), "video RTP packet dumps enabled");
+        Some(Self {
+            dir,
+            next_index: Arc::new(AtomicU32::new(0)),
+        })
+    }
+
+    fn write_packet(&self, packet: &[u8]) -> Result<()> {
+        let index = self.next_index.fetch_add(1, Ordering::Relaxed);
+        let path = self.dir.join(format!("video-{index:06}.rtp"));
+        fs::write(&path, packet).with_context(|| format!("failed to write {}", path.display()))
+    }
 }
 
 fn video_source_from_env() -> Result<Box<dyn VideoSource>> {

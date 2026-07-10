@@ -22,6 +22,9 @@ param(
     [string]$ControlDumpDir = "",
     [switch]$ReplayControlDump,
     [switch]$RequireControlInput,
+    [string]$VideoRtpDumpDir = "",
+    [switch]$InspectVideoRtpDump,
+    [switch]$RequireVideoRtp,
     [int]$StreamSeconds = 25,
     [int]$VideoStabilitySeconds = 5
 )
@@ -578,11 +581,17 @@ $h264Source = Join-Path $logDir "testsrc.h264"
 if (($ReplayControlDump -or $RequireControlInput) -and [string]::IsNullOrWhiteSpace($ControlDumpDir)) {
     $ControlDumpDir = Join-Path $logDir "control-dump"
 }
+if (($InspectVideoRtpDump -or $RequireVideoRtp) -and [string]::IsNullOrWhiteSpace($VideoRtpDumpDir)) {
+    $VideoRtpDumpDir = Join-Path $logDir "video-rtp-dump"
+}
 
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 Remove-Item -LiteralPath $daemonLog, $pairLog, $listLog, $streamStdoutLog, $streamStderrLog -ErrorAction SilentlyContinue
 if ($ReplayControlDump -or $RequireControlInput) {
     Remove-Item -LiteralPath $ControlDumpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+if ($InspectVideoRtpDump -or $RequireVideoRtp) {
+    Remove-Item -LiteralPath $VideoRtpDumpDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 if ($ResetConfig) {
     Remove-Item -LiteralPath $ConfigPath -ErrorAction SilentlyContinue
@@ -628,7 +637,8 @@ $daemonJob = Start-Job -ScriptBlock {
         $CaptureBackend,
         $CaptureMonitor,
         $VideoFps,
-        $ControlDumpDir
+        $ControlDumpDir,
+        $VideoRtpDumpDir
     )
     $env:SUNRISE_PAIRING_PIN = $Pin
     $env:SUNRISE_BIND_IP = $HostAddress
@@ -636,6 +646,9 @@ $daemonJob = Start-Job -ScriptBlock {
     $env:SUNRISE_VIDEO_FPS = [string]$VideoFps
     if (![string]::IsNullOrWhiteSpace($ControlDumpDir)) {
         $env:SUNRISE_CONTROL_DUMP_DIR = $ControlDumpDir
+    }
+    if (![string]::IsNullOrWhiteSpace($VideoRtpDumpDir)) {
+        $env:SUNRISE_VIDEO_RTP_DUMP_DIR = $VideoRtpDumpDir
     }
     if ([string]::IsNullOrWhiteSpace($env:RUST_LOG)) {
         $env:RUST_LOG = "info"
@@ -667,7 +680,8 @@ $daemonJob = Start-Job -ScriptBlock {
     $CaptureBackend,
     $CaptureMonitor,
     $VideoFps,
-    $ControlDumpDir
+    $ControlDumpDir,
+    $VideoRtpDumpDir
 
 try {
     Wait-Port -HostName "127.0.0.1" -Port 47989
@@ -717,5 +731,16 @@ if ($ReplayControlDump -or $RequireControlInput) {
     & $DaemonPath @replayArgs
     if ($LASTEXITCODE -ne 0) {
         throw "control dump replay failed for $ControlDumpDir"
+    }
+}
+
+if ($InspectVideoRtpDump -or $RequireVideoRtp) {
+    $inspectArgs = @("video-rtp-inspect", "--dump-dir", $VideoRtpDumpDir)
+    if ($RequireVideoRtp) {
+        $inspectArgs += "--require-complete-frame"
+    }
+    & $DaemonPath @inspectArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "video RTP dump inspect failed for $VideoRtpDumpDir"
     }
 }

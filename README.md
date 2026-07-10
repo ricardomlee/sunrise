@@ -98,6 +98,24 @@ You can also replay an existing dump directly:
 cargo run -p sunrise-daemon -- control-replay --dump-dir target\moonlight-smoke\control-dump --require-input
 ```
 
+To capture and inspect the outgoing video RTP packets from the same real Moonlight stream:
+
+```powershell
+.\scripts\moonlight-smoke.ps1 -ResetConfig -RunStream -InspectVideoRtpDump
+```
+
+The inspect step writes packets under `target\moonlight-smoke\video-rtp-dump`, parses the RTP and NV video headers, and prints a summary such as `video RTP inspect: packets=239 frames=239 complete_frames=239 sequence_gaps=0 failures=0`. To make the smoke fail unless at least one complete video frame was sent:
+
+```powershell
+.\scripts\moonlight-smoke.ps1 -ResetConfig -RunStream -InspectVideoRtpDump -RequireVideoRtp
+```
+
+You can also inspect an existing video RTP dump directly:
+
+```powershell
+cargo run -p sunrise-daemon -- video-rtp-inspect --dump-dir target\moonlight-smoke\video-rtp-dump --require-complete-frame
+```
+
 To run the same stream smoke with Windows WASAPI loopback audio instead of synthetic Opus silence:
 
 ```powershell

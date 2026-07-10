@@ -1,4 +1,9 @@
-use std::{env, fs, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env, fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use aes::{
     Aes128,
@@ -164,6 +169,170 @@ impl VideoPacketizer {
             frame.timestamp_90khz,
         )
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VideoRtpDumpReport {
+    pub(crate) packet_count: usize,
+    pub(crate) frame_count: usize,
+    pub(crate) complete_frame_count: usize,
+    pub(crate) sequence_gaps: usize,
+    pub(crate) first_frame_index: Option<u32>,
+    pub(crate) last_frame_index: Option<u32>,
+    pub(crate) failures: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VideoRtpPacketInfo {
+    pub(crate) sequence: u16,
+    pub(crate) timestamp: u32,
+    pub(crate) stream_packet_index: u32,
+    pub(crate) frame_index: u32,
+    pub(crate) packet_in_frame: u16,
+    pub(crate) data_packet_count: u16,
+    pub(crate) first: bool,
+    pub(crate) last: bool,
+    pub(crate) has_magic: bool,
+    pub(crate) payload_len: usize,
+}
+
+pub(crate) fn inspect_video_rtp_dump(dir: impl AsRef<Path>) -> Result<VideoRtpDumpReport> {
+    let dir = dir.as_ref();
+    let mut packet_paths = video_rtp_dump_packet_paths(dir)?;
+    packet_paths.sort();
+
+    let mut report = VideoRtpDumpReport::default();
+    let mut frames: BTreeMap<u32, VideoRtpFrameStats> = BTreeMap::new();
+    let mut previous_sequence: Option<u16> = None;
+
+    for path in packet_paths {
+        report.packet_count += 1;
+        let packet_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+        match fs::read(&path)
+            .with_context(|| format!("failed to read video RTP packet {}", path.display()))
+            .and_then(|packet| inspect_video_rtp_packet(&packet))
+        {
+            Ok(info) => {
+                if let Some(previous) = previous_sequence
+                    && previous.wrapping_add(1) != info.sequence
+                {
+                    report.sequence_gaps += 1;
+                }
+                previous_sequence = Some(info.sequence);
+                report.first_frame_index = report.first_frame_index.or(Some(info.frame_index));
+                report.last_frame_index = Some(info.frame_index);
+                frames
+                    .entry(info.frame_index)
+                    .or_default()
+                    .push_packet(&info);
+            }
+            Err(err) => report.failures.push(format!("{packet_name}: {err:#}")),
+        }
+    }
+
+    report.frame_count = frames.len();
+    report.complete_frame_count = frames.values().filter(|frame| frame.is_complete()).count();
+    Ok(report)
+}
+
+pub(crate) fn inspect_video_rtp_packet(packet: &[u8]) -> Result<VideoRtpPacketInfo> {
+    if packet.len() < RTP_VIDEO_HEADER_LEN {
+        anyhow::bail!(
+            "video RTP packet is too short: got {}, expected at least {RTP_VIDEO_HEADER_LEN}",
+            packet.len()
+        );
+    }
+    if packet[0] != 0x90 {
+        anyhow::bail!(
+            "video RTP packet first byte was {:#04x}, expected 0x90",
+            packet[0]
+        );
+    }
+    if packet[1] & 0x7f != RTP_VIDEO_PAYLOAD_TYPE {
+        anyhow::bail!(
+            "video RTP payload type was {}, expected {RTP_VIDEO_PAYLOAD_TYPE}",
+            packet[1] & 0x7f
+        );
+    }
+    let ssrc = u32::from_be_bytes([packet[8], packet[9], packet[10], packet[11]]);
+    if ssrc != VIDEO_SSRC {
+        anyhow::bail!("video RTP SSRC was {ssrc:#010x}, expected {VIDEO_SSRC:#010x}");
+    }
+
+    let flags = packet[24];
+    let first = flags & 0x04 != 0;
+    let last = flags & 0x02 != 0;
+    let fec = u32::from_le_bytes([packet[28], packet[29], packet[30], packet[31]]);
+    let packet_in_frame = ((fec >> 12) & 0x03ff) as u16;
+    let data_packet_count = (fec >> 22) as u16;
+    let has_magic = first
+        && packet.len() >= RTP_VIDEO_HEADER_LEN + VIDEO_MAGIC.len()
+        && &packet[RTP_VIDEO_HEADER_LEN..RTP_VIDEO_HEADER_LEN + VIDEO_MAGIC.len()] == VIDEO_MAGIC;
+    if first && !has_magic {
+        anyhow::bail!("first video RTP packet is missing NVIDIA video magic");
+    }
+
+    Ok(VideoRtpPacketInfo {
+        sequence: u16::from_be_bytes([packet[2], packet[3]]),
+        timestamp: u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]),
+        stream_packet_index: u32::from_le_bytes([packet[16], packet[17], packet[18], packet[19]])
+            >> 8,
+        frame_index: u32::from_le_bytes([packet[20], packet[21], packet[22], packet[23]]),
+        packet_in_frame,
+        data_packet_count,
+        first,
+        last,
+        has_magic,
+        payload_len: packet.len() - RTP_VIDEO_HEADER_LEN - usize::from(first) * VIDEO_MAGIC.len(),
+    })
+}
+
+#[derive(Default)]
+struct VideoRtpFrameStats {
+    data_packet_count: Option<u16>,
+    packets: BTreeSet<u16>,
+    has_first: bool,
+    has_last: bool,
+}
+
+impl VideoRtpFrameStats {
+    fn push_packet(&mut self, packet: &VideoRtpPacketInfo) {
+        self.data_packet_count = Some(packet.data_packet_count);
+        self.packets.insert(packet.packet_in_frame);
+        self.has_first |= packet.first;
+        self.has_last |= packet.last;
+    }
+
+    fn is_complete(&self) -> bool {
+        let Some(expected) = self.data_packet_count else {
+            return false;
+        };
+        self.has_first
+            && self.has_last
+            && self.packets.len() == usize::from(expected)
+            && self.packets.iter().copied().eq(0..expected)
+    }
+}
+
+fn video_rtp_dump_packet_paths(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(dir)
+        .with_context(|| format!("failed to read video RTP dump {}", dir.display()))?
+    {
+        let entry = entry.with_context(|| format!("failed to read entry in {}", dir.display()))?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.starts_with("video-") && name.ends_with(".rtp") {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
 }
 
 pub(crate) struct EncodedAudioPacket {
@@ -1147,6 +1316,61 @@ mod tests {
         assert_eq!(&packets[0][28..32], &video_fec_info(0, 3).to_le_bytes());
         assert_eq!(&packets[1][28..32], &video_fec_info(1, 3).to_le_bytes());
         assert_eq!(&packets[2][28..32], &video_fec_info(2, 3).to_le_bytes());
+    }
+
+    #[test]
+    fn inspects_video_rtp_packet_metadata() {
+        let mut packetizer = VideoPacketizer::new();
+        let packets = packetizer.packetize(&EncodedVideoFrame {
+            data: vec![0, 0, 0, 1, 0x65, 1, 2, 3],
+            frame_index: 7,
+            timestamp_90khz: 1234,
+        });
+
+        let info = inspect_video_rtp_packet(&packets[0]).unwrap();
+
+        assert_eq!(info.sequence, 1);
+        assert_eq!(info.timestamp, 1234);
+        assert_eq!(info.stream_packet_index, 0);
+        assert_eq!(info.frame_index, 7);
+        assert_eq!(info.packet_in_frame, 0);
+        assert_eq!(info.data_packet_count, 1);
+        assert!(info.first);
+        assert!(info.last);
+        assert!(info.has_magic);
+        assert_eq!(info.payload_len, 8);
+    }
+
+    #[test]
+    fn inspects_video_rtp_dump_for_complete_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut packetizer = VideoPacketizer::new();
+        let first_frame = packetizer.packetize(&EncodedVideoFrame {
+            data: vec![0x65; 3000],
+            frame_index: 1,
+            timestamp_90khz: 3000,
+        });
+        let second_frame = packetizer.packetize(&EncodedVideoFrame {
+            data: vec![0, 0, 0, 1, 0x41, 1],
+            frame_index: 2,
+            timestamp_90khz: 6000,
+        });
+
+        let mut index = 0;
+        for packet in first_frame.iter().chain(second_frame.iter()) {
+            std::fs::write(dir.path().join(format!("video-{index:06}.rtp")), packet).unwrap();
+            index += 1;
+        }
+
+        let report = inspect_video_rtp_dump(dir.path()).unwrap();
+
+        assert_eq!(report.packet_count, 4);
+        assert_eq!(report.frame_count, 2);
+        assert_eq!(report.complete_frame_count, 2);
+        assert_eq!(report.sequence_gaps, 0);
+        assert_eq!(report.first_frame_index, Some(1));
+        assert_eq!(report.last_frame_index, Some(2));
+        assert!(report.failures.is_empty());
     }
 
     #[test]
