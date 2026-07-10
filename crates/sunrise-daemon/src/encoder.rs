@@ -25,6 +25,9 @@ pub(crate) struct EncodeSmokeReport {
     pub(crate) elapsed: Duration,
     pub(crate) bytes_written: u64,
     pub(crate) nal_units: usize,
+    pub(crate) h264_frames: usize,
+    pub(crate) idr_frames: usize,
+    pub(crate) parameter_sets_available_by_first_idr: bool,
     pub(crate) source_format: String,
 }
 
@@ -45,6 +48,9 @@ pub(crate) struct NativeNvencSmokeReport {
     pub(crate) elapsed: Duration,
     pub(crate) bytes_written: u64,
     pub(crate) nal_units: usize,
+    pub(crate) h264_frames: usize,
+    pub(crate) idr_frames: usize,
+    pub(crate) parameter_sets_available_by_first_idr: bool,
     pub(crate) source_format: String,
 }
 
@@ -145,9 +151,11 @@ mod ffmpeg_impl {
     use tracing::{info, warn};
 
     use crate::capture::WindowsCaptureSource;
-    use crate::media::{EncodedVideoFrame, VideoSource, split_annex_b_access_units};
+    use crate::media::{
+        EncodedVideoFrame, VideoSource, inspect_h264_annex_b, split_annex_b_access_units,
+    };
 
-    use super::{EncodeSmokeOptions, EncodeSmokeReport, h264_nal_unit_count};
+    use super::{EncodeSmokeOptions, EncodeSmokeReport};
 
     pub(crate) fn hardware_video_source_from_env(
         encoder: &'static str,
@@ -287,9 +295,9 @@ mod ffmpeg_impl {
                 options.output_path.display()
             )
         })?;
-        let nal_units = h264_nal_unit_count(&encoded);
-        if nal_units == 0 {
-            bail!("encoded H.264 output contained no Annex B NAL start codes");
+        let h264 = inspect_h264_annex_b(&encoded);
+        if !h264.failures.is_empty() {
+            bail!("{}", h264.failures.join("; "));
         }
         let bytes_written = encoded.len() as u64;
 
@@ -301,7 +309,10 @@ mod ffmpeg_impl {
             frames = frame_count,
             elapsed_ms = elapsed.as_millis(),
             bytes_written,
-            nal_units,
+            nal_units = h264.nal_unit_count,
+            h264_frames = h264.frame_count,
+            idr_frames = h264.idr_frame_count,
+            parameter_sets_available_by_first_idr = h264.parameter_sets_available_by_first_idr,
             "H.264 encode smoke completed"
         );
 
@@ -313,7 +324,10 @@ mod ffmpeg_impl {
             frames: frame_count,
             elapsed,
             bytes_written,
-            nal_units,
+            nal_units: h264.nal_unit_count,
+            h264_frames: h264.frame_count,
+            idr_frames: h264.idr_frame_count,
+            parameter_sets_available_by_first_idr: h264.parameter_sets_available_by_first_idr,
             source_format,
         })
     }
@@ -764,10 +778,10 @@ mod native_nvenc_impl {
 
     use crate::{
         capture::CaptureSourceOptions,
-        media::{EncodedVideoFrame, VideoSource},
+        media::{EncodedVideoFrame, VideoSource, inspect_h264_annex_b},
     };
 
-    use super::{NativeNvencSmokeOptions, NativeNvencSmokeReport, h264_nal_unit_count};
+    use super::{NativeNvencSmokeOptions, NativeNvencSmokeReport};
 
     pub(crate) fn native_nvenc_video_source_from_env() -> Result<Box<dyn VideoSource>> {
         let fps = std::env::var("SUNRISE_VIDEO_FPS")
@@ -894,9 +908,9 @@ mod native_nvenc_impl {
                 options.output_path.display()
             )
         })?;
-        let nal_units = h264_nal_unit_count(&encoded);
-        if nal_units == 0 {
-            bail!("native NVENC output contained no Annex B NAL start codes");
+        let h264 = inspect_h264_annex_b(&encoded);
+        if !h264.failures.is_empty() {
+            bail!("{}", h264.failures.join("; "));
         }
         let bytes_written = encoded.len() as u64;
 
@@ -907,7 +921,10 @@ mod native_nvenc_impl {
             frames = frame_count,
             elapsed_ms = elapsed.as_millis(),
             bytes_written,
-            nal_units,
+            nal_units = h264.nal_unit_count,
+            h264_frames = h264.frame_count,
+            idr_frames = h264.idr_frame_count,
+            parameter_sets_available_by_first_idr = h264.parameter_sets_available_by_first_idr,
             reused_frames,
             "native D3D11 zero-copy NVENC smoke completed"
         );
@@ -919,7 +936,10 @@ mod native_nvenc_impl {
             frames: frame_count,
             elapsed,
             bytes_written,
-            nal_units,
+            nal_units: h264.nal_unit_count,
+            h264_frames: h264.frame_count,
+            idr_frames: h264.idr_frame_count,
+            parameter_sets_available_by_first_idr: h264.parameter_sets_available_by_first_idr,
             source_format,
         })
     }
@@ -1862,56 +1882,5 @@ float4 ps_main(VsOut input) : SV_Target {
         fn reuses_last_frame_when_dxgi_times_out() {
             assert!(should_reuse_last_frame(&DxgiDuplicationError::Timeout));
         }
-    }
-}
-
-#[cfg(any(test, all(target_os = "windows", feature = "capture-windows")))]
-fn h264_nal_unit_count(data: &[u8]) -> usize {
-    annex_b_start_codes(data).count()
-}
-
-#[cfg(any(test, all(target_os = "windows", feature = "capture-windows")))]
-fn annex_b_start_codes(data: &[u8]) -> impl Iterator<Item = usize> + '_ {
-    AnnexBStartCodes { data, index: 0 }
-}
-
-#[cfg(any(test, all(target_os = "windows", feature = "capture-windows")))]
-struct AnnexBStartCodes<'a> {
-    data: &'a [u8],
-    index: usize,
-}
-
-#[cfg(any(test, all(target_os = "windows", feature = "capture-windows")))]
-impl Iterator for AnnexBStartCodes<'_> {
-    type Item = usize;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        while self.index + 3 <= self.data.len() {
-            let index = self.index;
-            if self.data[index..].starts_with(&[0, 0, 0, 1]) {
-                self.index += 4;
-                return Some(index);
-            }
-            if self.data[index..].starts_with(&[0, 0, 1]) {
-                self.index += 3;
-                return Some(index);
-            }
-            self.index += 1;
-        }
-        None
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn counts_annex_b_nal_units() {
-        assert_eq!(
-            h264_nal_unit_count(&[0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2]),
-            2
-        );
-        assert_eq!(h264_nal_unit_count(&[1, 2, 3]), 0);
     }
 }

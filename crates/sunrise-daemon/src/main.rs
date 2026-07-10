@@ -113,6 +113,9 @@ async fn main() -> Result<()> {
             fps,
             bytes_written = report.bytes_written,
             nal_units = report.nal_units,
+            h264_frames = report.h264_frames,
+            idr_frames = report.idr_frames,
+            parameter_sets_available_by_first_idr = report.parameter_sets_available_by_first_idr,
             source_format = %report.source_format,
             "H.264 encode smoke completed"
         );
@@ -131,6 +134,9 @@ async fn main() -> Result<()> {
             fps,
             bytes_written = report.bytes_written,
             nal_units = report.nal_units,
+            h264_frames = report.h264_frames,
+            idr_frames = report.idr_frames,
+            parameter_sets_available_by_first_idr = report.parameter_sets_available_by_first_idr,
             source_format = %report.source_format,
             "QSV H.264 encode smoke completed"
         );
@@ -148,6 +154,9 @@ async fn main() -> Result<()> {
             fps,
             bytes_written = report.bytes_written,
             nal_units = report.nal_units,
+            h264_frames = report.h264_frames,
+            idr_frames = report.idr_frames,
+            parameter_sets_available_by_first_idr = report.parameter_sets_available_by_first_idr,
             source_format = %report.source_format,
             "native D3D11 zero-copy NVENC smoke completed"
         );
@@ -221,6 +230,59 @@ async fn main() -> Result<()> {
         if !report.failures.is_empty() {
             return Err(anyhow!(
                 "video RTP inspect encountered {} packet failure(s)",
+                report.failures.len()
+            ));
+        }
+        return Ok(());
+    }
+    if let Command::H264Inspect(options) = command {
+        let report = media::inspect_h264_annex_b_file(&options.input_path)
+            .with_context(|| format!("failed to inspect {}", options.input_path.display()))?;
+        println!(
+            "H.264 inspect: bytes={} frames={} nal_units={} idr_frames={} frames_with_sps={} frames_with_pps={} parameter_sets_by_first_idr={} failures={}",
+            report.bytes,
+            report.frame_count,
+            report.nal_unit_count,
+            report.idr_frame_count,
+            report.frames_with_sps,
+            report.frames_with_pps,
+            report.parameter_sets_available_by_first_idr,
+            report.failures.len()
+        );
+        println!("H.264 first IDR frame: {:?}", report.first_idr_frame_index);
+        for frame in report.frames.iter().take(8) {
+            println!(
+                "frame[{}]: bytes={} nal_types={:?} picture={} idr={} sps={} pps={}",
+                frame.frame_index,
+                frame.byte_len,
+                frame.nal_unit_types,
+                frame.has_picture,
+                frame.has_idr,
+                frame.has_sps,
+                frame.has_pps
+            );
+        }
+        if report.frames.len() > 8 {
+            println!("... {} more frame(s)", report.frames.len() - 8);
+        }
+        for failure in &report.failures {
+            println!("failure={failure}");
+        }
+        if options.require_idr && report.idr_frame_count == 0 {
+            return Err(anyhow!(
+                "H.264 inspect did not find any IDR frames in {}",
+                options.input_path.display()
+            ));
+        }
+        if options.require_parameter_sets && !report.parameter_sets_available_by_first_idr {
+            return Err(anyhow!(
+                "H.264 inspect did not find SPS/PPS available by the first IDR frame in {}",
+                options.input_path.display()
+            ));
+        }
+        if !report.failures.is_empty() {
+            return Err(anyhow!(
+                "H.264 inspect encountered {} failure(s)",
                 report.failures.len()
             ));
         }
@@ -351,6 +413,7 @@ enum Command {
     AudioSmoke(media::AudioSmokeOptions),
     ControlReplay(ControlReplayOptions),
     VideoRtpInspect(VideoRtpInspectOptions),
+    H264Inspect(H264InspectOptions),
 }
 
 struct ControlReplayOptions {
@@ -361,6 +424,12 @@ struct ControlReplayOptions {
 struct VideoRtpInspectOptions {
     dump_dir: PathBuf,
     require_complete_frame: bool,
+}
+
+struct H264InspectOptions {
+    input_path: PathBuf,
+    require_idr: bool,
+    require_parameter_sets: bool,
 }
 
 fn parse_command() -> Result<Command> {
@@ -423,6 +492,10 @@ fn parse_command() -> Result<Command> {
         Some("video-rtp-inspect") => {
             args.next();
             parse_video_rtp_inspect(args).map(Command::VideoRtpInspect)
+        }
+        Some("h264-inspect") => {
+            args.next();
+            parse_h264_inspect(args).map(Command::H264Inspect)
         }
         _ => Err(anyhow!(usage())),
     }
@@ -764,8 +837,38 @@ where
     })
 }
 
+fn parse_h264_inspect<I>(args: I) -> Result<H264InspectOptions>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut input_path = None;
+    let mut require_idr = false;
+    let mut require_parameter_sets = false;
+    let mut args = args.into_iter();
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--input" => {
+                let Some(value) = args.next() else {
+                    return Err(anyhow!("missing value after --input"));
+                };
+                input_path = Some(PathBuf::from(value));
+            }
+            "--require-idr" => require_idr = true,
+            "--require-parameter-sets" => require_parameter_sets = true,
+            _ => return Err(anyhow!(usage())),
+        }
+    }
+
+    Ok(H264InspectOptions {
+        input_path: input_path.context("missing required --input path")?,
+        require_idr,
+        require_parameter_sets,
+    })
+}
+
 fn usage() -> &'static str {
-    "usage: cargo run -p sunrise-daemon -- [--config path/to/sunrise.toml]\n       cargo run -p sunrise-daemon -- control-replay [--dump-dir target/control-dumps/latest] [--require-input]\n       cargo run -p sunrise-daemon -- video-rtp-inspect [--dump-dir target/video-rtp-dumps/latest] [--require-complete-frame]\n       cargo run -p sunrise-daemon --features audio-windows -- audio-smoke [--packets 50]\n       cargo run -p sunrise-daemon --features capture-windows -- capture-list\n       cargo run -p sunrise-daemon --features capture-windows -- capture-smoke [--monitor 1] [--output target/capture-smoke/frame.bmp] [--timeout-ms 33]\n       cargo run -p sunrise-daemon --features capture-windows -- wgc-smoke [--monitor 1] [--output target/capture-smoke/frame.bmp] [--timeout-ms 1000]\n       cargo run -p sunrise-daemon --features capture-windows -- capture-loop [--monitor 1] [--frames 120] [--timeout-ms 33]\n       cargo run -p sunrise-daemon --features capture-windows -- encode-smoke [--monitor 1] [--frames 120] [--fps 30] [--encoder auto|h264_nvenc|h264_qsv|libx264] [--ffmpeg ffmpeg.exe] [--output target/capture-smoke/capture.h264]\n       cargo run -p sunrise-daemon --features capture-windows -- qsv-smoke [--monitor 1] [--frames 120] [--fps 30] [--ffmpeg ffmpeg.exe] [--output target/capture-smoke/qsv.h264]\n       cargo run -p sunrise-daemon --features native-nvenc -- native-nvenc-smoke [--monitor 1] [--frames 120] [--fps 30] [--output target/capture-smoke/native-nvenc.h264]"
+    "usage: cargo run -p sunrise-daemon -- [--config path/to/sunrise.toml]\n       cargo run -p sunrise-daemon -- control-replay [--dump-dir target/control-dumps/latest] [--require-input]\n       cargo run -p sunrise-daemon -- video-rtp-inspect [--dump-dir target/video-rtp-dumps/latest] [--require-complete-frame]\n       cargo run -p sunrise-daemon -- h264-inspect --input target/capture-smoke/capture.h264 [--require-idr] [--require-parameter-sets]\n       cargo run -p sunrise-daemon --features audio-windows -- audio-smoke [--packets 50]\n       cargo run -p sunrise-daemon --features capture-windows -- capture-list\n       cargo run -p sunrise-daemon --features capture-windows -- capture-smoke [--monitor 1] [--output target/capture-smoke/frame.bmp] [--timeout-ms 33]\n       cargo run -p sunrise-daemon --features capture-windows -- wgc-smoke [--monitor 1] [--output target/capture-smoke/frame.bmp] [--timeout-ms 1000]\n       cargo run -p sunrise-daemon --features capture-windows -- capture-loop [--monitor 1] [--frames 120] [--timeout-ms 33]\n       cargo run -p sunrise-daemon --features capture-windows -- encode-smoke [--monitor 1] [--frames 120] [--fps 30] [--encoder auto|h264_nvenc|h264_qsv|libx264] [--ffmpeg ffmpeg.exe] [--output target/capture-smoke/capture.h264]\n       cargo run -p sunrise-daemon --features capture-windows -- qsv-smoke [--monitor 1] [--frames 120] [--fps 30] [--ffmpeg ffmpeg.exe] [--output target/capture-smoke/qsv.h264]\n       cargo run -p sunrise-daemon --features native-nvenc -- native-nvenc-smoke [--monitor 1] [--frames 120] [--fps 30] [--output target/capture-smoke/native-nvenc.h264]"
 }
 
 async fn serve_http(addr: SocketAddr, state: AppState) -> Result<()> {
@@ -923,5 +1026,28 @@ mod tests {
             std::path::PathBuf::from("target/video-rtp-dumps/latest")
         );
         assert!(options.require_complete_frame);
+    }
+
+    #[test]
+    fn parses_h264_inspect_options() {
+        let options = super::parse_h264_inspect([
+            "--input".to_string(),
+            "target/capture-smoke/qsv.h264".to_string(),
+            "--require-idr".to_string(),
+            "--require-parameter-sets".to_string(),
+        ])
+        .expect("h264-inspect args should parse");
+
+        assert_eq!(
+            options.input_path,
+            std::path::PathBuf::from("target/capture-smoke/qsv.h264")
+        );
+        assert!(options.require_idr);
+        assert!(options.require_parameter_sets);
+    }
+
+    #[test]
+    fn h264_inspect_requires_input_path() {
+        assert!(super::parse_h264_inspect(std::iter::empty()).is_err());
     }
 }

@@ -335,6 +335,92 @@ fn video_rtp_dump_packet_paths(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct H264AnnexBInspectReport {
+    pub(crate) bytes: usize,
+    pub(crate) frame_count: usize,
+    pub(crate) nal_unit_count: usize,
+    pub(crate) idr_frame_count: usize,
+    pub(crate) frames_with_sps: usize,
+    pub(crate) frames_with_pps: usize,
+    pub(crate) first_idr_frame_index: Option<usize>,
+    pub(crate) parameter_sets_available_by_first_idr: bool,
+    pub(crate) frames: Vec<H264FrameInfo>,
+    pub(crate) failures: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct H264FrameInfo {
+    pub(crate) frame_index: usize,
+    pub(crate) byte_len: usize,
+    pub(crate) nal_unit_types: Vec<u8>,
+    pub(crate) has_picture: bool,
+    pub(crate) has_idr: bool,
+    pub(crate) has_sps: bool,
+    pub(crate) has_pps: bool,
+}
+
+pub(crate) fn inspect_h264_annex_b_file(path: impl AsRef<Path>) -> Result<H264AnnexBInspectReport> {
+    let path = path.as_ref();
+    let data = fs::read(path)
+        .with_context(|| format!("failed to read H.264 Annex B file {}", path.display()))?;
+    Ok(inspect_h264_annex_b(&data))
+}
+
+pub(crate) fn inspect_h264_annex_b(data: &[u8]) -> H264AnnexBInspectReport {
+    let access_units = split_annex_b_access_units(data);
+    let mut report = H264AnnexBInspectReport {
+        bytes: data.len(),
+        ..H264AnnexBInspectReport::default()
+    };
+
+    for (frame_index, access_unit) in access_units.iter().enumerate() {
+        let units = split_annex_b_units(access_unit);
+        let nal_unit_types = units
+            .iter()
+            .filter_map(|unit| nal_unit_type(unit))
+            .collect::<Vec<_>>();
+        let has_picture = nal_unit_types
+            .iter()
+            .any(|unit_type| matches!(unit_type, 1 | 5));
+        let has_idr = nal_unit_types.contains(&5);
+        let has_sps = nal_unit_types.contains(&7);
+        let has_pps = nal_unit_types.contains(&8);
+
+        report.nal_unit_count += nal_unit_types.len();
+        report.idr_frame_count += usize::from(has_idr);
+        report.frames_with_sps += usize::from(has_sps);
+        report.frames_with_pps += usize::from(has_pps);
+        report.first_idr_frame_index = report
+            .first_idr_frame_index
+            .or_else(|| has_idr.then_some(frame_index + 1));
+        report.frames.push(H264FrameInfo {
+            frame_index: frame_index + 1,
+            byte_len: access_unit.len(),
+            nal_unit_types,
+            has_picture,
+            has_idr,
+            has_sps,
+            has_pps,
+        });
+    }
+
+    report.frame_count = report.frames.len();
+    if report.nal_unit_count == 0 {
+        report
+            .failures
+            .push("H.264 data contained no Annex B NAL start codes".to_string());
+    }
+    if let Some(first_idr) = report.first_idr_frame_index {
+        let frames_before_or_at_idr = &report.frames[..first_idr];
+        let has_sps = frames_before_or_at_idr.iter().any(|frame| frame.has_sps);
+        let has_pps = frames_before_or_at_idr.iter().any(|frame| frame.has_pps);
+        report.parameter_sets_available_by_first_idr = has_sps && has_pps;
+    }
+
+    report
+}
+
 pub(crate) struct EncodedAudioPacket {
     pub(crate) payload: Vec<u8>,
     pub(crate) timestamp: u32,
@@ -1371,6 +1457,37 @@ mod tests {
         assert_eq!(report.first_frame_index, Some(1));
         assert_eq!(report.last_frame_index, Some(2));
         assert!(report.failures.is_empty());
+    }
+
+    #[test]
+    fn inspects_h264_annex_b_frames_and_parameter_sets() {
+        let report = inspect_h264_annex_b(&[
+            0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 4, 0, 0, 0, 1, 0x65, 0x80, 6, 0, 0, 1, 0x41,
+            0x80, 8,
+        ]);
+
+        assert_eq!(report.frame_count, 2);
+        assert_eq!(report.nal_unit_count, 4);
+        assert_eq!(report.idr_frame_count, 1);
+        assert_eq!(report.frames_with_sps, 1);
+        assert_eq!(report.frames_with_pps, 1);
+        assert_eq!(report.first_idr_frame_index, Some(1));
+        assert!(report.parameter_sets_available_by_first_idr);
+        assert_eq!(report.frames[0].nal_unit_types, vec![7, 8, 5]);
+        assert!(report.frames[0].has_picture);
+        assert!(report.frames[0].has_idr);
+        assert_eq!(report.frames[1].nal_unit_types, vec![1]);
+        assert!(report.failures.is_empty());
+    }
+
+    #[test]
+    fn h264_inspect_reports_missing_annex_b_start_codes() {
+        let report = inspect_h264_annex_b(&[1, 2, 3, 4]);
+
+        assert_eq!(report.bytes, 4);
+        assert_eq!(report.frame_count, 0);
+        assert_eq!(report.nal_unit_count, 0);
+        assert_eq!(report.failures.len(), 1);
     }
 
     #[test]

@@ -25,6 +25,9 @@ param(
     [string]$VideoRtpDumpDir = "",
     [switch]$InspectVideoRtpDump,
     [switch]$RequireVideoRtp,
+    [switch]$InspectH264Preflight,
+    [switch]$RequireH264Idr,
+    [switch]$RequireH264ParameterSets,
     [int]$StreamSeconds = 25,
     [int]$VideoStabilitySeconds = 5
 )
@@ -205,6 +208,26 @@ function Invoke-VideoSourcePreflight {
 
     if (!(Test-Path -LiteralPath $outputPath) -or (Get-Item -LiteralPath $outputPath).Length -le 0) {
         throw "$VideoSource live video preflight failed before Moonlight streaming"
+    }
+
+    if ($InspectH264Preflight -or $RequireH264Idr -or $RequireH264ParameterSets) {
+        Invoke-H264Inspect -Path $outputPath
+    }
+}
+
+function Invoke-H264Inspect {
+    param([string]$Path)
+
+    $inspectArgs = @("h264-inspect", "--input", $Path)
+    if ($RequireH264Idr) {
+        $inspectArgs += "--require-idr"
+    }
+    if ($RequireH264ParameterSets) {
+        $inspectArgs += "--require-parameter-sets"
+    }
+    & $DaemonPath @inspectArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "H.264 inspect failed for $Path"
     }
 }
 

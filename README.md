@@ -116,6 +116,18 @@ You can also inspect an existing video RTP dump directly:
 cargo run -p sunrise-daemon -- video-rtp-inspect --dump-dir target\moonlight-smoke\video-rtp-dump --require-complete-frame
 ```
 
+For live QSV/NVENC runs, the smoke script can also inspect the encoded H.264 preflight file before Moonlight connects:
+
+```powershell
+.\scripts\moonlight-smoke.ps1 -ResetConfig -VideoSource qsv -CaptureBackend wgc -RunStream -InspectH264Preflight -RequireH264Idr -RequireH264ParameterSets
+```
+
+The H.264 inspect step checks Annex B frames, NAL unit types, IDR frames, and whether SPS/PPS are available by the first IDR frame. You can run it directly on any encoded output:
+
+```powershell
+cargo run -p sunrise-daemon -- h264-inspect --input target\capture-smoke\qsv.h264 --require-idr --require-parameter-sets
+```
+
 To run the same stream smoke with Windows WASAPI loopback audio instead of synthetic Opus silence:
 
 ```powershell
