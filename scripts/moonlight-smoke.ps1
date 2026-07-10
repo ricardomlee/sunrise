@@ -19,6 +19,9 @@ param(
     [switch]$ResetConfig,
     [switch]$RunStream,
     [switch]$UseWasapiAudio,
+    [string]$ControlDumpDir = "",
+    [switch]$ReplayControlDump,
+    [switch]$RequireControlInput,
     [int]$StreamSeconds = 25,
     [int]$VideoStabilitySeconds = 5
 )
@@ -572,9 +575,15 @@ $listLog = Join-Path $logDir "moonlight-list.log"
 $streamStdoutLog = Join-Path $logDir "moonlight-stream.out.log"
 $streamStderrLog = Join-Path $logDir "moonlight-stream.err.log"
 $h264Source = Join-Path $logDir "testsrc.h264"
+if (($ReplayControlDump -or $RequireControlInput) -and [string]::IsNullOrWhiteSpace($ControlDumpDir)) {
+    $ControlDumpDir = Join-Path $logDir "control-dump"
+}
 
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 Remove-Item -LiteralPath $daemonLog, $pairLog, $listLog, $streamStdoutLog, $streamStderrLog -ErrorAction SilentlyContinue
+if ($ReplayControlDump -or $RequireControlInput) {
+    Remove-Item -LiteralPath $ControlDumpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
 if ($ResetConfig) {
     Remove-Item -LiteralPath $ConfigPath -ErrorAction SilentlyContinue
 }
@@ -618,12 +627,16 @@ $daemonJob = Start-Job -ScriptBlock {
         $VideoSource,
         $CaptureBackend,
         $CaptureMonitor,
-        $VideoFps
+        $VideoFps,
+        $ControlDumpDir
     )
     $env:SUNRISE_PAIRING_PIN = $Pin
     $env:SUNRISE_BIND_IP = $HostAddress
     $env:SUNRISE_VIDEO_SOURCE = $VideoSource
     $env:SUNRISE_VIDEO_FPS = [string]$VideoFps
+    if (![string]::IsNullOrWhiteSpace($ControlDumpDir)) {
+        $env:SUNRISE_CONTROL_DUMP_DIR = $ControlDumpDir
+    }
     if ([string]::IsNullOrWhiteSpace($env:RUST_LOG)) {
         $env:RUST_LOG = "info"
     }
@@ -653,7 +666,8 @@ $daemonJob = Start-Job -ScriptBlock {
     $VideoSource,
     $CaptureBackend,
     $CaptureMonitor,
-    $VideoFps
+    $VideoFps,
+    $ControlDumpDir
 
 try {
     Wait-Port -HostName "127.0.0.1" -Port 47989
@@ -693,4 +707,15 @@ finally {
     Stop-Job $daemonJob -ErrorAction SilentlyContinue
     Receive-Job $daemonJob -ErrorAction SilentlyContinue | Out-Null
     Remove-Job $daemonJob -ErrorAction SilentlyContinue
+}
+
+if ($ReplayControlDump -or $RequireControlInput) {
+    $replayArgs = @("control-replay", "--dump-dir", $ControlDumpDir)
+    if ($RequireControlInput) {
+        $replayArgs += "--require-input"
+    }
+    & $DaemonPath @replayArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "control dump replay failed for $ControlDumpDir"
+    }
 }

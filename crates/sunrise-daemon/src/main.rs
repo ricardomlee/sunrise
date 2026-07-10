@@ -164,8 +164,38 @@ async fn main() -> Result<()> {
         );
         return Ok(());
     }
+    if let Command::ControlReplay(options) = command {
+        let report = control::replay_control_dump(&options.dump_dir)
+            .with_context(|| format!("failed to replay {}", options.dump_dir.display()))?;
+        println!(
+            "control replay: packets={} decrypted={} inputs={} failures={}",
+            report.packet_count,
+            report.decrypted_count,
+            report.input_events.len(),
+            report.failures.len()
+        );
+        for (index, event) in report.input_events.iter().enumerate() {
+            println!("input[{index}]={event:?}");
+        }
+        for failure in &report.failures {
+            println!("failure={failure}");
+        }
+        if options.require_input && report.input_events.is_empty() {
+            return Err(anyhow!(
+                "control replay did not find any supported input events in {}",
+                options.dump_dir.display()
+            ));
+        }
+        if !report.failures.is_empty() {
+            return Err(anyhow!(
+                "control replay encountered {} packet failure(s)",
+                report.failures.len()
+            ));
+        }
+        return Ok(());
+    }
     let Command::Serve { config_path } = command else {
-        unreachable!("capture smoke command returns before daemon startup");
+        unreachable!("non-daemon command returns before daemon startup");
     };
     let (mut config, created) = load_or_generate(&config_path)
         .with_context(|| format!("failed to load config {}", config_path.display()))?;
@@ -287,6 +317,12 @@ enum Command {
     QsvSmoke(encoder::EncodeSmokeOptions),
     NativeNvencSmoke(encoder::NativeNvencSmokeOptions),
     AudioSmoke(media::AudioSmokeOptions),
+    ControlReplay(ControlReplayOptions),
+}
+
+struct ControlReplayOptions {
+    dump_dir: PathBuf,
+    require_input: bool,
 }
 
 fn parse_command() -> Result<Command> {
@@ -341,6 +377,10 @@ fn parse_command() -> Result<Command> {
         Some("audio-smoke") => {
             args.next();
             parse_audio_smoke(args).map(Command::AudioSmoke)
+        }
+        Some("control-replay") => {
+            args.next();
+            parse_control_replay(args).map(Command::ControlReplay)
         }
         _ => Err(anyhow!(usage())),
     }
@@ -628,8 +668,35 @@ where
     Ok(media::AudioSmokeOptions { packet_count })
 }
 
+fn parse_control_replay<I>(args: I) -> Result<ControlReplayOptions>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut dump_dir = PathBuf::from("target/control-dumps/latest");
+    let mut require_input = false;
+    let mut args = args.into_iter();
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--dump-dir" => {
+                let Some(value) = args.next() else {
+                    return Err(anyhow!("missing value after --dump-dir"));
+                };
+                dump_dir = PathBuf::from(value);
+            }
+            "--require-input" => require_input = true,
+            _ => return Err(anyhow!(usage())),
+        }
+    }
+
+    Ok(ControlReplayOptions {
+        dump_dir,
+        require_input,
+    })
+}
+
 fn usage() -> &'static str {
-    "usage: cargo run -p sunrise-daemon -- [--config path/to/sunrise.toml]\n       cargo run -p sunrise-daemon --features audio-windows -- audio-smoke [--packets 50]\n       cargo run -p sunrise-daemon --features capture-windows -- capture-list\n       cargo run -p sunrise-daemon --features capture-windows -- capture-smoke [--monitor 1] [--output target/capture-smoke/frame.bmp] [--timeout-ms 33]\n       cargo run -p sunrise-daemon --features capture-windows -- wgc-smoke [--monitor 1] [--output target/capture-smoke/frame.bmp] [--timeout-ms 1000]\n       cargo run -p sunrise-daemon --features capture-windows -- capture-loop [--monitor 1] [--frames 120] [--timeout-ms 33]\n       cargo run -p sunrise-daemon --features capture-windows -- encode-smoke [--monitor 1] [--frames 120] [--fps 30] [--encoder auto|h264_nvenc|h264_qsv|libx264] [--ffmpeg ffmpeg.exe] [--output target/capture-smoke/capture.h264]\n       cargo run -p sunrise-daemon --features capture-windows -- qsv-smoke [--monitor 1] [--frames 120] [--fps 30] [--ffmpeg ffmpeg.exe] [--output target/capture-smoke/qsv.h264]\n       cargo run -p sunrise-daemon --features native-nvenc -- native-nvenc-smoke [--monitor 1] [--frames 120] [--fps 30] [--output target/capture-smoke/native-nvenc.h264]"
+    "usage: cargo run -p sunrise-daemon -- [--config path/to/sunrise.toml]\n       cargo run -p sunrise-daemon -- control-replay [--dump-dir target/control-dumps/latest] [--require-input]\n       cargo run -p sunrise-daemon --features audio-windows -- audio-smoke [--packets 50]\n       cargo run -p sunrise-daemon --features capture-windows -- capture-list\n       cargo run -p sunrise-daemon --features capture-windows -- capture-smoke [--monitor 1] [--output target/capture-smoke/frame.bmp] [--timeout-ms 33]\n       cargo run -p sunrise-daemon --features capture-windows -- wgc-smoke [--monitor 1] [--output target/capture-smoke/frame.bmp] [--timeout-ms 1000]\n       cargo run -p sunrise-daemon --features capture-windows -- capture-loop [--monitor 1] [--frames 120] [--timeout-ms 33]\n       cargo run -p sunrise-daemon --features capture-windows -- encode-smoke [--monitor 1] [--frames 120] [--fps 30] [--encoder auto|h264_nvenc|h264_qsv|libx264] [--ffmpeg ffmpeg.exe] [--output target/capture-smoke/capture.h264]\n       cargo run -p sunrise-daemon --features capture-windows -- qsv-smoke [--monitor 1] [--frames 120] [--fps 30] [--ffmpeg ffmpeg.exe] [--output target/capture-smoke/qsv.h264]\n       cargo run -p sunrise-daemon --features native-nvenc -- native-nvenc-smoke [--monitor 1] [--frames 120] [--fps 30] [--output target/capture-smoke/native-nvenc.h264]"
 }
 
 async fn serve_http(addr: SocketAddr, state: AppState) -> Result<()> {
@@ -755,5 +822,21 @@ mod tests {
             .expect("audio-smoke args should parse");
 
         assert_eq!(options.packet_count, 7);
+    }
+
+    #[test]
+    fn parses_control_replay_options() {
+        let options = super::parse_control_replay([
+            "--dump-dir".to_string(),
+            "target/control-dumps/latest".to_string(),
+            "--require-input".to_string(),
+        ])
+        .expect("control-replay args should parse");
+
+        assert_eq!(
+            options.dump_dir,
+            std::path::PathBuf::from("target/control-dumps/latest")
+        );
+        assert!(options.require_input);
     }
 }

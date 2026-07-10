@@ -80,6 +80,24 @@ To reset the smoke-only config and run a real Moonlight stream long enough to ve
 
 The stream smoke waits for Moonlight's real RTSP handshake, audio/video stream startup, and video decoder initialization. It also fails if Moonlight reports audio decrypt errors.
 
+To capture and replay the encrypted ENet control channel after the stream smoke:
+
+```powershell
+.\scripts\moonlight-smoke.ps1 -ResetConfig -RunStream -ReplayControlDump
+```
+
+The replay step writes packets under `target\moonlight-smoke\control-dump`, decrypts them with the session RI key, and prints a summary such as `control replay: packets=92 decrypted=92 inputs=2 failures=0`. To make the smoke fail unless at least one supported keyboard or mouse input event was decoded:
+
+```powershell
+.\scripts\moonlight-smoke.ps1 -ResetConfig -RunStream -ReplayControlDump -RequireControlInput
+```
+
+You can also replay an existing dump directly:
+
+```powershell
+cargo run -p sunrise-daemon -- control-replay --dump-dir target\moonlight-smoke\control-dump --require-input
+```
+
 To run the same stream smoke with Windows WASAPI loopback audio instead of synthetic Opus silence:
 
 ```powershell

@@ -151,6 +151,14 @@ impl ControlDump {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ControlReplayReport {
+    pub(crate) packet_count: usize,
+    pub(crate) decrypted_count: usize,
+    pub(crate) input_events: Vec<InputEvent>,
+    pub(crate) failures: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ControlSessionKey {
     pub(crate) key_id: i32,
@@ -173,6 +181,86 @@ impl ControlSessionKey {
     pub(crate) fn key_bytes(&self) -> [u8; 16] {
         self.key
     }
+}
+
+pub(crate) fn replay_control_dump(dir: impl AsRef<std::path::Path>) -> Result<ControlReplayReport> {
+    let dir = dir.as_ref();
+    let key = read_dump_session_key(dir)?;
+    let mut packet_paths = control_dump_packet_paths(dir)?;
+    packet_paths.sort();
+
+    let mut report = ControlReplayReport::default();
+    for path in packet_paths {
+        report.packet_count += 1;
+        let packet_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+        match replay_control_packet(&key, &path) {
+            Ok(Some(input)) => {
+                report.decrypted_count += 1;
+                report.input_events.push(input);
+            }
+            Ok(None) => {
+                report.decrypted_count += 1;
+            }
+            Err(err) => {
+                report.failures.push(format!("{packet_name}: {err:#}"));
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+fn read_dump_session_key(dir: &std::path::Path) -> Result<ControlSessionKey> {
+    let path = dir.join("session.txt");
+    let session = fs::read_to_string(&path)
+        .with_context(|| format!("failed to read control dump session {}", path.display()))?;
+    let rikeyid = session
+        .lines()
+        .find_map(|line| line.strip_prefix("rikeyid="))
+        .context("control dump session.txt is missing rikeyid")?;
+    let rikey = session
+        .lines()
+        .find_map(|line| line.strip_prefix("rikey="))
+        .context("control dump session.txt is missing rikey")?;
+    ControlSessionKey::from_launch_query(rikeyid, rikey)
+}
+
+fn control_dump_packet_paths(dir: &std::path::Path) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(dir)
+        .with_context(|| format!("failed to read control dump {}", dir.display()))?
+    {
+        let entry = entry.with_context(|| format!("failed to read entry in {}", dir.display()))?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.starts_with("control-") && name.ends_with(".bin") {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
+}
+
+fn replay_control_packet(
+    key: &ControlSessionKey,
+    path: &std::path::Path,
+) -> Result<Option<InputEvent>> {
+    let packet = fs::read(path)
+        .with_context(|| format!("failed to read control packet {}", path.display()))?;
+    let parsed =
+        parse_encrypted_control_packet(&packet).context("failed to parse encrypted packet")?;
+    let decrypted = decrypt_control_packet(key, &parsed).context("failed to decrypt packet")?;
+    let payload =
+        parse_control_payload(&decrypted.plaintext).context("failed to parse control payload")?;
+    Ok(match control_event_from_payload(&payload) {
+        Some(ControlEvent::Input(input)) => Some(input),
+        _ => None,
+    })
 }
 
 pub(crate) fn spawn_control_server(
@@ -1198,6 +1286,44 @@ mod tests {
                 modifiers: 0,
                 flags: 0,
             }))
+        );
+    }
+
+    #[test]
+    fn replays_control_dump_and_extracts_input_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let key =
+            ControlSessionKey::from_launch_query("1", "00112233445566778899AABBCCDDEEFF").unwrap();
+        std::fs::write(
+            dir.path().join("session.txt"),
+            "rikeyid=1\nrikey=00112233445566778899AABBCCDDEEFF\n",
+        )
+        .unwrap();
+        let plaintext = [
+            0x06, 0x02, // INPUT_DATA
+            0x0e, 0x00, // body length
+            0x00, 0x00, 0x00, 0x0a, // bytes after input size field
+            0x03, 0x00, 0x00, 0x00, // KEY_DOWN
+            0x00, // flags
+            0x41, 0x00, // VK_A
+            0x00, // modifiers
+            0x00, 0x00, // reserved
+        ];
+        let packet = encrypted_test_packet(&key, 4, &plaintext, LegacyMode::Iv16);
+        std::fs::write(dir.path().join("control-000000-ch0.bin"), packet).unwrap();
+
+        let report = replay_control_dump(dir.path()).unwrap();
+
+        assert_eq!(report.packet_count, 1);
+        assert_eq!(report.decrypted_count, 1);
+        assert_eq!(
+            report.input_events,
+            vec![InputEvent::Keyboard {
+                action: KeyAction::Down,
+                key_code: 0x41,
+                modifiers: 0,
+                flags: 0,
+            }]
         );
     }
 

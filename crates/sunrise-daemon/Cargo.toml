@@ -36,3 +36,6 @@ audio-windows = ["dep:libopus_sys", "dep:windows"]
 capture-windows = ["dep:windows-capture"]
 input-windows = ["dep:windows"]
 native-nvenc = ["capture-windows", "dep:nvenc", "dep:windows"]
+
+[dev-dependencies]
+tempfile = "3"
