@@ -4,6 +4,22 @@ sunrise is a clean-room Rust foundation for a minimal Sunshine-compatible / NVID
 
 This is intentionally not a full Sunshine replacement. The current milestone only exposes enough HTTP and HTTPS surface area for early Moonlight discovery experiments.
 
+## Agent Quickstart
+
+If you are an automated coding agent, start with [`AGENTS.md`](AGENTS.md) and [`docs/agent-runbook.md`](docs/agent-runbook.md).
+
+The fastest repeatable check is:
+
+```powershell
+.\scripts\agent-check.ps1
+```
+
+When Moonlight is installed and a real stream check is needed:
+
+```powershell
+.\scripts\agent-check.ps1 -MoonlightSmoke
+```
+
 ## Build
 
 ```powershell
