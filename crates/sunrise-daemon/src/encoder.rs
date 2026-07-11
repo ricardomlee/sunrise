@@ -142,12 +142,15 @@ mod ffmpeg_impl {
         io::{Read, Write},
         path::PathBuf,
         process::{Child, ChildStdin, Command, Stdio},
-        sync::mpsc::{self, Receiver},
+        sync::{
+            Arc, Mutex,
+            mpsc::{self, Receiver},
+        },
         thread,
         time::Instant,
     };
 
-    use anyhow::{Context, Result, bail};
+    use anyhow::{Context, Result, anyhow, bail};
     use tracing::{info, warn};
 
     use crate::capture::WindowsCaptureSource;
@@ -337,7 +340,9 @@ mod ffmpeg_impl {
         child: Child,
         stdin: ChildStdin,
         frames: Receiver<Vec<u8>>,
+        stderr_tail: Arc<Mutex<Vec<u8>>>,
         pending_input: Option<Vec<u8>>,
+        encoder: &'static str,
         description: String,
         width: u32,
         height: u32,
@@ -375,7 +380,7 @@ mod ffmpeg_impl {
                 .args(&args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
                 .with_context(|| {
                     format!(
@@ -388,15 +393,26 @@ mod ffmpeg_impl {
                 .stdout
                 .take()
                 .context("failed to open ffmpeg stdout")?;
+            let stderr = child
+                .stderr
+                .take()
+                .context("failed to open ffmpeg stderr")?;
             let (tx, rx) = mpsc::sync_channel(16);
             thread::spawn(move || read_annex_b_frames(stdout, tx));
+            let stderr_tail = Arc::new(Mutex::new(Vec::new()));
+            {
+                let stderr_tail = stderr_tail.clone();
+                thread::spawn(move || read_ffmpeg_stderr_tail(stderr, stderr_tail));
+            }
 
             Ok(Self {
                 source,
                 child,
                 stdin,
                 frames: rx,
+                stderr_tail,
                 pending_input: Some(first_frame.bgra),
+                encoder,
                 description: format!(
                     "FFmpeg live capture {width}x{height} {source_format} -> {encoder}"
                 ),
@@ -426,10 +442,34 @@ mod ffmpeg_impl {
                 }
             };
 
-            self.stdin
-                .write_all(&pixels)
-                .context("failed to write captured frame to QSV ffmpeg")?;
+            if let Err(err) = self.stdin.write_all(&pixels) {
+                let encoder = self.encoder;
+                let diagnostics = self.ffmpeg_diagnostics();
+                return Err(anyhow!(
+                    "failed to write captured frame to {} ffmpeg: {err}; {}",
+                    encoder,
+                    diagnostics
+                ));
+            }
             Ok(())
+        }
+
+        fn ffmpeg_diagnostics(&mut self) -> String {
+            let status = match self.child.try_wait() {
+                Ok(Some(status)) => format!("ffmpeg exited with {status}"),
+                Ok(None) => "ffmpeg is still running".to_string(),
+                Err(err) => format!("failed to query ffmpeg status: {err}"),
+            };
+            let stderr = self
+                .stderr_tail
+                .lock()
+                .map(|tail| String::from_utf8_lossy(&tail).trim().to_string())
+                .unwrap_or_else(|_| "failed to read ffmpeg stderr tail".to_string());
+            if stderr.is_empty() {
+                format!("{status}; stderr was empty")
+            } else {
+                format!("{status}; stderr tail:\n{stderr}")
+            }
         }
     }
 
@@ -459,7 +499,13 @@ mod ffmpeg_impl {
                 self.write_next_input_frame()?;
                 let now = Instant::now();
                 if now >= deadline {
-                    bail!("timed out waiting for QSV encoder output");
+                    let encoder = self.encoder;
+                    let diagnostics = self.ffmpeg_diagnostics();
+                    bail!(
+                        "timed out waiting for {} encoder output; {}",
+                        encoder,
+                        diagnostics
+                    );
                 }
                 let wait = self.frame_interval.min(deadline - now);
                 match self.frames.recv_timeout(wait) {
@@ -475,7 +521,9 @@ mod ffmpeg_impl {
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        bail!("QSV ffmpeg output stream closed")
+                        let encoder = self.encoder;
+                        let diagnostics = self.ffmpeg_diagnostics();
+                        bail!("{} ffmpeg output stream closed; {}", encoder, diagnostics)
                     }
                 }
             }
@@ -509,6 +557,27 @@ mod ffmpeg_impl {
         for frame in split_annex_b_access_units(&pending) {
             if tx.send(frame).is_err() {
                 return;
+            }
+        }
+    }
+
+    fn read_ffmpeg_stderr_tail<R: Read>(mut stderr: R, tail: Arc<Mutex<Vec<u8>>>) {
+        const MAX_TAIL_BYTES: usize = 16 * 1024;
+        let mut scratch = [0_u8; 4096];
+        loop {
+            match stderr.read(&mut scratch) {
+                Ok(0) => break,
+                Ok(bytes) => {
+                    let Ok(mut tail) = tail.lock() else {
+                        return;
+                    };
+                    tail.extend_from_slice(&scratch[..bytes]);
+                    if tail.len() > MAX_TAIL_BYTES {
+                        let drain_len = tail.len() - MAX_TAIL_BYTES;
+                        tail.drain(..drain_len);
+                    }
+                }
+                Err(_) => break,
             }
         }
     }
@@ -722,6 +791,18 @@ mod ffmpeg_impl {
             );
             assert!(args.windows(2).any(|pair| pair == ["-g", "60"]));
             assert_eq!(args.last().map(String::as_str), Some("qsv.h264"));
+        }
+
+        #[test]
+        fn ffmpeg_stderr_tail_keeps_recent_bytes() {
+            let tail = Arc::new(Mutex::new(Vec::new()));
+            let input = vec![b'x'; 20 * 1024];
+
+            read_ffmpeg_stderr_tail(std::io::Cursor::new(input), tail.clone());
+
+            let tail = tail.lock().unwrap();
+            assert_eq!(tail.len(), 16 * 1024);
+            assert!(tail.iter().all(|byte| *byte == b'x'));
         }
     }
 }
