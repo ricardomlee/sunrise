@@ -60,9 +60,14 @@ pub fn serverinfo_xml(info: &ServerInfo) -> String {
             "serverCodecModeSupport",
             &info.server_codec_mode_support.to_string(),
         ),
+        (
+            "ServerCodecModeSupport",
+            &info.server_codec_mode_support.to_string(),
+        ),
         ("supportedDisplayMode", info.supported_display_mode.as_str()),
         ("mac", info.mac.as_str()),
         ("HTTPSPort", &info.https_port.to_string()),
+        ("HttpsPort", &info.https_port.to_string()),
         ("HTTPPort", &info.http_port.to_string()),
         ("RTSPPort", &info.rtsp_port.to_string()),
     ];
@@ -83,50 +88,64 @@ pub fn serverinfo_xml(info: &ServerInfo) -> String {
 }
 
 pub fn applist_xml() -> String {
+    // Moonlight Android's app list parser assumes text nodes only appear after
+    // at least one <App> has been opened, so keep <root><App> adjacent.
     [
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
-        "<root protocol_version=\"0.1\" query=\"applist\" status_code=\"200\" status_message=\"OK\">",
-        "  <App>",
-        "    <AppInstallPath>C:\\\\Windows\\\\explorer.exe</AppInstallPath>",
-        "    <ID>1</ID>",
-        "    <AppTitle>Desktop</AppTitle>",
-        "    <CmsId>0</CmsId>",
-        "    <Distributor>Standalone</Distributor>",
-        "    <IsAppCollectorGame>0</IsAppCollectorGame>",
-        "    <IsHdrSupported>0</IsHdrSupported>",
-        "    <MaxControllersForSingleSession>1</MaxControllersForSingleSession>",
-        "    <ShortName>desktop</ShortName>",
-        "    <SupportedSOPS>",
-        "      <SOPS>",
-        "        <Height>1080</Height>",
-        "        <RefreshRate>60</RefreshRate>",
-        "        <Width>1920</Width>",
-        "      </SOPS>",
-        "    </SupportedSOPS>",
-        "    <UniqueId>1</UniqueId>",
-        "    <simulateControllers>0</simulateControllers>",
-        "  </App>",
-        "</root>",
-        "",
+        "<root protocol_version=\"0.1\" query=\"applist\" status_code=\"200\" status_message=\"OK\"><App>",
+        "<AppInstallPath>C:\\\\Windows\\\\explorer.exe</AppInstallPath>",
+        "<ID>1</ID>",
+        "<AppTitle>Desktop</AppTitle>",
+        "<CmsId>0</CmsId>",
+        "<Distributor>Standalone</Distributor>",
+        "<IsAppCollectorGame>0</IsAppCollectorGame>",
+        "<IsHdrSupported>0</IsHdrSupported>",
+        "<MaxControllersForSingleSession>1</MaxControllersForSingleSession>",
+        "<ShortName>desktop</ShortName>",
+        "<SupportedSOPS><SOPS><Height>1080</Height><RefreshRate>60</RefreshRate><Width>1920</Width></SOPS></SupportedSOPS>",
+        "<UniqueId>1</UniqueId>",
+        "<simulateControllers>0</simulateControllers>",
+        "</App></root>",
     ]
-    .join("\n")
+    .concat()
+}
+
+pub fn placeholder_app_png() -> &'static [u8] {
+    &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60,
+        0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0xE2, 0x21, 0xBC, 0x33, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ]
 }
 
 pub fn launch_xml(session_url: &str) -> String {
+    session_xml(session_url, 1, 0)
+}
+
+pub fn resume_xml(session_url: &str) -> String {
+    session_xml(session_url, 1, 1)
+}
+
+fn session_xml(session_url: &str, gamesession: u8, resume: u8) -> String {
     let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     xml.push_str("<root status_code=\"200\" status_message=\"OK\">\n");
-    xml.push_str("  <gamesession>1</gamesession>\n");
+    xml.push_str("  <gamesession>");
+    xml.push_str(&gamesession.to_string());
+    xml.push_str("</gamesession>\n");
     xml.push_str("  <sessionUrl0>");
     xml.push_str(&escape_xml(session_url));
     xml.push_str("</sessionUrl0>\n");
-    xml.push_str("  <resume>0</resume>\n");
+    xml.push_str("  <resume>");
+    xml.push_str(&resume.to_string());
+    xml.push_str("</resume>\n");
     xml.push_str("</root>\n");
     xml
 }
 
 pub fn cancel_xml() -> String {
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<root status_code=\"200\" status_message=\"OK\" />\n"
-        .to_string()
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<root status_code=\"200\" status_message=\"OK\">\n  <cancel>1</cancel>\n</root>\n".to_string()
 }
 
 pub fn pair_xml<'a>(fields: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
@@ -190,9 +209,11 @@ mod tests {
             "appversion",
             "GfeVersion",
             "serverCodecModeSupport",
+            "ServerCodecModeSupport",
             "supportedDisplayMode",
             "mac",
             "HTTPSPort",
+            "HttpsPort",
             "HTTPPort",
             "RTSPPort",
         ] {
@@ -222,11 +243,21 @@ mod tests {
     fn applist_contains_desktop_app() {
         let xml = applist_xml();
 
+        assert!(xml.contains("<root"));
+        assert!(!xml.contains(">\n  <App>"));
         assert!(xml.contains("<ID>1</ID>"));
         assert!(xml.contains("<AppTitle>Desktop</AppTitle>"));
         assert!(xml.contains("<IsHdrSupported>0</IsHdrSupported>"));
         assert!(xml.contains("<ShortName>desktop</ShortName>"));
         assert!(xml.contains("<SupportedSOPS>"));
+    }
+
+    #[test]
+    fn placeholder_app_asset_is_png() {
+        let png = placeholder_app_png();
+
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+        assert!(png.ends_with(&[0xAE, 0x42, 0x60, 0x82]));
     }
 
     #[test]
@@ -236,6 +267,25 @@ mod tests {
         assert!(xml.contains("status_code=\"200\""));
         assert!(xml.contains("<sessionUrl0>rtsp://192.0.2.10:48010</sessionUrl0>"));
         assert!(xml.contains("<gamesession>1</gamesession>"));
+        assert!(xml.contains("<resume>0</resume>"));
+    }
+
+    #[test]
+    fn resume_xml_marks_resume_successful() {
+        let xml = resume_xml("rtsp://192.0.2.10:48010");
+
+        assert!(xml.contains("status_code=\"200\""));
+        assert!(xml.contains("<sessionUrl0>rtsp://192.0.2.10:48010</sessionUrl0>"));
+        assert!(xml.contains("<gamesession>1</gamesession>"));
+        assert!(xml.contains("<resume>1</resume>"));
+    }
+
+    #[test]
+    fn cancel_xml_marks_cancel_successful() {
+        let xml = cancel_xml();
+
+        assert!(xml.contains("status_code=\"200\""));
+        assert!(xml.contains("<cancel>1</cancel>"));
     }
 
     #[test]

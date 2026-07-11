@@ -21,11 +21,11 @@ use crate::input::{ButtonAction, InputEvent, KeyAction, MouseButton};
 
 const CONTROL_CHANNELS: usize = 2;
 const CONTROL_PEERS: usize = 8;
-const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(1);
 const ENCRYPTED_PACKET_TYPE: u16 = 0x0001;
 const GCM_TAG_LEN: usize = 16;
 const CONTROL_DUMP_DIR_ENV: &str = "SUNRISE_CONTROL_DUMP_DIR";
-const CONTROL_EVENT_CAPACITY: usize = 64;
+const CONTROL_EVENT_CAPACITY: usize = 4096;
 
 type LegacyAes128Gcm = AesGcm<Aes128, U16>;
 
@@ -805,6 +805,7 @@ fn parse_input_event(data: &[u8]) -> Result<InputEvent> {
             parse_keyboard_event(data, header.input_type)
         }
         InputDataType::MouseMoveRel => parse_relative_mouse_event(data),
+        InputDataType::MouseMoveAbs => parse_absolute_mouse_event(data),
         InputDataType::MouseButtonDown | InputDataType::MouseButtonUp => {
             parse_mouse_button_event(data, header.input_type)
         }
@@ -842,6 +843,22 @@ fn parse_relative_mouse_event(data: &[u8]) -> Result<InputEvent> {
     Ok(InputEvent::MouseMoveRelative {
         delta_x: i16::from_be_bytes([data[8], data[9]]),
         delta_y: i16::from_be_bytes([data[10], data[11]]),
+    })
+}
+
+fn parse_absolute_mouse_event(data: &[u8]) -> Result<InputEvent> {
+    if data.len() != 18 {
+        anyhow::bail!(
+            "absolute mouse input packet must be 18 bytes, got {}",
+            data.len()
+        );
+    }
+
+    Ok(InputEvent::MouseMoveAbsolute {
+        x: i16::from_be_bytes([data[8], data[9]]),
+        y: i16::from_be_bytes([data[10], data[11]]),
+        width: i16::from_be_bytes([data[14], data[15]]),
+        height: i16::from_be_bytes([data[16], data[17]]),
     })
 }
 
@@ -1097,6 +1114,29 @@ mod tests {
             crate::input::InputEvent::MouseMoveRelative {
                 delta_x: -5,
                 delta_y: 9,
+            }
+        );
+    }
+
+    #[test]
+    fn parses_absolute_mouse_motion() {
+        let packet = [
+            0x00, 0x00, 0x00, 0x0e, // bytes after the size field, big endian
+            0x05, 0x00, 0x00, 0x00, // absolute mouse move, little endian
+            0x01, 0x2c, // x = 300, big endian
+            0x00, 0xf0, // y = 240, big endian
+            0x00, 0x00, // unused
+            0x04, 0xff, // width = 1279, big endian
+            0x02, 0xcf, // height = 719, big endian
+        ];
+
+        assert_eq!(
+            parse_input_event(&packet).unwrap(),
+            crate::input::InputEvent::MouseMoveAbsolute {
+                x: 300,
+                y: 240,
+                width: 1279,
+                height: 719,
             }
         );
     }

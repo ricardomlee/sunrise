@@ -28,7 +28,7 @@ use axum::{
 use identity::ServerIdentity;
 use pairing::PairingState;
 use sunrise_config::{SunriseConfig, default_config_path, load_or_generate};
-use sunrise_protocol::{ServerInfo, serverinfo_xml};
+use sunrise_protocol::{ServerInfo, placeholder_app_png, serverinfo_xml};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
@@ -348,7 +348,7 @@ async fn main() -> Result<()> {
 
     #[cfg(all(target_os = "windows", feature = "input-windows"))]
     {
-        info!("Windows SendInput keyboard and relative mouse injection enabled");
+        info!("Windows SendInput keyboard and mouse injection enabled");
         tokio::spawn(input::run_input_worker(
             state.rtsp.subscribe_control_events(),
             input::WindowsInputSink,
@@ -875,6 +875,7 @@ async fn serve_http(addr: SocketAddr, state: AppState) -> Result<()> {
     let app = Router::new()
         .route("/", get(root))
         .route("/serverinfo", get(serverinfo))
+        .route("/appasset", get(appasset))
         .route("/pair", get(pairing::pair))
         .route("/unpair", get(pairing::unpair))
         .layer(middleware::from_fn(log_http_request))
@@ -921,14 +922,25 @@ async fn serverinfo(
     render_serverinfo(&state, query.get("uniqueid").map(String::as_str)).await
 }
 
+async fn appasset() -> Response {
+    info!("HTTP appasset requested");
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "image/png")],
+        placeholder_app_png(),
+    )
+        .into_response()
+}
+
 async fn render_serverinfo(state: &AppState, client_unique_id: Option<&str>) -> Response {
     let paired = match client_unique_id {
         Some(unique_id) => state.pairing.is_paired(unique_id).await,
         None => false,
     };
+    let current_game = current_game_for_serverinfo(state).await;
     let config = state.config.lock().await;
     let mut info = ServerInfo::from_config(&config, state.local_ip.as_str(), paired);
-    info.current_game = *state.current_game.lock().await;
+    info.current_game = current_game;
     if info.current_game != 0 {
         info.state = "SUNSHINE_SERVER_BUSY".to_string();
     }
@@ -938,6 +950,24 @@ async fn render_serverinfo(state: &AppState, client_unique_id: Option<&str>) -> 
         serverinfo_xml(&info),
     )
         .into_response()
+}
+
+async fn current_game_for_serverinfo(state: &AppState) -> u32 {
+    let current_game = *state.current_game.lock().await;
+    if current_game == 0 {
+        return 0;
+    }
+
+    if state.rtsp.has_running_streams().await {
+        return current_game;
+    }
+
+    *state.current_game.lock().await = 0;
+    info!(
+        previous_game = current_game,
+        "cleared stale GameStream session before serverinfo"
+    );
+    0
 }
 
 fn detect_local_ip() -> String {

@@ -5,6 +5,13 @@ use anyhow::Result;
 use crate::capture::CaptureSourceOptions;
 use crate::media::VideoSource;
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct VideoEncodeTarget {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) fps: u32,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct EncodeSmokeOptions {
     pub(crate) source: CaptureSourceOptions,
@@ -60,13 +67,17 @@ pub(crate) fn run_encode_smoke(options: EncodeSmokeOptions) -> Result<EncodeSmok
 }
 
 #[cfg(all(target_os = "windows", feature = "capture-windows"))]
-pub(crate) fn qsv_video_source_from_env() -> Result<Box<dyn VideoSource>> {
-    ffmpeg_impl::hardware_video_source_from_env("h264_qsv")
+pub(crate) fn qsv_video_source_from_env_with_target(
+    target: Option<VideoEncodeTarget>,
+) -> Result<Box<dyn VideoSource>> {
+    ffmpeg_impl::hardware_video_source_from_env("h264_qsv", target)
 }
 
 #[cfg(all(target_os = "windows", feature = "capture-windows"))]
-pub(crate) fn ffmpeg_nvenc_video_source_from_env() -> Result<Box<dyn VideoSource>> {
-    ffmpeg_impl::hardware_video_source_from_env("h264_nvenc")
+pub(crate) fn ffmpeg_nvenc_video_source_from_env_with_target(
+    target: Option<VideoEncodeTarget>,
+) -> Result<Box<dyn VideoSource>> {
+    ffmpeg_impl::hardware_video_source_from_env("h264_nvenc", target)
 }
 
 #[cfg(not(all(target_os = "windows", feature = "capture-windows")))]
@@ -86,14 +97,20 @@ pub(crate) fn run_encode_smoke(options: EncodeSmokeOptions) -> Result<EncodeSmok
 }
 
 #[cfg(not(all(target_os = "windows", feature = "capture-windows")))]
-pub(crate) fn qsv_video_source_from_env() -> Result<Box<dyn VideoSource>> {
+pub(crate) fn qsv_video_source_from_env_with_target(
+    target: Option<VideoEncodeTarget>,
+) -> Result<Box<dyn VideoSource>> {
+    let _ = target;
     anyhow::bail!(
         "QSV video source requires Windows and the capture-windows feature; run: cargo run -p sunrise-daemon --features capture-windows"
     )
 }
 
 #[cfg(not(all(target_os = "windows", feature = "capture-windows")))]
-pub(crate) fn ffmpeg_nvenc_video_source_from_env() -> Result<Box<dyn VideoSource>> {
+pub(crate) fn ffmpeg_nvenc_video_source_from_env_with_target(
+    target: Option<VideoEncodeTarget>,
+) -> Result<Box<dyn VideoSource>> {
+    let _ = target;
     anyhow::bail!(
         "FFmpeg NVENC video source requires Windows and the capture-windows feature; run: cargo run -p sunrise-daemon --features capture-windows"
     )
@@ -136,6 +153,9 @@ pub(crate) fn native_nvenc_video_source_from_env() -> Result<Box<dyn VideoSource
 
 #[cfg(all(target_os = "windows", feature = "capture-windows"))]
 mod ffmpeg_impl {
+    const DEFAULT_ENCODER_PREFEED_FRAMES: usize = 3;
+    const MAX_ENCODER_PREFEED_FRAMES: usize = 8;
+
     use std::{
         collections::VecDeque,
         fs,
@@ -151,23 +171,25 @@ mod ffmpeg_impl {
     };
 
     use anyhow::{Context, Result, anyhow, bail};
-    use tracing::{info, warn};
+    use tracing::{debug, info, warn};
 
     use crate::capture::WindowsCaptureSource;
     use crate::media::{
         EncodedVideoFrame, VideoSource, inspect_h264_annex_b, split_annex_b_access_units,
     };
 
-    use super::{EncodeSmokeOptions, EncodeSmokeReport};
+    use super::{EncodeSmokeOptions, EncodeSmokeReport, VideoEncodeTarget};
 
     pub(crate) fn hardware_video_source_from_env(
         encoder: &'static str,
+        target: Option<VideoEncodeTarget>,
     ) -> Result<Box<dyn VideoSource>> {
-        let fps = std::env::var("SUNRISE_VIDEO_FPS")
+        let env_fps = std::env::var("SUNRISE_VIDEO_FPS")
             .ok()
             .and_then(|value| value.parse::<u32>().ok())
             .unwrap_or(30)
             .max(1);
+        let fps = target.map(|target| target.fps).unwrap_or(env_fps).max(1);
         let monitor_index = std::env::var("SUNRISE_CAPTURE_MONITOR")
             .ok()
             .and_then(|value| value.parse::<usize>().ok());
@@ -188,6 +210,7 @@ mod ffmpeg_impl {
                 timeout_ms,
             },
             fps,
+            target,
         )?))
     }
 
@@ -230,6 +253,7 @@ mod ffmpeg_impl {
         let source_format = first_frame.source_format.clone();
         let frame_count = options.frame_count.max(1);
         let fps = options.fps.max(1);
+        let frame_interval = std::time::Duration::from_secs_f64(1.0 / f64::from(fps));
         let args = ffmpeg_file_args(&options, width, height, fps);
 
         info!(
@@ -263,7 +287,12 @@ mod ffmpeg_impl {
             drop(stdin);
             return Err(ffmpeg_write_error(child, err, "first captured frame"));
         }
-        for _ in 1..frame_count {
+        for frame_index in 1..frame_count {
+            let next_due = started + frame_interval.mul_f64(f64::from(frame_index));
+            let now = Instant::now();
+            if now < next_due {
+                thread::sleep(next_due - now);
+            }
             let frame = source.next_frame()?;
             if frame.width != width || frame.height != height {
                 bail!(
@@ -349,6 +378,7 @@ mod ffmpeg_impl {
         frame_interval: std::time::Duration,
         timestamp_step: u32,
         frame_index: u32,
+        max_prefeed_frames: usize,
     }
 
     impl FfmpegHardwareVideoSource {
@@ -357,6 +387,7 @@ mod ffmpeg_impl {
             encoder: &'static str,
             source_options: crate::capture::CaptureSourceOptions,
             fps: u32,
+            target: Option<VideoEncodeTarget>,
         ) -> Result<Self> {
             let mut source = WindowsCaptureSource::new(source_options)?;
             let first_frame = source.next_frame()?;
@@ -364,14 +395,21 @@ mod ffmpeg_impl {
             let height = first_frame.height;
             let source_format = first_frame.source_format.clone();
             let fps = fps.max(1);
-            let args = ffmpeg_pipe_args(encoder, width, height, fps);
+            let target = target.map(normalize_target);
+            let output_width = target.map(|target| target.width).unwrap_or(width);
+            let output_height = target.map(|target| target.height).unwrap_or(height);
+            let args = ffmpeg_pipe_args(encoder, width, height, fps, target);
+            let max_prefeed_frames = encoder_prefeed_frames_from_env();
 
             info!(
                 ffmpeg = %ffmpeg_path.display(),
                 encoder,
                 width,
                 height,
+                output_width,
+                output_height,
                 fps,
+                max_prefeed_frames,
                 source_format = %source_format,
                 "starting live FFmpeg H.264 hardware encoder"
             );
@@ -397,7 +435,7 @@ mod ffmpeg_impl {
                 .stderr
                 .take()
                 .context("failed to open ffmpeg stderr")?;
-            let (tx, rx) = mpsc::sync_channel(16);
+            let (tx, rx) = mpsc::sync_channel(2);
             thread::spawn(move || read_annex_b_frames(stdout, tx));
             let stderr_tail = Arc::new(Mutex::new(Vec::new()));
             {
@@ -414,13 +452,14 @@ mod ffmpeg_impl {
                 pending_input: Some(first_frame.bgra),
                 encoder,
                 description: format!(
-                    "FFmpeg live capture {width}x{height} {source_format} -> {encoder}"
+                    "FFmpeg live capture {width}x{height} {source_format} -> {output_width}x{output_height} {encoder}"
                 ),
                 width,
                 height,
                 frame_interval: std::time::Duration::from_millis(u64::from(1000 / fps)),
                 timestamp_step: 90_000 / fps,
                 frame_index: 1,
+                max_prefeed_frames,
             })
         }
 
@@ -494,9 +533,15 @@ mod ffmpeg_impl {
         }
 
         fn next_frame(&mut self) -> Result<EncodedVideoFrame> {
+            let started = Instant::now();
             let deadline = Instant::now() + std::time::Duration::from_secs(2);
+            let mut fed_frames = 0_usize;
+            let mut input_elapsed = std::time::Duration::ZERO;
+            let input_started = Instant::now();
+            self.write_next_input_frame()?;
+            input_elapsed += input_started.elapsed();
+            fed_frames += 1;
             loop {
-                self.write_next_input_frame()?;
                 let now = Instant::now();
                 if now >= deadline {
                     let encoder = self.encoder;
@@ -513,13 +558,31 @@ mod ffmpeg_impl {
                         let frame_index = self.frame_index;
                         let timestamp_90khz = frame_index.saturating_mul(self.timestamp_step);
                         self.frame_index = self.frame_index.wrapping_add(1);
+                        if frame_index % 120 == 1 {
+                            debug!(
+                                fed_frames,
+                                frame_index,
+                                encoder = self.encoder,
+                                input_ms = input_elapsed.as_secs_f64() * 1000.0,
+                                output_wait_ms = started.elapsed().as_secs_f64() * 1000.0,
+                                encoded_bytes = data.len(),
+                                "encoder produced video frame"
+                            );
+                        }
                         return Ok(EncodedVideoFrame {
                             data,
                             frame_index,
                             timestamp_90khz,
                         });
                     }
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if fed_frames < self.max_prefeed_frames {
+                            let input_started = Instant::now();
+                            self.write_next_input_frame()?;
+                            input_elapsed += input_started.elapsed();
+                            fed_frames += 1;
+                        }
+                    }
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                         let encoder = self.encoder;
                         let diagnostics = self.ffmpeg_diagnostics();
@@ -528,6 +591,14 @@ mod ffmpeg_impl {
                 }
             }
         }
+    }
+
+    fn encoder_prefeed_frames_from_env() -> usize {
+        std::env::var("SUNRISE_ENCODER_PREFEED_FRAMES")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_ENCODER_PREFEED_FRAMES)
+            .clamp(1, MAX_ENCODER_PREFEED_FRAMES)
     }
 
     fn read_annex_b_frames<R: Read>(mut stdout: R, tx: mpsc::SyncSender<Vec<u8>>) {
@@ -592,7 +663,7 @@ mod ffmpeg_impl {
         append_encoder_args(&mut args, &options.encoder, fps);
         args.extend([
             "-vf".to_string(),
-            encoder_filter(&options.encoder).to_string(),
+            encoder_filter(&options.encoder, None),
             "-f".to_string(),
             "h264".to_string(),
             options.output_path.display().to_string(),
@@ -600,12 +671,22 @@ mod ffmpeg_impl {
         args
     }
 
-    fn ffmpeg_pipe_args(encoder: &str, width: u32, height: u32, fps: u32) -> Vec<String> {
+    fn ffmpeg_pipe_args(
+        encoder: &str,
+        width: u32,
+        height: u32,
+        fps: u32,
+        target: Option<VideoEncodeTarget>,
+    ) -> Vec<String> {
         let mut args = ffmpeg_input_args(encoder, width, height, fps);
         append_encoder_args(&mut args, encoder, fps);
         args.extend([
             "-vf".to_string(),
-            encoder_filter(encoder).to_string(),
+            encoder_filter(encoder, target),
+            "-flush_packets".to_string(),
+            "1".to_string(),
+            "-max_delay".to_string(),
+            "0".to_string(),
             "-f".to_string(),
             "h264".to_string(),
             "pipe:1".to_string(),
@@ -628,6 +709,10 @@ mod ffmpeg_impl {
             "-hide_banner".to_string(),
             "-loglevel".to_string(),
             "error".to_string(),
+            "-fflags".to_string(),
+            "nobuffer".to_string(),
+            "-flags".to_string(),
+            "low_delay".to_string(),
             "-y".to_string(),
             "-f".to_string(),
             "rawvideo".to_string(),
@@ -671,7 +756,9 @@ mod ffmpeg_impl {
                 "-preset".to_string(),
                 "p1".to_string(),
                 "-tune".to_string(),
-                "ll".to_string(),
+                "ull".to_string(),
+                "-zerolatency".to_string(),
+                "1".to_string(),
                 "-rc".to_string(),
                 "constqp".to_string(),
                 "-qp".to_string(),
@@ -694,6 +781,14 @@ mod ffmpeg_impl {
             args.extend([
                 "-preset".to_string(),
                 "veryfast".to_string(),
+                "-async_depth".to_string(),
+                "1".to_string(),
+                "-scenario".to_string(),
+                "remotegaming".to_string(),
+                "-low_delay_brc".to_string(),
+                "1".to_string(),
+                "-forced_idr".to_string(),
+                "1".to_string(),
                 "-look_ahead".to_string(),
                 "0".to_string(),
                 "-bf".to_string(),
@@ -704,11 +799,23 @@ mod ffmpeg_impl {
         }
     }
 
-    fn encoder_filter(encoder: &str) -> &'static str {
+    fn encoder_filter(encoder: &str, target: Option<VideoEncodeTarget>) -> String {
+        let scale = match target {
+            Some(target) => format!("scale={}:{}", target.width, target.height),
+            None => "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string(),
+        };
         if uses_qsv(encoder) {
-            "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=nv12,hwupload=extra_hw_frames=64"
+            format!("{scale},format=nv12,hwupload=extra_hw_frames=16")
         } else {
-            "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p"
+            format!("{scale},format=yuv420p")
+        }
+    }
+
+    fn normalize_target(target: VideoEncodeTarget) -> VideoEncodeTarget {
+        VideoEncodeTarget {
+            width: target.width.max(2) & !1,
+            height: target.height.max(2) & !1,
+            fps: target.fps.max(1),
         }
     }
 
@@ -785,12 +892,60 @@ mod ffmpeg_impl {
             assert!(args.windows(2).any(|pair| pair == ["-c:v", "h264_qsv"]));
             assert!(
                 args.contains(
-                    &"scale=trunc(iw/2)*2:trunc(ih/2)*2,format=nv12,hwupload=extra_hw_frames=64"
+                    &"scale=trunc(iw/2)*2:trunc(ih/2)*2,format=nv12,hwupload=extra_hw_frames=16"
                         .to_string()
                 )
             );
+            assert!(args.windows(2).any(|pair| pair == ["-fflags", "nobuffer"]));
+            assert!(args.windows(2).any(|pair| pair == ["-flags", "low_delay"]));
+            assert!(args.windows(2).any(|pair| pair == ["-async_depth", "1"]));
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["-scenario", "remotegaming"])
+            );
+            assert!(args.windows(2).any(|pair| pair == ["-low_delay_brc", "1"]));
+            assert!(args.windows(2).any(|pair| pair == ["-forced_idr", "1"]));
+            assert!(args.windows(2).any(|pair| pair == ["-look_ahead", "0"]));
+            assert!(args.windows(2).any(|pair| pair == ["-bf", "0"]));
             assert!(args.windows(2).any(|pair| pair == ["-g", "60"]));
             assert_eq!(args.last().map(String::as_str), Some("qsv.h264"));
+        }
+
+        #[test]
+        fn builds_low_latency_qsv_pipe_args_for_launch_target() {
+            let args = ffmpeg_pipe_args(
+                "h264_qsv",
+                2560,
+                1600,
+                60,
+                Some(VideoEncodeTarget {
+                    width: 1280,
+                    height: 720,
+                    fps: 60,
+                }),
+            );
+
+            assert!(
+                args.contains(
+                    &"scale=1280:720,format=nv12,hwupload=extra_hw_frames=16".to_string()
+                )
+            );
+            assert!(args.windows(2).any(|pair| pair == ["-framerate", "60"]));
+            assert!(args.windows(2).any(|pair| pair == ["-async_depth", "1"]));
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["-scenario", "remotegaming"])
+            );
+            assert!(args.windows(2).any(|pair| pair == ["-low_delay_brc", "1"]));
+            assert!(args.windows(2).any(|pair| pair == ["-flush_packets", "1"]));
+            assert!(args.windows(2).any(|pair| pair == ["-max_delay", "0"]));
+            assert_eq!(args.last().map(String::as_str), Some("pipe:1"));
+        }
+
+        #[test]
+        fn default_encoder_prefeed_is_small_for_latency() {
+            assert_eq!(DEFAULT_ENCODER_PREFEED_FRAMES, 3);
+            assert!(DEFAULT_ENCODER_PREFEED_FRAMES < MAX_ENCODER_PREFEED_FRAMES);
         }
 
         #[test]

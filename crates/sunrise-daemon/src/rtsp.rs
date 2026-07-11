@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
     sync::Arc,
     sync::atomic::{AtomicU32, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -14,7 +14,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
     task::JoinHandle,
-    time::{interval, timeout},
+    time::{MissedTickBehavior, interval, timeout},
 };
 use tracing::{debug, info, warn};
 
@@ -35,6 +35,7 @@ const VIDEO_PORT: u16 = 47998;
 const AUDIO_PORT: u16 = 48000;
 const CONTROL_PORT: u16 = 47999;
 const VIDEO_RTP_DUMP_DIR_ENV: &str = "SUNRISE_VIDEO_RTP_DUMP_DIR";
+const MAX_VIDEO_CONTROL_EVENTS_PER_FRAME: usize = 64;
 
 #[derive(Clone)]
 pub struct RtspState {
@@ -56,12 +57,32 @@ impl RtspState {
         self.control_crypto.set_key(key);
     }
 
-    pub(crate) fn clear_control_key(&self) {
-        self.control_crypto.clear_key();
+    pub(crate) async fn set_video_target(&self, target: Option<encoder::VideoEncodeTarget>) {
+        self.inner.lock().await.video_target = target;
     }
 
     pub(crate) fn subscribe_control_events(&self) -> broadcast::Receiver<control::ControlEvent> {
         self.control_crypto.subscribe()
+    }
+
+    pub(crate) async fn has_running_streams(&self) -> bool {
+        let session = self.inner.lock().await;
+        session.streams_started && session.stream_tasks.iter().any(|task| !task.is_finished())
+    }
+
+    pub(crate) async fn stop_streams(&self) {
+        let mut session = self.inner.lock().await;
+        for task in session.stream_tasks.drain(..) {
+            task.abort();
+        }
+        session.streams_started = false;
+        session.video_socket = None;
+        session.audio_socket = None;
+        session.video_target = None;
+        if let Some(task) = session.control_task.take() {
+            task.abort();
+        }
+        self.control_crypto.clear_key();
     }
 }
 
@@ -96,15 +117,15 @@ pub async fn serve_rtsp(addr: SocketAddr, state: AppState) -> Result<()> {
         .await
         .with_context(|| format!("failed to bind RTSP listener on {addr}"))?;
 
-    info!(%addr, "RTSP skeleton listening");
-    info!("TODO: replace RTSP skeleton with negotiated audio/video/control stream setup");
+    info!(%addr, "RTSP GameStream endpoint listening");
 
     loop {
         let (stream, remote) = listener.accept().await.context("RTSP accept failed")?;
+        info!(%remote, "accepted RTSP TCP connection");
         let state = state.clone();
         tokio::spawn(async move {
             if let Err(err) = handle_rtsp_connection(stream, remote, state).await {
-                debug!(%remote, error = %err, "RTSP connection ended");
+                info!(%remote, error = %err, "RTSP connection ended");
             }
         });
     }
@@ -165,6 +186,7 @@ struct RtspSessionState {
     control_task: Option<JoinHandle<()>>,
     stream_tasks: Vec<JoinHandle<()>>,
     streams_started: bool,
+    video_target: Option<encoder::VideoEncodeTarget>,
 }
 
 impl RtspState {
@@ -203,8 +225,9 @@ impl RtspState {
 
         if let Some(socket) = session.video_socket.clone() {
             let control_events = self.control_crypto.subscribe();
+            let video_target = session.video_target;
             session.stream_tasks.push(tokio::spawn(async move {
-                if let Err(err) = stream_video_rtp(socket, control_events).await {
+                if let Err(err) = stream_video_rtp(socket, control_events, video_target).await {
                     warn!(error = %err, "video RTP sender stopped");
                 }
             }));
@@ -221,20 +244,6 @@ impl RtspState {
                 }
             }));
         }
-    }
-
-    async fn stop_streams(&self) {
-        let mut session = self.inner.lock().await;
-        for task in session.stream_tasks.drain(..) {
-            task.abort();
-        }
-        session.streams_started = false;
-        session.video_socket = None;
-        session.audio_socket = None;
-        if let Some(task) = session.control_task.take() {
-            task.abort();
-        }
-        self.control_crypto.clear_key();
     }
 }
 
@@ -445,12 +454,15 @@ fn describe_sdp(source_ip: &str) -> String {
 async fn stream_video_rtp(
     socket: Arc<UdpSocket>,
     mut control_events: broadcast::Receiver<control::ControlEvent>,
+    video_target: Option<encoder::VideoEncodeTarget>,
 ) -> Result<()> {
     let client = wait_for_udp_ping(&socket, "video").await?;
-    let mut source = video_source_from_env()?;
+    let mut source = video_source_from_env(video_target)?;
     let mut packetizer = VideoPacketizer::new();
     let dump = VideoRtpDump::from_env();
     let mut ticker = interval(source.frame_interval());
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut sent_frames = 0_u64;
 
     info!(
         %client,
@@ -466,8 +478,16 @@ async fn stream_video_rtp(
                 .request_idr()
                 .context("failed to request an IDR frame from video source")?;
         }
+        let source_started = Instant::now();
         let frame = source.next_frame()?;
-        for packet in packetizer.packetize(&frame) {
+        let source_elapsed = source_started.elapsed();
+        let packetize_started = Instant::now();
+        let packets = packetizer.packetize(&frame);
+        let packetize_elapsed = packetize_started.elapsed();
+        let packet_count = packets.len();
+        let payload_bytes: usize = packets.iter().map(Vec::len).sum();
+        let send_started = Instant::now();
+        for packet in packets {
             if let Some(dump) = &dump
                 && let Err(err) = dump.write_packet(&packet)
             {
@@ -478,15 +498,39 @@ async fn stream_video_rtp(
                 .await
                 .context("failed to send video RTP packet")?;
         }
+        let send_elapsed = send_started.elapsed();
+        sent_frames = sent_frames.wrapping_add(1);
+        if sent_frames % 120 == 1 {
+            debug!(
+                sent_frames,
+                frame_index = frame.frame_index,
+                source_ms = source_elapsed.as_secs_f64() * 1000.0,
+                packetize_ms = packetize_elapsed.as_secs_f64() * 1000.0,
+                send_ms = send_elapsed.as_secs_f64() * 1000.0,
+                packet_count,
+                payload_bytes,
+                "sent video RTP frame"
+            );
+        }
     }
 }
 
 fn drain_video_control_events(rx: &mut broadcast::Receiver<control::ControlEvent>) -> bool {
     let mut idr_requested = false;
-    loop {
+    let mut drained = 0_usize;
+    while drained < MAX_VIDEO_CONTROL_EVENTS_PER_FRAME {
         match rx.try_recv() {
-            Ok(control::ControlEvent::IdrFrameRequested) => idr_requested = true,
-            Ok(event) => trace_video_control_event(event),
+            Ok(control::ControlEvent::IdrFrameRequested) => {
+                idr_requested = true;
+                drained += 1;
+            }
+            Ok(control::ControlEvent::Input(_)) => {
+                drained += 1;
+            }
+            Ok(event) => {
+                trace_video_control_event(event);
+                drained += 1;
+            }
             Err(broadcast::error::TryRecvError::Empty) => break,
             Err(broadcast::error::TryRecvError::Closed) => break,
             Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
@@ -494,6 +538,12 @@ fn drain_video_control_events(rx: &mut broadcast::Receiver<control::ControlEvent
                 idr_requested = true;
             }
         }
+    }
+    if drained == MAX_VIDEO_CONTROL_EVENTS_PER_FRAME {
+        debug!(
+            drained,
+            "left pending GameStream control events for next video frame"
+        );
     }
     idr_requested
 }
@@ -538,7 +588,9 @@ impl VideoRtpDump {
     }
 }
 
-fn video_source_from_env() -> Result<Box<dyn VideoSource>> {
+fn video_source_from_env(
+    target: Option<encoder::VideoEncodeTarget>,
+) -> Result<Box<dyn VideoSource>> {
     let video_source = env::var("SUNRISE_VIDEO_SOURCE").ok();
     let live_nvenc = env::var("SUNRISE_LIVE_NVENC").ok();
     let h264_path = env::var("SUNRISE_H264_PATH").ok();
@@ -557,14 +609,14 @@ fn video_source_from_env() -> Result<Box<dyn VideoSource>> {
                         error = %err,
                         "native D3D11 NVENC source failed; falling back to FFmpeg h264_nvenc capture source"
                     );
-                    encoder::ffmpeg_nvenc_video_source_from_env()
+                    encoder::ffmpeg_nvenc_video_source_from_env_with_target(target)
                         .context("failed to create FFmpeg h264_nvenc fallback source")
                 }
             }
         }
         VideoSourceChoice::Qsv => {
             info!("selected RTSP video source: qsv live capture");
-            encoder::qsv_video_source_from_env()
+            encoder::qsv_video_source_from_env_with_target(target)
         }
         VideoSourceChoice::AnnexB => {
             info!("selected RTSP video source: annex-b file");

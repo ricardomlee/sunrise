@@ -129,7 +129,7 @@ mod windows_capture_impl {
     use std::{
         fs,
         path::Path,
-        sync::mpsc::{self, Receiver, SyncSender},
+        sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
         thread,
         time::{Duration, Instant},
     };
@@ -484,7 +484,9 @@ mod windows_capture_impl {
         rx: Receiver<WgcFrameResult>,
         monitor_index: usize,
         monitor_name: Option<String>,
-        timeout: Duration,
+        first_frame_timeout: Duration,
+        last_frame: Option<CapturedVideoFrame>,
+        reused_frame_count: u64,
     }
 
     impl WgcCaptureSource {
@@ -509,7 +511,11 @@ mod windows_capture_impl {
                             rx,
                             monitor_index: info.index,
                             monitor_name: Some(info.name),
-                            timeout: Duration::from_millis(u64::from(options.timeout_ms.max(1000))),
+                            first_frame_timeout: Duration::from_millis(u64::from(
+                                options.timeout_ms.max(1000),
+                            )),
+                            last_frame: None,
+                            reused_frame_count: 0,
                         });
                     }
                     Err(err) => {
@@ -533,10 +539,54 @@ mod windows_capture_impl {
         }
 
         fn next_frame(&mut self) -> Result<CapturedVideoFrame> {
-            self.rx
-                .recv_timeout(self.timeout)
-                .context("timed out waiting for Windows Graphics Capture frame")?
-                .map_err(anyhow::Error::msg)
+            if self.last_frame.is_some() {
+                return match self.rx.try_recv() {
+                    Ok(result) => self.handle_frame_result(result),
+                    Err(TryRecvError::Empty) => self.reuse_last_frame(),
+                    Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!(
+                        "Windows Graphics Capture frame stream disconnected"
+                    )),
+                };
+            }
+
+            match self.rx.recv_timeout(self.first_frame_timeout) {
+                Ok(result) => self.handle_frame_result(result),
+                Err(RecvTimeoutError::Timeout) => Err(anyhow::anyhow!(
+                    "timed out waiting for first Windows Graphics Capture frame"
+                )),
+                Err(RecvTimeoutError::Disconnected) => Err(anyhow::anyhow!(
+                    "Windows Graphics Capture frame stream disconnected"
+                )),
+            }
+        }
+
+        fn handle_frame_result(&mut self, result: WgcFrameResult) -> Result<CapturedVideoFrame> {
+            match result {
+                Ok(frame) => {
+                    self.reused_frame_count = 0;
+                    self.last_frame = Some(frame.clone());
+                    Ok(frame)
+                }
+                Err(err) => Err(anyhow::Error::msg(err)),
+            }
+        }
+
+        fn reuse_last_frame(&mut self) -> Result<CapturedVideoFrame> {
+            let Some(frame) = self.last_frame.clone() else {
+                return Err(anyhow::anyhow!(
+                    "Windows Graphics Capture has no frame to reuse"
+                ));
+            };
+            self.reused_frame_count = self.reused_frame_count.saturating_add(1);
+            if self.reused_frame_count == 1 || self.reused_frame_count % 300 == 0 {
+                tracing::debug!(
+                    monitor_index = self.monitor_index,
+                    monitor_name = self.monitor_name.as_deref().unwrap_or(""),
+                    reused_frames = self.reused_frame_count,
+                    "reusing last Windows Graphics Capture frame while desktop is idle"
+                );
+            }
+            Ok(frame)
         }
     }
 
@@ -736,9 +786,14 @@ mod windows_capture_impl {
         Receiver<WgcFrameResult>,
     )> {
         let (tx, rx) = mpsc::sync_channel(8);
+        let cursor = if capture_cursor_from_env()? {
+            CursorCaptureSettings::WithCursor
+        } else {
+            CursorCaptureSettings::WithoutCursor
+        };
         let settings = Settings::new(
             monitor,
-            CursorCaptureSettings::WithoutCursor,
+            cursor,
             DrawBorderSettings::WithoutBorder,
             SecondaryWindowSettings::Default,
             MinimumUpdateIntervalSettings::Default,
@@ -749,6 +804,26 @@ mod windows_capture_impl {
         let control = WgcFrameCapture::start_free_threaded(settings)
             .context("failed to start Windows Graphics Capture")?;
         Ok((control, rx))
+    }
+
+    fn capture_cursor_from_env() -> Result<bool> {
+        match std::env::var("SUNRISE_CAPTURE_CURSOR") {
+            Ok(value) => parse_env_bool(&value).with_context(|| {
+                format!("failed to parse SUNRISE_CAPTURE_CURSOR={value:?} as a boolean")
+            }),
+            Err(std::env::VarError::NotPresent) => Ok(true),
+            Err(err) => Err(anyhow::anyhow!(
+                "failed to read SUNRISE_CAPTURE_CURSOR: {err}"
+            )),
+        }
+    }
+
+    fn parse_env_bool(value: &str) -> Result<bool> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => bail!("expected one of 1/0, true/false, yes/no, or on/off"),
+        }
     }
 
     fn wgc_frame_to_captured_frame(frame: &mut Frame) -> Result<CapturedVideoFrame> {

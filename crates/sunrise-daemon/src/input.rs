@@ -3,12 +3,15 @@ use tracing::warn;
 
 use crate::control::ControlEvent;
 
+const MAX_ABSOLUTE_MOUSE_MOVES_PER_INJECTION: usize = 4;
+
 #[cfg(all(target_os = "windows", feature = "input-windows"))]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN,
-    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+    VIRTUAL_KEY,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -44,6 +47,12 @@ pub(crate) enum InputEvent {
         delta_x: i16,
         delta_y: i16,
     },
+    MouseMoveAbsolute {
+        x: i16,
+        y: i16,
+        width: i16,
+        height: i16,
+    },
     MouseButton {
         action: ButtonAction,
         button: MouseButton,
@@ -58,11 +67,20 @@ pub(crate) async fn run_input_worker<S: InputSink>(
     mut events: broadcast::Receiver<ControlEvent>,
     sink: S,
 ) {
+    let mut injected_events = 0_u64;
     loop {
         match events.recv().await {
             Ok(ControlEvent::Input(event)) => {
-                if let Err(err) = sink.inject(event) {
-                    warn!(error = %err, ?event, "failed to inject Moonlight input");
+                match inject_coalesced_input(&mut events, &sink, event) {
+                    Ok(count) => {
+                        injected_events = injected_events.saturating_add(count);
+                        if injected_events % 120 == 0 {
+                            tracing::debug!(injected_events, "Moonlight input events injected");
+                        }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, ?event, "failed to inject Moonlight input");
+                    }
                 }
             }
             Ok(_) => {}
@@ -70,6 +88,65 @@ pub(crate) async fn run_input_worker<S: InputSink>(
                 warn!(skipped, "Moonlight input worker lagged");
             }
             Err(broadcast::error::RecvError::Closed) => break,
+        }
+    }
+}
+
+fn inject_coalesced_input<S: InputSink>(
+    events: &mut broadcast::Receiver<ControlEvent>,
+    sink: &S,
+    mut pending: InputEvent,
+) -> anyhow::Result<u64> {
+    let mut injected = 0_u64;
+    loop {
+        match pending {
+            InputEvent::MouseMoveRelative { delta_x, delta_y } => {
+                sink.inject(InputEvent::MouseMoveRelative { delta_x, delta_y })?;
+                return Ok(injected + 1);
+            }
+            InputEvent::MouseMoveAbsolute { .. } => {
+                let mut latest = pending;
+                let mut merged = 1_usize;
+                loop {
+                    if merged >= MAX_ABSOLUTE_MOUSE_MOVES_PER_INJECTION {
+                        sink.inject(latest)?;
+                        return Ok(injected + 1);
+                    }
+                    match events.try_recv() {
+                        Ok(ControlEvent::Input(next @ InputEvent::MouseMoveAbsolute { .. })) => {
+                            latest = next;
+                            merged += 1;
+                        }
+                        Ok(ControlEvent::Input(next)) => {
+                            sink.inject(latest)?;
+                            injected += 1;
+                            pending = next;
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(broadcast::error::TryRecvError::Empty) => {
+                            sink.inject(latest)?;
+                            return Ok(injected + 1);
+                        }
+                        Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                            warn!(
+                                skipped,
+                                "Moonlight input worker lagged while coalescing mouse"
+                            );
+                            sink.inject(latest)?;
+                            return Ok(injected + 1);
+                        }
+                        Err(broadcast::error::TryRecvError::Closed) => {
+                            sink.inject(latest)?;
+                            return Ok(injected + 1);
+                        }
+                    }
+                }
+            }
+            event => {
+                sink.inject(event)?;
+                return Ok(injected + 1);
+            }
         }
     }
 }
@@ -122,6 +199,26 @@ fn windows_input(event: InputEvent) -> anyhow::Result<INPUT> {
                 },
             },
         }),
+        InputEvent::MouseMoveAbsolute {
+            x,
+            y,
+            width,
+            height,
+        } => {
+            let dx = normalize_absolute_mouse_axis(x, width);
+            let dy = normalize_absolute_mouse_axis(y, height);
+            Ok(INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx,
+                        dy,
+                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                        ..Default::default()
+                    },
+                },
+            })
+        }
         InputEvent::MouseButton { action, button } => {
             let (flags, mouse_data) = match (button, action) {
                 (MouseButton::Left, ButtonAction::Down) => (MOUSEEVENTF_LEFTDOWN, 0),
@@ -147,6 +244,13 @@ fn windows_input(event: InputEvent) -> anyhow::Result<INPUT> {
             })
         }
     }
+}
+
+#[cfg(all(target_os = "windows", feature = "input-windows"))]
+fn normalize_absolute_mouse_axis(position: i16, maximum: i16) -> i32 {
+    let maximum = i32::from(maximum).max(1);
+    let position = i32::from(position).clamp(0, maximum);
+    position * 65_535 / maximum
 }
 
 #[cfg(test)]
@@ -186,6 +290,85 @@ mod tests {
         assert_eq!(*recorded.lock().unwrap(), vec![input]);
     }
 
+    #[tokio::test]
+    async fn worker_injects_relative_mouse_moves_before_click() {
+        let (tx, rx) = broadcast::channel(8);
+        let sink = RecordingSink::default();
+        let recorded = Arc::clone(&sink.events);
+
+        tx.send(ControlEvent::Input(InputEvent::MouseMoveRelative {
+            delta_x: 4,
+            delta_y: -3,
+        }))
+        .unwrap();
+        tx.send(ControlEvent::Input(InputEvent::MouseMoveRelative {
+            delta_x: 6,
+            delta_y: 5,
+        }))
+        .unwrap();
+        tx.send(ControlEvent::Input(InputEvent::MouseButton {
+            action: ButtonAction::Down,
+            button: MouseButton::Left,
+        }))
+        .unwrap();
+        drop(tx);
+
+        run_input_worker(rx, sink).await;
+
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec![
+                InputEvent::MouseMoveRelative {
+                    delta_x: 4,
+                    delta_y: -3,
+                },
+                InputEvent::MouseMoveRelative {
+                    delta_x: 6,
+                    delta_y: 5,
+                },
+                InputEvent::MouseButton {
+                    action: ButtonAction::Down,
+                    button: MouseButton::Left,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_coalesces_absolute_mouse_moves_to_latest_position() {
+        let (tx, rx) = broadcast::channel(8);
+        let sink = RecordingSink::default();
+        let recorded = Arc::clone(&sink.events);
+
+        tx.send(ControlEvent::Input(InputEvent::MouseMoveAbsolute {
+            x: 100,
+            y: 200,
+            width: 1279,
+            height: 719,
+        }))
+        .unwrap();
+        tx.send(ControlEvent::Input(InputEvent::MouseMoveAbsolute {
+            x: 300,
+            y: 400,
+            width: 1279,
+            height: 719,
+        }))
+        .unwrap();
+        drop(tx);
+
+        run_input_worker(rx, sink).await;
+
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec![InputEvent::MouseMoveAbsolute {
+                x: 300,
+                y: 400,
+                width: 1279,
+                height: 719,
+            }]
+        );
+    }
+
     #[cfg(all(target_os = "windows", feature = "input-windows"))]
     #[test]
     fn builds_relative_mouse_windows_input() {
@@ -202,6 +385,30 @@ mod tests {
         assert_eq!(mouse.dx, -12);
         assert_eq!(mouse.dy, 7);
         assert!(mouse.dwFlags.contains(MOUSEEVENTF_MOVE));
+    }
+
+    #[cfg(all(target_os = "windows", feature = "input-windows"))]
+    #[test]
+    fn builds_absolute_mouse_windows_input() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
+        };
+
+        let input = windows_input(InputEvent::MouseMoveAbsolute {
+            x: 1279,
+            y: 719,
+            width: 1279,
+            height: 719,
+        })
+        .unwrap();
+
+        assert_eq!(input.r#type, INPUT_MOUSE);
+        let mouse = unsafe { input.Anonymous.mi };
+        assert_eq!(mouse.dx, 65_535);
+        assert_eq!(mouse.dy, 65_535);
+        assert!(mouse.dwFlags.contains(MOUSEEVENTF_MOVE));
+        assert!(mouse.dwFlags.contains(MOUSEEVENTF_ABSOLUTE));
+        assert!(mouse.dwFlags.contains(MOUSEEVENTF_VIRTUALDESK));
     }
 
     #[cfg(all(target_os = "windows", feature = "input-windows"))]
