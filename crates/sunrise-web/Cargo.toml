@@ -9,7 +9,7 @@ rust-version.workspace = true
 [dependencies]
 anyhow = "1"
 aes = "0.8"
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 hex = "0.4"
 serde_json = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
@@ -21,11 +21,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(windows)'.dependencies]
 nvenc = { version = "0.1", optional = true }
-windows = { version = "0.62", optional = true, features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_System_Variant", "Win32_UI_Input_KeyboardAndMouse"] }
+windows = { version = "0.62", optional = true, features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_System_Variant", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Gdi"] }
 windows-capture = { version = "2.0", optional = true }
 
 [features]
-capture-windows = ["dep:windows-capture", "dep:windows"]
+wasapi = ["dep:windows"]
+capture-windows = ["dep:windows-capture", "wasapi"]
 native-nvenc = ["capture-windows", "dep:nvenc"]
 
 [lints.rust]

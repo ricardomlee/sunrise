@@ -27,7 +27,7 @@ pub(crate) const AUDIO_CHANNELS: u16 = 2;
 pub(crate) const AUDIO_FRAME_SAMPLES_PER_CHANNEL: usize = 960;
 #[cfg(feature = "audio-windows")]
 const AUDIO_MAX_OPUS_PACKET_BYTES: usize = 1275;
-#[cfg(all(target_os = "windows", feature = "audio-windows"))]
+#[cfg(all(target_os = "windows", feature = "wasapi"))]
 const AUDIO_CAPTURE_WAIT_TIMEOUT: Duration = Duration::from_millis(100);
 
 pub(crate) struct EncodedVideoFrame {
@@ -37,6 +37,11 @@ pub(crate) struct EncodedVideoFrame {
 }
 
 pub(crate) trait VideoSource: Send {
+    // The DISPLAY number of the monitor actually opened, including fallback.
+    #[allow(dead_code)]
+    fn display_number(&self) -> Option<usize> {
+        None
+    }
     fn description(&self) -> &str;
     fn frame_count_hint(&self) -> Option<usize>;
     fn frame_interval(&self) -> Duration;
@@ -644,17 +649,18 @@ impl OpusFrameEncoder for LibOpusEncoder {
     }
 }
 
-#[cfg(all(target_os = "windows", feature = "audio-windows"))]
+#[cfg(all(target_os = "windows", feature = "wasapi"))]
 pub(crate) struct WasapiLoopbackCapture {
-    _com: ComApartment,
     audio_client: windows::Win32::Media::Audio::IAudioClient,
     capture_client: windows::Win32::Media::Audio::IAudioCaptureClient,
     format: WasapiSampleFormat,
     pending: Vec<f32>,
     description: String,
+    // COM must outlive the capture and audio clients.
+    _com: ComApartment,
 }
 
-#[cfg(all(target_os = "windows", feature = "audio-windows"))]
+#[cfg(all(target_os = "windows", feature = "wasapi"))]
 impl WasapiLoopbackCapture {
     pub(crate) fn new() -> Result<Self> {
         use windows::Win32::{
@@ -771,7 +777,7 @@ impl WasapiLoopbackCapture {
     }
 }
 
-#[cfg(all(target_os = "windows", feature = "audio-windows"))]
+#[cfg(all(target_os = "windows", feature = "wasapi"))]
 impl Drop for WasapiLoopbackCapture {
     fn drop(&mut self) {
         unsafe {
@@ -780,10 +786,10 @@ impl Drop for WasapiLoopbackCapture {
     }
 }
 
-#[cfg(all(target_os = "windows", feature = "audio-windows"))]
+#[cfg(all(target_os = "windows", feature = "wasapi"))]
 unsafe impl Send for WasapiLoopbackCapture {}
 
-#[cfg(all(target_os = "windows", feature = "audio-windows"))]
+#[cfg(all(target_os = "windows", feature = "wasapi"))]
 impl PcmAudioCapture for WasapiLoopbackCapture {
     fn description(&self) -> &str {
         &self.description
@@ -811,12 +817,12 @@ impl PcmAudioCapture for WasapiLoopbackCapture {
     }
 }
 
-#[cfg(all(target_os = "windows", feature = "audio-windows"))]
+#[cfg(all(target_os = "windows", feature = "wasapi"))]
 struct ComApartment {
     uninitialize: bool,
 }
 
-#[cfg(all(target_os = "windows", feature = "audio-windows"))]
+#[cfg(all(target_os = "windows", feature = "wasapi"))]
 impl ComApartment {
     fn new() -> Result<Self> {
         use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
@@ -827,7 +833,7 @@ impl ComApartment {
     }
 }
 
-#[cfg(all(target_os = "windows", feature = "audio-windows"))]
+#[cfg(all(target_os = "windows", feature = "wasapi"))]
 impl Drop for ComApartment {
     fn drop(&mut self) {
         if self.uninitialize {
@@ -838,7 +844,7 @@ impl Drop for ComApartment {
     }
 }
 
-#[cfg(all(target_os = "windows", feature = "audio-windows"))]
+#[cfg(all(target_os = "windows", feature = "wasapi"))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum WasapiSampleFormat {
     Float32,
@@ -846,7 +852,7 @@ enum WasapiSampleFormat {
     Unsupported,
 }
 
-#[cfg(all(target_os = "windows", feature = "audio-windows"))]
+#[cfg(all(target_os = "windows", feature = "wasapi"))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct WasapiMixFormat {
     sample_rate: u32,
@@ -856,7 +862,7 @@ struct WasapiMixFormat {
     sample_format: WasapiSampleFormat,
 }
 
-#[cfg(all(target_os = "windows", feature = "audio-windows"))]
+#[cfg(all(target_os = "windows", feature = "wasapi"))]
 impl WasapiMixFormat {
     unsafe fn from_ptr(format: *const windows::Win32::Media::Audio::WAVEFORMATEX) -> Self {
         use windows::Win32::Media::{
@@ -1517,7 +1523,7 @@ mod tests {
         assert_eq!(second.payload, vec![0xAA, 0x40]);
     }
 
-    #[cfg(all(target_os = "windows", feature = "audio-windows"))]
+    #[cfg(all(target_os = "windows", feature = "wasapi"))]
     #[test]
     fn wasapi_mix_format_gate_accepts_only_current_opus_rtp_shape() {
         assert!(

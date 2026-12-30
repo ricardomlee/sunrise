@@ -250,12 +250,210 @@ def test_web_only(browser, link):
     print("PASS manual WebCodecs mode and bounded retry budget")
 
 
+def test_policy(browser, link):
+    """A custom client may try capabilities the viewer doesn't expose."""
+    page = browser.new_page()
+    page.goto(ORIGIN)
+    results = page.evaluate("""async token => {
+        const auth = {Authorization:'Bearer '+token};
+        const bad = await fetch('/frames',{method:'POST',headers:{...auth,'x-sunrise-quality':'bogus'}});
+        const video = await fetch('/frames',{method:'POST',headers:auth});
+        const id = video.headers.get('x-sunrise-session');
+        const take = ws => new Promise(resolve=>{
+            const timer=setTimeout(()=>resolve('timeout'),4000);
+            ws.onmessage=e=>{clearTimeout(timer);resolve(e.data)};
+            ws.onclose=()=>{clearTimeout(timer);resolve('closed')};
+        });
+        const open = async hello => {
+            const ws=new WebSocket('ws://'+location.host+'/companion');
+            const p=take(ws);
+            ws.onopen=()=>ws.send(hello);
+            return [ws,await p];
+        };
+        const authline = id+' '+auth.Authorization;
+        const [,wrong] = await open(id+' Bearer wrong');
+        const [,stale] = await open('old '+auth.Authorization);
+        const [socket,mode] = await open(authline);
+        const [,second] = await open(authline);
+        const command = async line => {const r=take(socket);socket.send(line);return await r};
+        const control=await command('input on');
+        const audio=await command('audio on');
+        const revoked=take(socket);
+        await fetch('/stop',{method:'POST',headers:auth,body:id});
+        await video.body.cancel();
+        return [bad.status,wrong,stale,mode,second,control,audio,await revoked];
+    }""", link.split("#")[1])
+    assert results == [400, "closed", "closed", "ready 0 0", "closed", "denied", "denied", "closed"], results
+    page.close()
+    print("PASS host-side device denial, malformed quality, stale and duplicate sockets, session revocation")
+
+
+def test_companion(browser, link):
+    """Exercise the actual WS policy and meter on the local read-only host."""
+    page = browser.new_page()
+    errors = []
+    sessions = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+
+    def record(response):
+        if response.status == 200 and response.url.endswith("/frames"):
+            sessions.append(response.headers["x-sunrise-session"])
+
+    page.on("response", record)
+    page.goto(ORIGIN)
+    page.locator("#web-only").check()
+    page.locator("#key").fill(link)
+    page.locator("#connect").click()
+    page.locator("body[data-state=live]").wait_for(timeout=8000)
+    page.locator("#settings").click()
+    page.locator("#rate", has_text="Mbps").wait_for(timeout=6000)
+    assert float(page.locator("#rate").inner_text().split()[0]) > 0
+    assert page.locator("#rtt").inner_text().endswith("ms")
+    assert page.locator("#quality").is_disabled()
+    assert not page.locator("#control").is_visible()
+    assert not page.locator("#sound").is_visible()
+    page.locator("#recover").uncheck()
+    page.locator("#dismiss").click()
+    check_status("/stop", 204, link.split("#")[1], body=sessions[0].encode())
+    page.locator("body[data-state=idle]").wait_for(timeout=5000)
+    page.wait_for_timeout(1500)
+    assert len(sessions) == 1 and not errors, errors
+    page.locator("#change").click()
+    assert page.locator("#key").is_visible() and not page.locator("#key").input_value()
+    page.close()
+    print("PASS authenticated telemetry, read-only UI, recovery opt-out and changing a link")
+
+
+def test_devices(browser, link):
+    """A browser-only device double. No OS input injection or speaker capture."""
+    context = browser.new_context(has_touch=True, viewport={"width": 1080, "height": 760})
+    page = context.new_page()
+    errors, events, profiles = [], [], []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+
+    def socket(route):
+        def receive(msg):
+            if " Bearer " in msg:
+                route.send("ready 1 1")
+            elif msg.startswith("ping "):
+                route.send("stats " + msg.split()[1] + " 16000")
+            else:
+                events.append(msg)
+                if msg == "input on":
+                    route.send("input on")
+                if msg == "audio on":
+                    route.send("audio on")
+                    route.send(bytes([0,64,0,192]) * 960)
+
+        route.on_message(receive)
+
+    page.route_web_socket("**/companion", socket)
+    page.add_init_script("""{
+        const fetch = window.fetch.bind(window);
+        window.fetch = async (req, ...args) => {
+            let response = await fetch(req, ...args);
+            if (req.url && req.url.endsWith('/frames') && response.status === 200) {
+                const h = new Headers(response.headers);
+                h.set('x-sunrise-source','desktop');
+                response = new Response(response.body,{headers:h});
+            }
+            return response;
+        };
+        const start = AudioBufferSourceNode.prototype.start;
+        AudioBufferSourceNode.prototype.start = function(...args) {
+            window.pcm = [this.buffer.sampleRate,this.buffer.length,
+                          this.buffer.getChannelData(0)[0],this.buffer.getChannelData(1)[0]];
+            return start.apply(this,args);
+        };
+    }""")
+    page.on("request", lambda r: profiles.append(r.headers.get("x-sunrise-quality"))
+            if r.url.endswith("/frames") else None)
+    page.goto(ORIGIN)
+    page.locator("#web-only").check()
+    page.locator("#key").fill(link)
+    page.locator("#connect").click()
+    page.locator("#sound").wait_for(timeout=8000)
+    assert not events
+    page.locator("#sound").click()
+    page.wait_for_function("window.pcm !== undefined", timeout=4000)
+    assert page.evaluate("window.pcm") == [48000, 960, 0.5, -0.5]
+    page.locator("#settings").click()
+    page.locator("#volume").fill("42")
+    assert page.locator("#gain").inner_text() == "42%"
+    page.locator("#quality").select_option("smooth")
+    page.screenshot(path=str(OUT / "settings.png"))
+    page.locator("#apply").click()
+    page.locator("#control").wait_for(timeout=8000)
+    assert profiles == ["host", "smooth"], profiles
+    assert page.locator("#sound").get_attribute("aria-pressed") == "false"
+    page.locator("#control").click()
+    page.locator("#stage.controlling").wait_for(timeout=4000)
+    box = page.locator("#stage").bounding_box()
+    cx, cy = box["width"]/2, box["y"] + box["height"]/2
+    # The stage is taller than the 16:9 picture. Click the upper bar first.
+    page.mouse.click(cx, box["y"] + 1)
+    page.wait_for_timeout(100)
+    assert "button 0 1" not in events, events
+    page.mouse.click(cx, cy)
+    page.keyboard.press("Control+a")
+    page.mouse.wheel(0, 120)
+    page.touchscreen.tap(cx, cy)
+    page.wait_for_timeout(200)
+    assert "move 32768 32768" in events, events
+    assert events.count("button 0 1") == events.count("button 0 0") == 2, events
+    for msg in ["key ControlLeft 1", "key KeyA 1", "key KeyA 0", "key ControlLeft 0", "wheel -120"]:
+        assert msg in events, events
+    # Touch-specific gestures also work when no physical touch device exists.
+    page.evaluate("""([x,y])=>{
+        const stage=document.getElementById('stage');
+        const finger=(phase,id,dy)=>stage.dispatchEvent(new PointerEvent('pointer'+phase,
+           {pointerId:id,isPrimary:id===11,pointerType:'touch',clientX:x,clientY:y+dy,
+            buttons:phase==='up'?0:1,bubbles:true,cancelable:true}));
+        finger('down',11,0);finger('move',11,16);finger('up',11,16);
+        finger('down',11,0);finger('down',12,0);finger('move',12,20);
+        finger('up',12,20);finger('up',11,0);
+        window.hold=finger;finger('down',11,0);
+    }""",[cx,cy])
+    page.wait_for_timeout(620)
+    page.evaluate("window.hold('up',11,0)")
+    page.wait_for_timeout(150)
+    assert "wheel 80" in events and "button 2 1" in events and "button 2 0" in events, events
+    assert events.count("button 0 1") == events.count("button 0 0") == 3, events
+    page.keyboard.press("Escape")
+    page.locator("#stage.controlling").wait_for(state="detached")
+    page.locator("#control").click()
+    page.locator("#stage.controlling").wait_for()
+    page.evaluate("window.dispatchEvent(new Event('blur'))")
+    page.wait_for_timeout(100)
+    assert events.count("input off") == 2, events
+    assert not page.locator("#notice").is_visible()
+    page.locator("#full").click()
+    page.locator("#stage:fullscreen").wait_for()
+    page.locator("#full-control").click()
+    page.locator("#stage.controlling").wait_for(timeout=4000)
+    page.locator("#full-control").click()
+    page.locator("#stage.controlling").wait_for(state="detached")
+    page.locator("#exit-full").click()
+    page.locator("#stage:fullscreen").wait_for(state="detached")
+    for w, h in [(375, 720), (667, 375), (320, 568)]:
+        page.set_viewport_size({"width": w, "height": h})
+        assert page.evaluate("document.body.scrollWidth <= innerWidth")
+        page.screenshot(path=str(OUT / f"controls-{w}.png"))
+    with page.expect_response(lambda r: r.url.endswith("/stop") and r.status == 204):
+        page.locator("#stop").click()
+    context.close()
+    assert not errors, errors
+    print("PASS mock devices: PCM stereo, volume, quality request, letterbox, mouse, touch, keys, Esc and blur")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("host", type=Path)
     parser.add_argument("--chrome")
     parser.add_argument("--recovery", action="store_true",
                         help="Also test WebRTC interruptions on an isolated loopback network")
+    parser.add_argument("--devices", action="store_true",
+                        help="Test viewer controls with simulated input and audio (Playwright 1.48+)")
     args = parser.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     test = OUT / "test.h264"
@@ -277,10 +475,14 @@ def main():
             flags = ["--allow-loopback-in-peer-connection",
                      "--disable-features=WebRtcHideLocalIpsWithMdns"] if args.recovery else []
             browser = pw.chromium.launch(executable_path=args.chrome, args=flags)
+            test_policy(browser, link)
             test_viewer(browser, link)
             test_late_reply(browser, link)
             test_session_errors(browser, link)
             test_web_only(browser, link)
+            test_companion(browser, link)
+            if args.devices:
+                test_devices(browser, link)
             if args.recovery:
                 test_recovery(browser, link)
             browser.close()

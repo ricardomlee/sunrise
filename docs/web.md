@@ -1,8 +1,8 @@
 # Sunrise Web preview
 
-The read-only Web host runs independently of the GameStream daemon. It needs an
+The Web host runs independently of the GameStream daemon. It needs an
 interactive desktop in the intended Windows session. It never switches sessions,
-installs a driver, enables a firewall rule, or opens keyboard or microphone input.
+installs a driver, enables a firewall rule, or captures a microphone. The default is silent, view-only streaming.
 
 ## Build on Windows x64
 
@@ -37,7 +37,61 @@ If ICE fails or the browser cannot render a first frame, the viewer switches to
 same-origin HTTP streaming and a native WebCodecs decoder. Neither path uses a relay
 configured by this app. Tailnet routing and access policy remain under Tailscale.
 
+## Opt in on the host
+
+Start with the least access you need. Stop the previous instance before changing
+flags. Each launch generates a different private link. Anyone who has that link
+and can reach the host can use **all** the capabilities granted on that launch.
+The browser controls are convenience switches. Keep the full link private.
+
+| Host command | Capabilities |
+| --- | --- |
+| `.\target\release\sunrise-web.exe --tailscale` | Video only |
+| `.\target\release\sunrise-web.exe --tailscale --audio` | Video and system playback |
+| `.\target\release\sunrise-web.exe --tailscale --allow-input` | Video and remote control |
+| `.\target\release\sunrise-web.exe --tailscale --audio --allow-input` | Video, system playback and control |
+
+Omit `--tailscale` for loopback. Avoid enabling sound when playing back into
+the same Windows audio device being captured. Test-file replay rejects both
+device flags. Use only on your own active desktop with a trusted viewer.
+
+- Choose **开启声音** to listen, then use the settings slider for local volume.
+  WASAPI captures the default speaker mix, including notifications and other apps.
+  The endpoint must use 48 kHz stereo float32 or int16. The stream uses 20 ms
+  stereo PCM16 packets (about 1.54 Mbps extra). Output is scheduled by Web Audio
+  with a short queue. Audio and video have independent clocks. A failed audio
+  device leaves the video running.
+- Choose **启用控制** to focus the video. Click, drag, scroll, or use the physical
+  keyboard. Tap for left click, hold still for over 550 ms for right click,
+  drag with one finger, or move a second finger vertically to scroll. The viewer
+  excludes letterboxing. Windows maps the position to the captured monitor.
+  Keyboard shortcuts act on the foreground Windows application. Browser and OS
+  shortcuts can stay local. This mode uses absolute pointer input. It does not
+  provide raw mouse lock, IME text injection, clipboard sync or gamepads.
+- Use **Esc** or **释放控制** to release input. Loss of focus, a hidden tab,
+  a broken control socket and a video transport switch all release held keys
+  and buttons. Re-enable control explicitly after reconnecting. Windows can
+  reject input to a higher-integrity application. The host does not elevate.
+- In **串流设置**, select a profile and use **应用并重连**. Native NVENC and FFmpeg
+  NVENC retain the display dimensions. The choices set target frame rate and
+  average encoder bitrate. Actual throughput depends on content and hardware.
+  File replay has a fixed encoded quality. The panel reports encoded video
+  throughput, control-socket round-trip time and recovery count. RTT excludes
+  video capture, encoding, decoding and presentation time.
+
+| Profile | Frames per second | Target Mbps |
+| --- | ---: | ---: |
+| 跟随主机 | Host setting | Host setting |
+| 省流 | 24 | 6 |
+| 均衡 | 30 | 12 |
+| 清晰 | 30 | 25 |
+| 流畅 | 60 | 32 |
+
 ## Recovering during playback
+
+The settings panel can disable automatic recovery after a picture has appeared.
+Initial connection can still try the fallback. **更换链接** clears the current
+code from the disconnected viewer so you can paste a newly generated link.
 
 A live WebRTC stream switches to the same-origin WebCodecs path if the peer closes
 or fails, or if the visible tab stops presenting new frames for 4.5 seconds.
@@ -105,6 +159,15 @@ notification, then interrupts the fallback HTTP stream. The test launches its
 own browser instance with loopback ICE enabled and mDNS address hiding disabled.
 Use those flags only in the isolated test environment.
 
+Add `--devices` to the script with Playwright 1.48 or later to simulate a
+permitted device socket in the browser. It checks decoded stereo samples,
+volume, quality selection, mouse and touch mapping, keyboard input, focus
+loss and narrow layouts. These checks never inject input on the host. A Windows
+hardware test should also verify both transports using a separate laptop,
+a disposable text editor window and a short sound played through the default
+speaker device. Disconnect with a modifier held and verify it is released.
+Run a video-only instance separately and verify device controls are absent.
+
 To test without desktop capture, set SUNRISE_VIDEO_SOURCE=file and SUNRISE_H264_PATH
 to an inspected 30 fps Annex B stream starting with SPS, PPS and IDR. The client marks
 it as a test video. File mode never activates on desktop failure.
@@ -113,7 +176,12 @@ it as a test video. File mode never activates on desktop failure.
 
 Rust owns the native host, browser logic and viewer lifecycle. wasm-bindgen provides
 JavaScript bindings. Chrome or Edge performs H.264 decoding. SDP offers contain one
-receive-only video track. There is no audio, input, ICE server or public listener.
+receive-only video track. No ICE server or public listener is configured.
+An optional same-origin WebSocket serves measurements, input and speaker
+packets for both video transports. The first message must present the bearer
+and current session ID within three seconds. It allows one socket per video
+session. A five-second missing heartbeat closes the socket. Session teardown
+revokes it. No keys or audio samples are logged.
 The HTTP fallback sends a length-prefixed Annex B stream and draws decoded frames
 on a canvas. Its 16-byte header is defined in crates/sunrise-web/src/frames.rs.
 A zero-length record ends the HTTP stream with a one-byte error category.

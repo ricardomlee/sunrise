@@ -6,7 +6,9 @@ This is intentionally not a full Sunshine replacement. The current milestone onl
 
 ## Browser preview
 
-For the independent read-only Windows host and Rust/WASM viewer, see [Sunrise Web](docs/web.md).
+[Sunrise Web](docs/web.md) provides a Windows desktop host and Rust/WASM browser viewer.
+It starts in view-only mode. The host can separately allow playback of system audio
+and remote keyboard, mouse and touch control.
 
 ## Agent Quickstart
 

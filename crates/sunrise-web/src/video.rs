@@ -6,7 +6,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -24,6 +24,62 @@ pub enum Source {
     Desktop,
     #[cfg(all(windows, feature = "capture-windows"))]
     FfmpegNvenc,
+}
+
+/// An allowlist keeps arbitrary encoder arguments out of the HTTP interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Quality {
+    #[default]
+    Host,
+    Saver,
+    Balanced,
+    Sharp,
+    Smooth,
+}
+impl Quality {
+    pub fn parse(value: &[u8]) -> Option<Self> {
+        Some(match value {
+            b"host" => Self::Host,
+            b"saver" => Self::Saver,
+            b"balanced" => Self::Balanced,
+            b"sharp" => Self::Sharp,
+            b"smooth" => Self::Smooth,
+            _ => return None,
+        })
+    }
+
+    #[cfg(any(test, all(windows, feature = "capture-windows")))]
+    fn settings(self) -> Option<(u32, u32)> {
+        Some(match self {
+            Self::Host => return None,
+            Self::Saver => (24, 6_000_000),
+            Self::Balanced => (30, 12_000_000),
+            Self::Sharp => (30, 25_000_000),
+            Self::Smooth => (60, 32_000_000),
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct Stats {
+    pub bytes: AtomicU64,
+    pub display: AtomicUsize,
+}
+
+#[derive(Clone)]
+pub struct Stream {
+    pub source: Source,
+    quality: Quality,
+    pub stats: Arc<Stats>,
+}
+impl Stream {
+    pub fn new(source: Source, quality: Quality) -> Self {
+        Self {
+            source,
+            quality,
+            stats: Arc::default(),
+        }
+    }
 }
 
 fn check_file(path: &Path) -> Result<()> {
@@ -119,7 +175,11 @@ impl Source {
         }
     }
 
-    fn open(self) -> Result<Box<dyn VideoSource>> {
+    fn open(self, _quality: Quality) -> Result<Box<dyn VideoSource>> {
+        #[cfg(all(windows, feature = "capture-windows"))]
+        let profile = _quality
+            .settings()
+            .map(|(fps, bitrate)| crate::encoder::WebQuality { fps, bitrate });
         match self {
             Self::File => {
                 let source = media::AnnexBVideoSource::from_env();
@@ -130,12 +190,10 @@ impl Source {
                 Ok(Box::new(source))
             }
             #[cfg(all(windows, feature = "native-nvenc"))]
-            Self::Desktop => crate::encoder::paced_native_nvenc_source()
+            Self::Desktop => crate::encoder::paced_native_nvenc_source(profile)
                 .context("DXGI/NVENC unavailable in this Windows session"),
             #[cfg(all(windows, feature = "capture-windows"))]
-            Self::FfmpegNvenc => {
-                crate::encoder::ffmpeg_nvenc_video_source_from_env_with_target(None)
-            }
+            Self::FfmpegNvenc => crate::encoder::web_ffmpeg_source(profile),
         }
     }
 }
@@ -146,7 +204,7 @@ pub struct Feed {
 }
 
 impl Feed {
-    pub async fn start(source: Source) -> Result<Self> {
+    pub async fn start(stream: Stream) -> Result<Self> {
         let lease = tokio::time::timeout(Duration::from_secs(4), CAPTURE.acquire())
             .await
             .context("previous capture worker still exiting")??;
@@ -157,7 +215,7 @@ impl Feed {
             .name("sunrise-capture".into())
             .spawn(move || {
                 let _lease = lease;
-                if let Err(err) = produce(source, &tx, &flag) {
+                if let Err(err) = produce(stream, &tx, &flag) {
                     let _ = tx.blocking_send(Err(err));
                 }
             })?;
@@ -168,12 +226,13 @@ impl Feed {
     }
 }
 
-fn produce(source: Source, tx: &mpsc::Sender<Result<Vec<u8>>>, idr: &AtomicBool) -> Result<()> {
+fn produce(stream: Stream, tx: &mpsc::Sender<Result<Vec<u8>>>, idr: &AtomicBool) -> Result<()> {
+    let source = stream.source;
     if tx.is_closed() {
         return Ok(());
     }
     ensure!(!source.disconnected(), "Windows session disconnected");
-    let mut camera = match source.open() {
+    let mut camera = match source.open(stream.quality) {
         Ok(video) => video,
         Err(e) if !matches!(source, Source::File) && !tx.is_closed() => {
             tracing::warn!("capture startup failed, retrying once: {e:#}");
@@ -182,11 +241,17 @@ fn produce(source: Source, tx: &mpsc::Sender<Result<Vec<u8>>>, idr: &AtomicBool)
                 return Ok(());
             }
             ensure!(!source.disconnected(), "Windows session disconnected");
-            source.open().context("capture unavailable after retry")?
+            source
+                .open(stream.quality)
+                .context("capture unavailable after retry")?
         }
         Err(e) => return Err(e),
     };
-    tracing::info!(source = camera.description(), "capture opened");
+    stream.stats.display.store(
+        camera.display_number().unwrap_or_default(),
+        Ordering::Release,
+    );
+    tracing::info!(source = camera.description(), quality=?stream.quality, "capture opened");
     let interval = if matches!(source, Source::File) {
         Duration::from_secs_f64(1.0 / 30.0)
     } else {
@@ -208,9 +273,11 @@ fn produce(source: Source, tx: &mpsc::Sender<Result<Vec<u8>>>, idr: &AtomicBool)
         }
         let frame = camera.next_frame()?;
         ensure!(!frame.data.is_empty(), "empty H.264 access unit");
+        let size = frame.data.len() as u64;
         if tx.blocking_send(Ok(frame.data)).is_err() {
             break;
         }
+        stream.stats.bytes.fetch_add(size, Ordering::Relaxed);
         next = (next + interval).max(Instant::now());
     }
     Ok(())
@@ -219,10 +286,29 @@ fn produce(source: Source, tx: &mpsc::Sender<Result<Vec<u8>>>, idr: &AtomicBool)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn profiles_are_bounded_and_explicit() {
+        for (name, expected) in [
+            ("host", None),
+            ("saver", Some((24, 6_000_000))),
+            ("balanced", Some((30, 12_000_000))),
+            ("sharp", Some((30, 25_000_000))),
+            ("smooth", Some((60, 32_000_000))),
+        ] {
+            assert_eq!(
+                Quality::parse(name.as_bytes()).unwrap().settings(),
+                expected
+            );
+        }
+        for bad in ["", "saver -i x", "4k", "1000"] {
+            assert_eq!(Quality::parse(bad.as_bytes()), None);
+        }
+    }
+
     #[tokio::test]
     async fn capture_must_wait_for_previous_worker() {
         let finishing = CAPTURE.acquire().await.unwrap();
-        let waiting = Feed::start(Source::File);
+        let waiting = Feed::start(Stream::new(Source::File, Quality::Host));
         tokio::pin!(waiting);
         assert!(
             tokio::time::timeout(Duration::from_millis(30), &mut waiting)

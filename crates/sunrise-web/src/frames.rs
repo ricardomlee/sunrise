@@ -1,6 +1,6 @@
 //! HTTP fallback. Each message is exactly one Annex B access unit.
 //! Header: u32 length, u8 IDR, 3 bytes from SPS (AVC codec), u64 time in us. Little endian.
-use crate::video::{Feed, Source};
+use crate::video::{Feed, Stream};
 use anyhow::{Context, Result, ensure};
 use axum::body::{Body, Bytes};
 use std::{
@@ -67,11 +67,11 @@ fn terminal(stage: Stage) -> Bytes {
     Bytes::copy_from_slice(&header)
 }
 
-pub async fn run(source: Source, tx: mpsc::Sender<Bytes>) -> Result<()> {
+pub async fn run(source: Stream, tx: mpsc::Sender<Bytes>) -> Result<()> {
     let mut stage = Stage::Teardown;
-    let result = send_frames(source, &tx, &mut stage).await;
+    let result = send_frames(source.clone(), &tx, &mut stage).await;
     if result.is_err() {
-        if source.disconnected() {
+        if source.source.disconnected() {
             stage = Stage::Disconnected;
         }
         let _ = tx
@@ -81,7 +81,7 @@ pub async fn run(source: Source, tx: mpsc::Sender<Bytes>) -> Result<()> {
     result
 }
 
-async fn send_frames(source: Source, tx: &mpsc::Sender<Bytes>, stage: &mut Stage) -> Result<()> {
+async fn send_frames(source: Stream, tx: &mpsc::Sender<Bytes>, stage: &mut Stage) -> Result<()> {
     let mut feed = Feed::start(source).await?;
     let start = Instant::now();
     let mut first = true;

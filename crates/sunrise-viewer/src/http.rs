@@ -128,6 +128,7 @@ impl App {
         if link.http.is_some() {
             return;
         }
+        self.remote.detach(false);
         link.peer.set_ontrack(None);
         link.peer.close();
         video().set_src_object(None);
@@ -166,7 +167,9 @@ impl App {
                     let Some(link) = current.as_mut() else {
                         return;
                     };
-                    if link.played && link.retries < 2 {
+                    app.remote.detach(false);
+                    if link.played && recover() && link.retries < 2 {
+                        app.note_recovery();
                         let delay = if link.retries == 0 { 1000. } else { 2500. };
                         link.live = false;
                         link.retries += 1;
@@ -215,6 +218,9 @@ impl App {
         request
             .headers()
             .set("Authorization", &format!("Bearer {key}"))?;
+        request
+            .headers()
+            .set("x-sunrise-quality", &selected_quality())?;
         let response = self
             .open_session(epoch, key, window().fetch_with_request(&request))
             .await

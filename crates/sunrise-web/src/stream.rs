@@ -1,5 +1,5 @@
 //! ICE-lite endpoint for a single receive-only browser. No STUN/TURN server or trickle API.
-use crate::video::{Feed, Source};
+use crate::video::{Feed, Stream};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     net::{IpAddr, SocketAddr},
@@ -49,7 +49,7 @@ pub fn accept(addr: SocketAddr, sdp: &str) -> Result<(Rtc, String)> {
     Ok((rtc, answer))
 }
 
-pub async fn run(mut rtc: Rtc, socket: UdpSocket, source: Source) -> Result<()> {
+pub async fn run(mut rtc: Rtc, socket: UdpSocket, source: Stream) -> Result<()> {
     let local = socket.local_addr()?;
     let mut buffer = [0; 4096];
     let start = Instant::now();
@@ -94,7 +94,7 @@ pub async fn run(mut rtc: Rtc, socket: UdpSocket, source: Source) -> Result<()> 
             Output::Timeout(t) => t,
         };
         if feed.is_none() && rtc.is_connected() && track.is_some() {
-            feed = Some(Feed::start(source).await?);
+            feed = Some(Feed::start(source.clone()).await?);
             deadline = Instant::now() + Duration::from_secs(15);
         }
         if Instant::now() >= deadline {
@@ -192,7 +192,7 @@ mod rtc_smoke {
         peer.sdp_api()
             .accept_answer(pending, SdpAnswer::from_sdp_string(&answer)?)?;
         tokio::select! {
-            result=run(rtc,host,Source::File)=>{result?;bail!("host exited before 30 frames");}
+            result=run(rtc,host,Stream::new(crate::video::Source::File,Default::default()))=>{result?;bail!("host exited before 30 frames");}
             result=read_frames(peer,viewer)=>result,
             _=tokio::time::sleep(Duration::from_secs(8))=>bail!("loopback timeout"),
         }

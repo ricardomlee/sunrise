@@ -13,9 +13,15 @@
   <div class="brand"><svg viewBox="0 0 36 27" aria-hidden="true"><path fill="currentColor" d="M3 16a15 15 0 0 1 30 0zm-2 3h34v3H1zm5 6h24v2H6z"/></svg>Sunrise</div>
   <div class="connection" role="status"><i></i><span id="status">载入中</span></div>
 </header>
-<main id="stage">
+<main id="stage" tabindex="-1" aria-label="串流画面">
   <canvas id="canvas" hidden aria-label="网页串流画面"></canvas>
   <video id="video" muted autoplay playsinline disablepictureinpicture aria-label="串流画面"></video>
+  <div id="notice" role="status" hidden></div>
+  <div id="full-tools">
+    <button id="full-sound" hidden aria-pressed="false">开启声音</button>
+    <button id="full-control" hidden aria-pressed="false">启用控制</button>
+    <button id="exit-full">退出全屏</button>
+  </div>
   <div id="cover">
     <svg class="land" viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
       <defs>
@@ -44,6 +50,7 @@
         <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="主机链接或连接码" aria-label="主机链接或连接码">
         <button id="connect" hidden><span id="action">连接</span><svg viewBox="0 0 24 24"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></button>
       </div>
+      <button id="change" hidden>更换链接</button>
       <label id="mode-choice" hidden><input type="checkbox" id="web-only">直接使用网页通道（WebCodecs）</label>
     </div>
   </div>
@@ -51,10 +58,36 @@
 <footer>
  <div class="info"><strong id="source">远程桌面</strong><span id="metrics">未接收视频</span></div>
  <div class="tools">
-   <div class="mode"><svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></svg>仅查看</div>
+   <button id="sound" hidden aria-pressed="false">开启声音</button>
+   <button id="control" hidden aria-pressed="false">启用控制</button>
+   <div id="readonly" class="mode"><svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></svg>仅查看</div>
+   <button id="settings" aria-controls="panel" aria-expanded="false" title="串流设置" aria-label="串流设置"><svg viewBox="0 0 24 24"><path d="M3 6h5m4 0h9M3 12h11m4 0h3M3 18h3m4 0h11"/><circle cx="10" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></svg></button>
    <button id="full" hidden><svg viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5"/></svg>全屏</button>
    <button id="stop" hidden><svg viewBox="0 0 24 24"><path d="M12 3v9M6.5 6a8.5 8.5 0 1 0 11 0"/></svg>断开</button>
  </div>
 </footer>
+<section id="panel" hidden aria-label="串流设置">
+  <div class="panel-head"><h2>串流设置</h2><button id="dismiss" aria-label="关闭设置">×</button></div>
+  <label class="row" for="quality">画质
+    <select id="quality">
+      <option value="host">跟随主机</option>
+      <option value="saver">省流 · 24 fps / 6 Mbps</option>
+      <option value="balanced">均衡 · 30 fps / 12 Mbps</option>
+      <option value="sharp">清晰 · 30 fps / 25 Mbps</option>
+      <option value="smooth">流畅 · 60 fps / 32 Mbps</option>
+    </select>
+  </label>
+  <label id="level" class="row" hidden for="volume">音量
+    <input id="volume" type="range" min="0" max="100" value="70"><output id="gain">70%</output>
+  </label>
+  <label class="row" for="recover">中断后自动恢复<input id="recover" type="checkbox" checked></label>
+  <div id="details">
+    <div class="row"><span>视频码率</span><span id="rate">—</span></div>
+    <div class="row"><span>控制通道往返</span><span id="rtt">—</span></div>
+    <div class="row"><span>自动恢复次数</span><span id="attempts">0</span></div>
+  </div>
+  <p id="access">主机需分别允许声音和控制。画质设置在连接时生效。</p>
+  <button id="apply" hidden>应用并重连</button>
+</section>
 </body>
 </html>

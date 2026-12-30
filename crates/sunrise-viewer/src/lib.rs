@@ -14,6 +14,8 @@ use web_sys::{
     RtcTrackEvent,
 };
 
+mod companion;
+mod controls;
 mod http;
 
 type JsResult<T> = Result<T, JsValue>;
@@ -52,6 +54,24 @@ fn show(id: &str, visible: bool) {
     }
 }
 
+fn quality() -> web_sys::HtmlSelectElement {
+    element("quality").unchecked_into()
+}
+fn selected_quality() -> String {
+    element("quality")
+        .get_attribute("data-current")
+        .unwrap_or_else(|| "host".into())
+}
+fn recover() -> bool {
+    element("recover")
+        .unchecked_into::<HtmlInputElement>()
+        .checked()
+}
+fn panel(open: bool) {
+    show("panel", open);
+    let _ = element("settings").set_attribute("aria-expanded", if open { "true" } else { "false" });
+}
+
 fn display(state: &str, label: &str, hint: &str) {
     let _ = element("app").set_attribute("data-state", state);
     text("status", label);
@@ -61,6 +81,17 @@ fn display(state: &str, label: &str, hint: &str) {
     show("stop", state != "idle");
     show("full", state == "live");
     show("cover", state != "live");
+    show("apply", state == "live");
+    show(
+        "change",
+        state == "idle" && element("key").has_attribute("hidden"),
+    );
+    if state != "live" {
+        panel(false);
+    }
+    if state == "idle" {
+        quality().set_disabled(false);
+    }
 }
 
 fn post(url: &str, key: &str, body: &str) -> JsResult<js_sys::Promise> {
@@ -74,6 +105,11 @@ fn post(url: &str, key: &str, body: &str) -> JsResult<js_sys::Promise> {
     request
         .headers()
         .set("Authorization", &format!("Bearer {key}"))?;
+    if url == "/offer" {
+        request
+            .headers()
+            .set("x-sunrise-quality", &selected_quality())?;
+    }
     Ok(window().fetch_with_request(&request))
 }
 
@@ -102,6 +138,8 @@ impl Drop for Link {
 }
 #[derive(Default)]
 struct App {
+    remote: companion::Remote,
+    recoveries: Cell<u32>,
     link: RefCell<Option<Link>>,
     key: RefCell<String>,
     generation: Cell<u32>,
@@ -143,6 +181,7 @@ impl App {
     }
 
     fn close(&self, message: &str) {
+        self.remote.detach(true);
         self.generation.set(self.generation.get().wrapping_add(1));
         if let Some(link) = self.link.take() {
             if !link.id.is_empty() {
@@ -194,6 +233,9 @@ impl App {
             self.close("浏览器无法启动 WebRTC，请使用新版 Chrome 或 Edge。");
             return;
         };
+        let _ = element("quality").set_attribute("data-current", &quality().value());
+        self.recoveries.set(0);
+        text("attempts", "0");
         show("key", false);
         text("action", "连接");
         display("starting", "正在连接", "正在与主机协商视频格式…");
@@ -330,6 +372,7 @@ impl App {
             link.id = id;
         }
         let replay = response.headers().get("x-sunrise-source")?.as_deref() == Some("replay");
+        quality().set_disabled(replay);
         text(
             "source",
             if replay {
@@ -339,6 +382,12 @@ impl App {
             },
         );
         Ok(())
+    }
+
+    fn note_recovery(&self) {
+        let n = self.recoveries.get() + 1;
+        self.recoveries.set(n);
+        text("attempts", &n.to_string());
     }
 
     fn tick(self: &Rc<Self>) {
@@ -400,6 +449,12 @@ impl App {
             text("metrics", "画面暂停更新");
         }
         let gap = t - link.last_frame;
+        if link.live && !link.id.is_empty() {
+            self.pulse(&link.id, t);
+        }
+        if gap > 2500. && link.live {
+            self.remote.release();
+        }
         if link.http.is_none() && !link.id.is_empty() {
             let limit = if link.live {
                 4500.
@@ -411,6 +466,14 @@ impl App {
             // A working HTTP signaling path can survive a failed UDP route.
             // Sample the latest frame first so a late tick cannot trigger a switch.
             if matches!(state, State::Closed | State::Failed) || gap > limit {
+                if link.played && !recover() {
+                    drop(current);
+                    self.close("视频已中断。自动恢复已关闭，请手动重连。");
+                    return;
+                }
+                if link.played {
+                    self.note_recovery();
+                }
                 drop(current);
                 self.fallback();
                 return;
@@ -445,6 +508,24 @@ fn event(target: &web_sys::EventTarget, name: &str, f: impl FnMut() + 'static) -
 #[wasm_bindgen(start)]
 pub fn start() -> JsResult<()> {
     let app = Rc::new(App::default());
+    companion::install(&app)?;
+    controls::install(&app)?;
+    event(&element("settings"), "click", || {
+        panel(element("panel").has_attribute("hidden"))
+    })?;
+    event(&element("dismiss"), "click", || panel(false))?;
+    event(&element("exit-full"), "click", || doc().exit_fullscreen())?;
+    let a = app.clone();
+    event(&element("change"), "click", move || {
+        a.key.borrow_mut().clear();
+        a.close("粘贴新的完整链接或连接码。");
+        let _ = input().focus();
+    })?;
+    let a = app.clone();
+    event(&element("apply"), "click", move || {
+        a.close("正在应用画质设置…");
+        a.connect();
+    })?;
     let a = app.clone();
     event(&window(), "hashchange", move || {
         let _ = open_link(&a);
@@ -465,7 +546,9 @@ pub fn start() -> JsResult<()> {
     })?;
     let a = app.clone();
     event(&doc(), "visibilitychange", move || {
-        if !doc().hidden() {
+        if doc().hidden() {
+            a.remote.release();
+        } else {
             if let Some(link) = a.link.borrow_mut().as_mut() {
                 if link.live {
                     link.last_frame = now();
@@ -478,6 +561,7 @@ pub fn start() -> JsResult<()> {
         a.close("已断开。需要时可再次连接。")
     })?;
     event(&element("full"), "click", || {
+        panel(false);
         if doc().fullscreen_element().is_none() {
             let _ = element("stage").request_fullscreen();
         } else {

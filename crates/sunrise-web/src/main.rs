@@ -1,8 +1,10 @@
-//! Opt-in, read-only browser host. No GameStream listener or SendInput.
+//! Browser host. Input and speaker loopback require separate, explicit host grants.
 #[cfg(windows)]
 #[allow(dead_code)]
 #[path = "../../sunrise-daemon/src/capture.rs"]
 mod capture;
+mod companion;
+mod controls;
 #[cfg(windows)]
 #[allow(dead_code)]
 #[path = "../../sunrise-daemon/src/encoder.rs"]
@@ -12,6 +14,7 @@ mod frames;
 #[path = "../../sunrise-daemon/src/media.rs"]
 mod media;
 mod serve;
+mod sound;
 mod stream;
 mod video;
 
@@ -42,6 +45,8 @@ const UDP_PORT: u16 = 48124;
 struct Session {
     id: String,
     stop: oneshot::Sender<()>,
+    companion: Option<oneshot::Sender<()>>,
+    stats: Arc<video::Stats>,
 }
 struct Host {
     origin: String,
@@ -50,6 +55,7 @@ struct Host {
     slot: Arc<Semaphore>,
     active: Mutex<Option<Session>>,
     source: video::Source,
+    options: Options,
 }
 
 fn tailnet(ip: Ipv4Addr) -> bool {
@@ -77,6 +83,28 @@ fn validate_endpoint(origin: &str, ip: Ipv4Addr) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Default, Debug)]
+struct Options {
+    remote: bool,
+    audio: bool,
+    input: bool,
+}
+
+impl Options {
+    fn parse(args: impl Iterator<Item = String>) -> Result<Self> {
+        let mut opts = Self::default();
+        for arg in args {
+            match arg.as_str() {
+                "--tailscale" => opts.remote = true,
+                "--audio" => opts.audio = true,
+                "--allow-input" => opts.input = true,
+                _ => anyhow::bail!("usage: sunrise-web [--tailscale] [--audio] [--allow-input]"),
+            }
+        }
+        Ok(opts)
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -89,17 +117,19 @@ async fn main() -> Result<()> {
         !JS.is_empty() && WASM.starts_with(b"\0asm"),
         "viewer not embedded. Build using scripts/build-web.ps1"
     );
-    let args = env::args().skip(1).collect::<Vec<_>>();
-    let remote = match args.as_slice() {
-        [] => false,
-        [flag] if flag == "--tailscale" => true,
-        _ => anyhow::bail!("usage: sunrise-web [--tailscale]"),
-    };
+    let options = Options::parse(env::args().skip(1))?;
     let source = video::Source::configured()?;
+    ensure!(
+        !matches!(source, video::Source::File) || !(options.input || options.audio),
+        "file replay cannot access input or system audio"
+    );
+    if options.input {
+        controls::initialize()?;
+    }
     let listener = TcpListener::bind(LOCAL)
         .await
         .context("local web port 18091 unavailable")?;
-    let endpoint = serve::Endpoint::new(remote)?;
+    let endpoint = serve::Endpoint::new(options.remote)?;
     let origin = endpoint.origin.clone();
     let media_ip = endpoint.ip;
     validate_endpoint(&origin, media_ip)?;
@@ -111,6 +141,7 @@ async fn main() -> Result<()> {
         slot: Arc::new(Semaphore::new(1)),
         active: Mutex::new(None),
         source,
+        options,
     });
     str0m::crypto::from_feature_flags().install_process_default();
     let app = Router::new()
@@ -123,6 +154,7 @@ async fn main() -> Result<()> {
         .route("/offer",post(offer))
         .route("/stop",post(stop))
         .route("/frames",post(http_frames))
+        .route("/companion",get(companion::upgrade))
         .layer(DefaultBodyLimit::max(64*1024))
         .layer(axum::middleware::map_response(async |mut r:Response| {
             let h=r.headers_mut();
@@ -136,7 +168,8 @@ async fn main() -> Result<()> {
         .with_state(host);
     // Private console only. Do not put this link in tracing or access logs.
     println!(
-        "Sunrise Web   |   Read only   |   {source:?}   |   Ctrl+C to close\nPrivate link (valid until exit)\n{origin}/#{secret}"
+        "Sunrise Web   |   input={}   |   speaker audio={}   |   {source:?}   |   Ctrl+C to close\nPrivate link (valid until exit)\n{origin}/#{secret}",
+        options.input, options.audio
     );
     // A streaming HTTP response can stay open forever. Ctrl+C must revoke it too.
     tokio::select! {
@@ -179,6 +212,7 @@ async fn offer(
     sdp: String,
 ) -> Result<Response, StatusCode> {
     let guard = host.reserve(&h)?;
+    let stream = host.stream(&h)?;
     let socket = media_socket(host.media_ip, UDP_PORT).await.map_err(|e| {
         warn!("cannot bind media socket: {e}");
         StatusCode::SERVICE_UNAVAILABLE
@@ -190,7 +224,11 @@ async fn offer(
         &sdp,
     )
     .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
-    let id = host.start(guard, stream::run(rtc, socket, host.source));
+    let id = host.start(
+        guard,
+        stream.stats.clone(),
+        stream::run(rtc, socket, stream),
+    );
     Ok((
         [
             (header::CONTENT_TYPE.as_str(), "application/sdp"),
@@ -204,8 +242,9 @@ async fn offer(
 
 async fn http_frames(State(host): State<Arc<Host>>, h: HeaderMap) -> Result<Response, StatusCode> {
     let guard = host.reserve(&h)?;
+    let stream = host.stream(&h)?;
     let (tx, body) = frames::pipe();
-    let id = host.start(guard, frames::run(host.source, tx));
+    let id = host.start(guard, stream.stats.clone(), frames::run(stream, tx));
     Ok((
         [
             (header::CONTENT_TYPE.as_str(), "application/octet-stream"),
@@ -218,6 +257,16 @@ async fn http_frames(State(host): State<Arc<Host>>, h: HeaderMap) -> Result<Resp
 }
 
 impl Host {
+    fn stream(&self, headers: &HeaderMap) -> Result<video::Stream, StatusCode> {
+        let quality = video::Quality::parse(
+            headers
+                .get("x-sunrise-quality")
+                .map_or(b"host".as_slice(), |h| h.as_bytes()),
+        )
+        .ok_or(StatusCode::BAD_REQUEST)?;
+        Ok(video::Stream::new(self.source, quality))
+    }
+
     fn reserve(&self, h: &HeaderMap) -> Result<tokio::sync::OwnedSemaphorePermit, StatusCode> {
         authorized(self, h)?;
         if self.source.disconnected() {
@@ -233,6 +282,7 @@ impl Host {
     fn start(
         self: &Arc<Self>,
         guard: tokio::sync::OwnedSemaphorePermit,
+        stats: Arc<video::Stats>,
         task: impl Future<Output = Result<()>> + Send + 'static,
     ) -> String {
         let id = hex::encode(rand::random::<[u8; 16]>());
@@ -240,6 +290,8 @@ impl Host {
         *self.active.lock().unwrap() = Some(Session {
             id: id.clone(),
             stop: tx,
+            stats,
+            companion: None,
         });
         let host = self.clone();
         tokio::spawn(async move {
@@ -262,6 +314,8 @@ async fn stop(
     authorized(&host, &h)?;
     let session = host.active.lock().unwrap().take_if(|s| s.id == id);
     if let Some(session) = session {
+        // Revoke input before waiting for the previous video socket to close.
+        drop(session.companion);
         let _ = session.stop.send(());
         // Do not acknowledge a transport switch until the old UDP socket is gone.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), host.slot.acquire()).await;
@@ -272,6 +326,18 @@ async fn stop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn no_implicit_control_or_audio() {
+        for flags in [vec![], vec!["--tailscale"]] {
+            let opts = Options::parse(flags.into_iter().map(String::from)).unwrap();
+            assert!(!opts.input && !opts.audio);
+        }
+        let input = Options::parse(["--allow-input".into()].into_iter()).unwrap();
+        assert!(input.input && !input.audio);
+        let audio = Options::parse(["--audio".into()].into_iter()).unwrap();
+        assert!(audio.audio && !audio.input);
+        assert!(Options::parse(["--input".into()].into_iter()).is_err());
+    }
     #[tokio::test]
     async fn busy_port_keeps_the_same_interface() -> Result<()> {
         let occupied = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;

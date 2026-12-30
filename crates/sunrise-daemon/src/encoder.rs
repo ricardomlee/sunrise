@@ -5,6 +5,13 @@ use anyhow::Result;
 use crate::capture::CaptureSourceOptions;
 use crate::media::VideoSource;
 
+#[derive(Copy, Clone, Debug)]
+#[allow(dead_code)]
+pub(crate) struct WebQuality {
+    pub fps: u32,
+    pub bitrate: u32,
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct VideoEncodeTarget {
     pub(crate) width: u32,
@@ -70,14 +77,20 @@ pub(crate) fn run_encode_smoke(options: EncodeSmokeOptions) -> Result<EncodeSmok
 pub(crate) fn qsv_video_source_from_env_with_target(
     target: Option<VideoEncodeTarget>,
 ) -> Result<Box<dyn VideoSource>> {
-    ffmpeg_impl::hardware_video_source_from_env("h264_qsv", target)
+    ffmpeg_impl::hardware_video_source_from_env("h264_qsv", target, None)
 }
 
 #[cfg(all(target_os = "windows", feature = "capture-windows"))]
 pub(crate) fn ffmpeg_nvenc_video_source_from_env_with_target(
     target: Option<VideoEncodeTarget>,
 ) -> Result<Box<dyn VideoSource>> {
-    ffmpeg_impl::hardware_video_source_from_env("h264_nvenc", target)
+    ffmpeg_impl::hardware_video_source_from_env("h264_nvenc", target, None)
+}
+
+#[cfg(all(target_os = "windows", feature = "capture-windows"))]
+#[allow(dead_code)]
+pub(crate) fn web_ffmpeg_source(profile: Option<WebQuality>) -> Result<Box<dyn VideoSource>> {
+    ffmpeg_impl::hardware_video_source_from_env("h264_nvenc", None, profile)
 }
 
 #[cfg(not(all(target_os = "windows", feature = "capture-windows")))]
@@ -125,15 +138,17 @@ pub(crate) fn run_native_nvenc_smoke(
 
 #[cfg(all(target_os = "windows", feature = "native-nvenc"))]
 pub(crate) fn native_nvenc_video_source_from_env() -> Result<Box<dyn VideoSource>> {
-    native_nvenc_impl::native_nvenc_video_source_from_env(None)
+    native_nvenc_impl::native_nvenc_video_source_from_env(None, None)
 }
 
 #[cfg(all(target_os = "windows", feature = "native-nvenc"))]
 #[allow(dead_code)]
-pub(crate) fn paced_native_nvenc_source() -> Result<Box<dyn VideoSource>> {
+pub(crate) fn paced_native_nvenc_source(
+    profile: Option<WebQuality>,
+) -> Result<Box<dyn VideoSource>> {
     // The Web worker already sleeps until the frame deadline. After the first
     // texture, poll briefly and reuse the last texture on a static desktop.
-    native_nvenc_impl::native_nvenc_video_source_from_env(Some(1))
+    native_nvenc_impl::native_nvenc_video_source_from_env(Some(1), profile)
 }
 
 #[cfg(not(all(target_os = "windows", feature = "native-nvenc")))]
@@ -191,13 +206,18 @@ mod ffmpeg_impl {
     pub(crate) fn hardware_video_source_from_env(
         encoder: &'static str,
         target: Option<VideoEncodeTarget>,
+        profile: Option<super::WebQuality>,
     ) -> Result<Box<dyn VideoSource>> {
         let env_fps = std::env::var("SUNRISE_VIDEO_FPS")
             .ok()
             .and_then(|value| value.parse::<u32>().ok())
             .unwrap_or(30)
             .max(1);
-        let fps = target.map(|target| target.fps).unwrap_or(env_fps).max(1);
+        let fps = profile
+            .map(|q| q.fps)
+            .or_else(|| target.map(|t| t.fps))
+            .unwrap_or(env_fps)
+            .max(1);
         let monitor_index = std::env::var("SUNRISE_CAPTURE_MONITOR")
             .ok()
             .and_then(|value| value.parse::<usize>().ok());
@@ -219,6 +239,7 @@ mod ffmpeg_impl {
             },
             fps,
             target,
+            profile.map(|q| q.bitrate),
         )?))
     }
 
@@ -396,6 +417,7 @@ mod ffmpeg_impl {
             source_options: crate::capture::CaptureSourceOptions,
             fps: u32,
             target: Option<VideoEncodeTarget>,
+            bitrate: Option<u32>,
         ) -> Result<Self> {
             let mut source = WindowsCaptureSource::new(source_options)?;
             let first_frame = source.next_frame()?;
@@ -406,7 +428,7 @@ mod ffmpeg_impl {
             let target = target.map(normalize_target);
             let output_width = target.map(|target| target.width).unwrap_or(width);
             let output_height = target.map(|target| target.height).unwrap_or(height);
-            let args = ffmpeg_pipe_args(encoder, width, height, fps, target);
+            let args = ffmpeg_pipe_args(encoder, width, height, fps, target, bitrate);
             let max_prefeed_frames = encoder_prefeed_frames_from_env();
 
             info!(
@@ -528,6 +550,9 @@ mod ffmpeg_impl {
     }
 
     impl VideoSource for FfmpegHardwareVideoSource {
+        fn display_number(&self) -> Option<usize> {
+            Some(self.source.monitor_index())
+        }
         fn description(&self) -> &str {
             &self.description
         }
@@ -668,7 +693,7 @@ mod ffmpeg_impl {
         fps: u32,
     ) -> Vec<String> {
         let mut args = ffmpeg_input_args(&options.encoder, width, height, fps);
-        append_encoder_args(&mut args, &options.encoder, fps);
+        append_encoder_args(&mut args, &options.encoder, fps, None);
         args.extend([
             "-vf".to_string(),
             encoder_filter(&options.encoder, None),
@@ -685,9 +710,10 @@ mod ffmpeg_impl {
         height: u32,
         fps: u32,
         target: Option<VideoEncodeTarget>,
+        bitrate: Option<u32>,
     ) -> Vec<String> {
         let mut args = ffmpeg_input_args(encoder, width, height, fps);
-        append_encoder_args(&mut args, encoder, fps);
+        append_encoder_args(&mut args, encoder, fps, bitrate);
         args.extend([
             "-vf".to_string(),
             encoder_filter(encoder, target),
@@ -757,7 +783,7 @@ mod ffmpeg_impl {
         }
     }
 
-    fn append_encoder_args(args: &mut Vec<String>, encoder: &str, fps: u32) {
+    fn append_encoder_args(args: &mut Vec<String>, encoder: &str, fps: u32, bitrate: Option<u32>) {
         args.extend(["-c:v".to_string(), ffmpeg_encoder_name(encoder).to_string()]);
         if encoder.eq_ignore_ascii_case("h264_nvenc") {
             args.extend([
@@ -767,10 +793,20 @@ mod ffmpeg_impl {
                 "ull".to_string(),
                 "-zerolatency".to_string(),
                 "1".to_string(),
-                "-rc".to_string(),
-                "constqp".to_string(),
-                "-qp".to_string(),
-                "24".to_string(),
+            ]);
+            if let Some(rate) = bitrate {
+                args.extend([
+                    "-rc".into(),
+                    "vbr".into(),
+                    "-b:v".into(),
+                    rate.to_string(),
+                    "-maxrate".into(),
+                    (rate * 3 / 2).to_string(),
+                ]);
+            } else {
+                args.extend(["-rc".into(), "constqp".into(), "-qp".into(), "24".into()]);
+            }
+            args.extend([
                 "-bf".to_string(),
                 "0".to_string(),
                 "-g".to_string(),
@@ -931,6 +967,7 @@ mod ffmpeg_impl {
                     height: 720,
                     fps: 60,
                 }),
+                None,
             );
 
             assert!(
@@ -1029,6 +1066,7 @@ mod native_nvenc_impl {
 
     pub(crate) fn native_nvenc_video_source_from_env(
         refresh_wait: Option<u32>,
+        profile: Option<super::WebQuality>,
     ) -> Result<Box<dyn VideoSource>> {
         let fps = std::env::var("SUNRISE_VIDEO_FPS")
             .ok()
@@ -1042,6 +1080,9 @@ mod native_nvenc_impl {
             .ok()
             .and_then(|value| value.parse::<u32>().ok())
             .map(|ms| ms.max(1));
+        let (fps, bitrate) = profile
+            .map(|q| (q.fps, q.bitrate))
+            .unwrap_or((fps, 20_000_000));
         let mut source = NativeNvencVideoSource::new(
             CaptureSourceOptions {
                 monitor_index,
@@ -1052,6 +1093,7 @@ mod native_nvenc_impl {
                 },
             },
             fps,
+            bitrate,
             refresh_wait.is_some(),
         )?;
         if let Some(wait) = refresh_wait {
@@ -1099,6 +1141,7 @@ mod native_nvenc_impl {
             width,
             height,
             fps,
+            20_000_000,
             input_stage.nvenc_format(),
         )?;
         let mut bitstreams = BitstreamPool::new(&encoder)?;
@@ -1358,7 +1401,12 @@ mod native_nvenc_impl {
     unsafe impl Send for NativeNvencVideoSource {}
 
     impl NativeNvencVideoSource {
-        fn new(options: CaptureSourceOptions, fps: u32, allow_idle_start: bool) -> Result<Self> {
+        fn new(
+            options: CaptureSourceOptions,
+            fps: u32,
+            bitrate: u32,
+            allow_idle_start: bool,
+        ) -> Result<Self> {
             let mut source = DxgiTextureSource::new(options.monitor_index, options.timeout_ms)?;
             let (input_stage, width, height, source_dxgi_format) = match source.next_frame() {
                 Ok(frame) => {
@@ -1404,6 +1452,7 @@ mod native_nvenc_impl {
                 width,
                 height,
                 fps,
+                bitrate,
                 input_stage.nvenc_format(),
             )?;
             let bitstreams = BitstreamPool::new(&encoder)?;
@@ -1463,6 +1512,9 @@ mod native_nvenc_impl {
     }
 
     impl VideoSource for NativeNvencVideoSource {
+        fn display_number(&self) -> Option<usize> {
+            self.source.monitor.index().ok()
+        }
         fn description(&self) -> &str {
             &self.description
         }
@@ -1890,6 +1942,7 @@ mod native_nvenc_impl {
         width: u32,
         height: u32,
         fps: u32,
+        bitrate: u32,
         format: NVencBufferFormat,
     ) -> Result<Encoder> {
         if !nvenc_runtime_visible() {
@@ -1914,7 +1967,7 @@ mod native_nvenc_impl {
             .map_err(nvenc_error)?;
 
         config.preset_cfg.rc_params.rate_control_mode = NVencParamsRcMode::VBR;
-        config.preset_cfg.rc_params.average_bit_rate = 20_000_000;
+        config.preset_cfg.rc_params.average_bit_rate = bitrate;
         config.preset_cfg.gop_len = fps;
         config.preset_cfg.frame_interval_p = 1;
 
