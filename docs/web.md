@@ -172,6 +172,22 @@ capture without falling back to another screen. The viewer shows **按需虚拟�
 Sound and control remain off by default. If granted, they apply to the entire
 user session.
 
+To allow mouse, keyboard and touch gestures without audio, start the full
+host with the following flags instead. Only share the full link with a
+trusted viewer. Anyone who can reach this host and has the link can control
+the signed-in desktop.
+
+```powershell
+& $web --manage-parsec --allow-input --tailscale
+```
+
+Choose **启用控制** once you see **按需虚拟屏**. Click your target app to
+focus it before typing. The host checks the captured display again when
+enabling control. It maps pointer positions to that display, including
+negative desktop coordinates. Windows still sends keys to the foreground
+app, which could be on another monitor. Press **Esc** to release control.
+After a reconnect, explicitly enable control again.
+
 An explicit stop received for the active session starts cleanup after capture
 ends. A transport switch, quality change or lost video connection allows up to
 15 seconds after capture ends to reuse the screen. After that Sunrise removes

@@ -385,7 +385,7 @@ def test_companion(browser, link):
     print("PASS authenticated telemetry, read-only UI, recovery opt-out and changing a link")
 
 
-def test_devices(browser, link):
+def test_devices(browser, link, managed=False):
     """A browser-only device double. No OS input injection or speaker capture."""
     context = browser.new_context(has_touch=True, viewport={"width": 1080, "height": 760})
     page = context.new_page()
@@ -395,7 +395,7 @@ def test_devices(browser, link):
     def socket(route):
         def receive(msg):
             if " Bearer " in msg:
-                route.send("ready 1 1")
+                route.send("ready 1 0" if managed else "ready 1 1")
             elif msg.startswith("ping "):
                 route.send("stats " + msg.split()[1] + " 16000")
             else:
@@ -415,7 +415,7 @@ def test_devices(browser, link):
             let response = await fetch(req, ...args);
             if (req.url && req.url.endsWith('/frames') && response.status === 200) {
                 const h = new Headers(response.headers);
-                h.set('x-sunrise-source','desktop');
+                h.set('x-sunrise-source',window.testManaged ? 'parsec-managed' : 'desktop');
                 response = new Response(response.body,{headers:h});
             }
             return response;
@@ -433,24 +433,42 @@ def test_devices(browser, link):
     page.on("request", lambda r: profiles.append(r.headers.get("x-sunrise-quality"))
             if r.url.endswith("/frames") else None)
     page.goto(ORIGIN)
+    page.evaluate("value => { window.testManaged = value; }", managed)
     page.locator("#web-only").check()
     page.locator("#key").fill(link)
     page.locator("#connect").click()
-    page.locator("#sound").wait_for(timeout=8000)
+    page.locator("#control").wait_for(timeout=8000)
     assert not events
-    page.locator("#sound").click()
-    page.wait_for_function("window.pcm !== undefined", timeout=4000)
-    assert page.evaluate("window.pcm") == [48000, 960, 0.5, -0.5]
+    if managed:
+        assert page.locator("#source").inner_text() == "按需虚拟屏"
+        assert page.locator("#sound").is_hidden()
+        page.locator("#control").click()
+        page.locator("#stage.controlling").wait_for(timeout=4000)
+        page.keyboard.press("Escape")
+        page.locator("#stage.controlling").wait_for(state="detached")
+        page.wait_for_function("document.getElementById('control').getAttribute('aria-pressed') === 'false'")
+    else:
+        page.locator("#sound").click()
+        page.wait_for_function("window.pcm !== undefined", timeout=4000)
+        assert page.evaluate("window.pcm") == [48000, 960, 0.5, -0.5]
     page.locator("#settings").click()
-    page.locator("#volume").fill("42")
-    assert page.locator("#gain").inner_text() == "42%"
+    if not managed:
+        page.locator("#volume").fill("42")
+        assert page.locator("#gain").inner_text() == "42%"
     page.locator("#quality").select_option("smooth")
-    page.screenshot(path=str(OUT / "settings.png"))
+    if not managed:
+        page.screenshot(path=str(OUT / "settings.png"))
     page.locator("#apply").click()
     page.locator("#control").wait_for(timeout=8000)
     assert profiles == ["host", "smooth"], profiles
     assert stops == ["1"], stops
     assert page.locator("#sound").get_attribute("aria-pressed") == "false"
+    if managed:
+        assert events == ["input on", "input off"], events
+        assert page.locator("#source").inner_text() == "按需虚拟屏"
+        assert page.locator("#control").get_attribute("aria-pressed") == "false"
+        assert page.locator("#sound").is_hidden()
+        events.clear()
     page.locator("#control").click()
     page.locator("#stage.controlling").wait_for(timeout=4000)
     box = page.locator("#stage").bounding_box()
@@ -503,13 +521,18 @@ def test_devices(browser, link):
     for w, h in [(375, 720), (667, 375), (320, 568)]:
         page.set_viewport_size({"width": w, "height": h})
         assert page.evaluate("document.body.scrollWidth <= innerWidth")
-        page.screenshot(path=str(OUT / f"controls-{w}.png"))
+        if not managed:
+            page.screenshot(path=str(OUT / f"controls-{w}.png"))
     with page.expect_response(lambda r: r.url.endswith("/stop") and r.status == 204):
         page.locator("#stop").click()
     assert stops == ["1", None], stops
     context.close()
     assert not errors, errors
-    print("PASS mock devices: PCM stereo, volume, quality request, letterbox, mouse, touch, keys, Esc and blur")
+    if managed:
+        assert "audio on" not in events
+        print("PASS simulated managed display with control only, manual re-enable, mouse, touch, keys and release")
+    else:
+        print("PASS mock devices: PCM stereo, volume, quality request, letterbox, mouse, touch, keys, Esc and blur")
 
 
 def main():
@@ -550,6 +573,7 @@ def main():
             test_companion(browser, link)
             if args.devices:
                 test_devices(browser, link)
+                test_devices(browser, link, managed=True)
             if args.recovery:
                 test_recovery(browser, link)
             browser.close()

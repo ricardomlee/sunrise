@@ -101,7 +101,7 @@ async fn run(host: Arc<Host>, mut ws: WebSocket) {
                     }
                     "input on" if host.options.input && stats.bytes.load(Ordering::Relaxed)>0=>{
                         if held.is_none() {
-                            held=controls::device(stats.display.load(Ordering::Acquire)).ok().map(controls::Held::new);
+                            held=controls::device(&stats).ok().map(controls::Held::new);
                         }
                         if held.is_some(){"input on"}else{"input error"}
                     }

@@ -178,6 +178,10 @@ async fn main() -> Result<()> {
         !JS.is_empty() && WASM.starts_with(b"\0asm"),
         "viewer not embedded. Build using scripts/build-web.ps1"
     );
+    if options.input {
+        // Select per-monitor DPI awareness before discovering any displays.
+        controls::initialize()?;
+    }
     let source = video::Source::configured(options.mode)?;
     #[cfg(all(windows, feature = "capture-windows"))]
     let mut manager = if options.mode == Mode::ManageParsec {
@@ -189,9 +193,6 @@ async fn main() -> Result<()> {
         !matches!(source, video::Source::File) || !(options.input || options.audio),
         "file replay cannot access input or system audio"
     );
-    if options.input {
-        controls::initialize()?;
-    }
     let listener = TcpListener::bind(LOCAL)
         .await
         .context("local web port 18091 unavailable")?;
@@ -439,6 +440,17 @@ mod tests {
         let audio = Options::parse(["--audio".into()].into_iter()).unwrap();
         assert!(audio.audio && !audio.input);
         assert!(Options::parse(["--input".into()].into_iter()).is_err());
+    }
+    #[test]
+    fn managed_screen_can_explicitly_enable_control_without_audio() {
+        let options = Options::parse(
+            ["--manage-parsec", "--tailscale", "--allow-input"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(options.mode, Mode::ManageParsec);
+        assert!(options.remote && options.input && !options.audio);
     }
     #[test]
     fn display_checks_are_local_only() {

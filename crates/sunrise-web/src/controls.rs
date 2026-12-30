@@ -144,12 +144,51 @@ impl<F: FnMut(Action) -> Result<()>> Drop for Held<F> {
 #[cfg(any(test, all(windows, feature = "capture-windows")))]
 fn axis(n: u16, start: i32, end: i32, origin: i32, size: i32) -> Result<i32> {
     ensure!(
-        size > 1 && end > start && start >= origin && end <= origin.saturating_add(size),
+        (2..=65536).contains(&size)
+            && end > start
+            && start >= origin
+            && end <= origin.saturating_add(size),
         "invalid desktop bounds"
     );
     let pixel =
         i64::from(start - origin) + (i64::from(n) * i64::from(end - start - 1) + 32767) / 65535;
-    Ok(((pixel * 65535 + i64::from(size - 1) / 2) / i64::from(size - 1)) as i32)
+    // Aim inside the destination pixel's 16-bit interval. Rounding toward
+    // the desktop edge can land on the adjacent screen at an inner seam.
+    let size = i64::from(size);
+    Ok(if pixel == 0 {
+        0
+    } else if pixel == size - 1 {
+        65535
+    } else {
+        ((2 * pixel + 1) * 32768 / size) as i32
+    })
+}
+
+#[cfg(any(test, all(windows, feature = "capture-windows")))]
+#[derive(Default)]
+struct Pointer(Option<(u16, u16)>);
+
+#[cfg(any(test, all(windows, feature = "capture-windows")))]
+impl Pointer {
+    fn position(&mut self, action: Action, pinned: bool) -> Result<Option<(u16, u16)>> {
+        match action {
+            Action::Move(x, y) => {
+                self.0 = Some((x, y));
+                Ok(self.0)
+            }
+            // A local mouse may have moved between the browser's last
+            // pointer event and a click, long press or two-finger scroll.
+            Action::Wheel(_) | Action::Toggle(Press::Button(_), true) if pinned => {
+                ensure!(
+                    self.0.is_some(),
+                    "no pointer position on the virtual screen"
+                );
+                Ok(self.0)
+            }
+            // Key and button releases must still work after losing the screen.
+            _ => Ok(None),
+        }
+    }
 }
 
 #[cfg(all(windows, feature = "capture-windows"))]
@@ -164,21 +203,42 @@ pub fn initialize() -> Result<()> {
 }
 
 #[cfg(all(windows, feature = "capture-windows"))]
-pub fn device(number: usize) -> Result<impl FnMut(Action) -> Result<()> + Send> {
+#[derive(Clone, Copy)]
+pub enum Target {
+    Desktop(usize),
+    Parsec(crate::parsec::Binding),
+}
+
+#[cfg(all(windows, feature = "capture-windows"))]
+pub fn device(stats: &crate::video::Stats) -> Result<impl FnMut(Action) -> Result<()> + Send> {
     use windows::Win32::{
         Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO},
         UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     };
     use windows_capture::monitor::Monitor;
-    // Monitor::index returns the DISPLAY number. from_index uses enumeration
-    // order, which can differ when a secondary monitor is left of the primary.
-    ensure!(number > 0, "no display selected");
-    let monitor = Monitor::enumerate()?
-        .into_iter()
-        .find(|m| m.index().ok() == Some(number))
-        .ok_or_else(|| anyhow::anyhow!("display gone"))?;
+    let (monitor, pinned) = match stats.display.get().copied() {
+        Some(Target::Parsec(binding)) => {
+            crate::parsec::managed::ready()?;
+            (binding.verify()?, Some(binding))
+        }
+        // Monitor::index returns a DISPLAY number, not enumeration order.
+        Some(Target::Desktop(number)) if number > 0 => {
+            let monitor = Monitor::enumerate()?
+                .into_iter()
+                .find(|m| m.index().ok() == Some(number))
+                .ok_or_else(|| anyhow::anyhow!("display gone"))?;
+            (monitor, None)
+        }
+        _ => bail!("no display selected"),
+    };
     let handle = monitor.as_raw_hmonitor() as usize;
+    let mut pointer = Pointer::default();
     Ok(move |action| {
+        if let Some(binding) = pinned {
+            if !matches!(action, Action::Toggle(_, false)) {
+                ensure!(binding.on_console(), "console changed during control");
+            }
+        }
         let input = match action {
             Action::Toggle(Press::Key(vk, ext), down) => {
                 let mut flags = KEYBD_EVENT_FLAGS::default();
@@ -202,32 +262,7 @@ pub fn device(number: usize) -> Result<impl FnMut(Action) -> Result<()> + Send> 
             other => {
                 let mut mi = MOUSEINPUT::default();
                 mi.dwFlags = match other {
-                    Action::Move(x, y) => {
-                        let mut info = MONITORINFO {
-                            cbSize: size_of::<MONITORINFO>() as u32,
-                            ..Default::default()
-                        };
-                        // SAFETY: Windows validates the captured monitor handle, info is initialized.
-                        unsafe {
-                            GetMonitorInfoW(HMONITOR(handle as *mut _), &mut info).ok()?;
-                            let r = info.rcMonitor;
-                            mi.dx = axis(
-                                x,
-                                r.left,
-                                r.right,
-                                GetSystemMetrics(SM_XVIRTUALSCREEN),
-                                GetSystemMetrics(SM_CXVIRTUALSCREEN),
-                            )?;
-                            mi.dy = axis(
-                                y,
-                                r.top,
-                                r.bottom,
-                                GetSystemMetrics(SM_YVIRTUALSCREEN),
-                                GetSystemMetrics(SM_CYVIRTUALSCREEN),
-                            )?;
-                        }
-                        MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE
-                    }
+                    Action::Move(..) => MOUSE_EVENT_FLAGS::default(),
                     Action::Wheel(delta) => {
                         mi.mouseData = delta as u32;
                         MOUSEEVENTF_WHEEL
@@ -240,6 +275,32 @@ pub fn device(number: usize) -> Result<impl FnMut(Action) -> Result<()> + Send> 
                     Action::Toggle(Press::Button(2), false) => MOUSEEVENTF_RIGHTUP,
                     _ => bail!("unsupported input"),
                 };
+                if let Some((x, y)) = pointer.position(other, pinned.is_some())? {
+                    let mut info = MONITORINFO {
+                        cbSize: size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    // SAFETY: Windows validates the captured monitor handle, info is initialized.
+                    unsafe {
+                        GetMonitorInfoW(HMONITOR(handle as *mut _), &mut info).ok()?;
+                        let r = info.rcMonitor;
+                        mi.dx = axis(
+                            x,
+                            r.left,
+                            r.right,
+                            GetSystemMetrics(SM_XVIRTUALSCREEN),
+                            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                        )?;
+                        mi.dy = axis(
+                            y,
+                            r.top,
+                            r.bottom,
+                            GetSystemMetrics(SM_YVIRTUALSCREEN),
+                            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                        )?;
+                    }
+                    mi.dwFlags |= MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE;
+                }
                 INPUT {
                     r#type: INPUT_MOUSE,
                     Anonymous: INPUT_0 { mi },
@@ -260,13 +321,63 @@ pub fn initialize() -> Result<()> {
     bail!("input needs Windows capture")
 }
 #[cfg(not(all(windows, feature = "capture-windows")))]
-pub fn device(_: usize) -> Result<fn(Action) -> Result<()>> {
+pub fn device(_: &crate::video::Stats) -> Result<fn(Action) -> Result<()>> {
     bail!("input needs Windows capture")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn absolute_input_never_crosses_a_monitor_seam() {
+        // Apply the same transform to both axes. Include left/above, right/
+        // below and mixed-size screens with a nonzero virtual desktop origin.
+        for (start, end, origin, size) in [
+            (-1920, 0, -1920, 4480),
+            (-1080, 0, -1080, 2520),
+            (2560, 4480, 0, 4480),
+            (1440, 2520, 0, 2520),
+            (-220, 1060, -1080, 3000),
+            (0, 1920, 0, 1920),
+        ] {
+            let mut last = start;
+            for n in 0..=u16::MAX {
+                let point = axis(n, start, end, origin, size).unwrap();
+                let pixel = origin + ((i64::from(point) * i64::from(size)) >> 16) as i32;
+                assert!((start..end).contains(&pixel));
+                assert!(pixel >= last);
+                if n == 0 {
+                    assert_eq!(pixel, start);
+                }
+                last = pixel;
+            }
+            assert_eq!(last, end - 1);
+        }
+    }
+
+    #[test]
+    fn virtual_clicks_and_scroll_require_a_position_from_this_session() {
+        let mut pointer = Pointer::default();
+        let down = Action::Toggle(Press::Button(0), true);
+        let up = Action::Toggle(Press::Button(0), false);
+        assert!(pointer.position(down, true).is_err());
+        assert!(pointer.position(Action::Wheel(80), true).is_err());
+        assert_eq!(pointer.position(up, true).unwrap(), None);
+        assert_eq!(pointer.position(down, false).unwrap(), None);
+        for xy in [(0, 0), (32000, 22000), (65535, 65535)] {
+            assert_eq!(
+                pointer.position(Action::Move(xy.0, xy.1), true).unwrap(),
+                Some(xy)
+            );
+            assert_eq!(pointer.position(down, true).unwrap(), Some(xy));
+            assert_eq!(
+                pointer.position(Action::Wheel(-120), true).unwrap(),
+                Some(xy)
+            );
+            assert_eq!(pointer.position(up, true).unwrap(), None);
+        }
+    }
+
     #[test]
     fn bounds_and_validation() {
         assert_eq!(axis(0, -1920, 0, -1920, 3840).unwrap(), 0);

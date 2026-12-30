@@ -6,7 +6,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -67,7 +67,8 @@ impl Quality {
 #[derive(Default)]
 pub struct Stats {
     pub bytes: AtomicU64,
-    pub display: AtomicUsize,
+    #[cfg(all(windows, feature = "capture-windows"))]
+    pub display: std::sync::OnceLock<crate::controls::Target>,
     pub finish: AtomicBool,
     pub display_error: AtomicBool,
 }
@@ -348,10 +349,20 @@ fn capture(
         }
         Err(e) => return Err(e),
     };
-    stream.stats.display.store(
-        camera.display_number().unwrap_or_default(),
-        Ordering::Release,
-    );
+    #[cfg(all(windows, feature = "capture-windows"))]
+    {
+        use crate::controls::Target;
+        // Record the verified WGC binding before making the first frame
+        // available. A DISPLAY number alone can be recycled after hotplug.
+        let target = match source {
+            Source::Parsec(binding) => Target::Parsec(binding),
+            _ => Target::Desktop(camera.display_number().unwrap_or_default()),
+        };
+        ensure!(
+            stream.stats.display.set(target).is_ok(),
+            "capture target changed"
+        );
+    }
     tracing::info!(source = camera.description(), quality=?stream.quality, "capture opened");
     let interval = if matches!(source, Source::File) {
         Duration::from_secs_f64(1.0 / 30.0)
