@@ -26,6 +26,8 @@ pub enum Source {
     FfmpegNvenc,
     #[cfg(all(windows, feature = "capture-windows"))]
     Parsec(crate::parsec::Binding),
+    #[cfg(all(windows, feature = "capture-windows"))]
+    Managed,
 }
 
 /// An allowlist keeps arbitrary encoder arguments out of the HTTP interface.
@@ -66,6 +68,8 @@ impl Quality {
 pub struct Stats {
     pub bytes: AtomicU64,
     pub display: AtomicUsize,
+    pub finish: AtomicBool,
+    pub display_error: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -73,6 +77,8 @@ pub struct Stream {
     pub source: Source,
     quality: Quality,
     pub stats: Arc<Stats>,
+    #[cfg(all(windows, feature = "capture-windows"))]
+    pub displays: Option<crate::parsec::managed::Client>,
 }
 impl Stream {
     pub fn new(source: Source, quality: Quality) -> Self {
@@ -80,6 +86,8 @@ impl Stream {
             source,
             quality,
             stats: Arc::default(),
+            #[cfg(all(windows, feature = "capture-windows"))]
+            displays: None,
         }
     }
 }
@@ -158,13 +166,18 @@ impl Source {
 
     pub fn verify_display(self) -> Result<()> {
         #[cfg(all(windows, feature = "capture-windows"))]
-        if let Self::Parsec(binding) = self {
-            binding.verify()?;
+        match self {
+            Self::Parsec(binding) => {
+                binding.verify()?;
+            }
+            Self::Managed => crate::parsec::managed::ready()?,
+            _ => {}
         }
         Ok(())
     }
 
-    pub fn configured(parsec: bool) -> Result<Self> {
+    pub fn configured(mode: super::Mode) -> Result<Self> {
+        let parsec = matches!(mode, super::Mode::Parsec | super::Mode::ManageParsec);
         let name = source_name(parsec, env::var("SUNRISE_VIDEO_SOURCE").ok())?;
         match name.as_str() {
             "file" => {
@@ -183,7 +196,10 @@ impl Source {
                     Path::new(&path).is_absolute() && Path::new(&path).is_file(),
                     "invalid SUNRISE_FFMPEG"
                 );
-                if parsec {
+                if mode == super::Mode::ManageParsec {
+                    crate::parsec::managed::check()?;
+                    Ok(Self::Managed)
+                } else if parsec {
                     let (binding, _) = crate::parsec::resolve()?;
                     Ok(Self::Parsec(binding))
                 } else {
@@ -205,6 +221,8 @@ impl Source {
             Self::FfmpegNvenc => desktop_label(),
             #[cfg(all(windows, feature = "capture-windows"))]
             Self::Parsec(_) => "parsec",
+            #[cfg(all(windows, feature = "capture-windows"))]
+            Self::Managed => "parsec-managed",
         }
     }
 
@@ -227,6 +245,8 @@ impl Source {
                 .context("DXGI/NVENC unavailable in this Windows session"),
             #[cfg(all(windows, feature = "capture-windows"))]
             Self::FfmpegNvenc => crate::encoder::web_ffmpeg_source(profile, None),
+            #[cfg(all(windows, feature = "capture-windows"))]
+            Self::Managed => anyhow::bail!("missing managed display lease"),
             #[cfg(all(windows, feature = "capture-windows"))]
             Self::Parsec(binding) => {
                 let source = crate::encoder::web_ffmpeg_source(profile, Some(binding.capture()?))?;
@@ -278,7 +298,37 @@ impl Feed {
 }
 
 fn produce(stream: Stream, tx: &mpsc::Sender<Result<Vec<u8>>>, idr: &AtomicBool) -> Result<()> {
-    let source = stream.source;
+    if tx.is_closed() {
+        return Ok(());
+    }
+    #[cfg(all(windows, feature = "capture-windows"))]
+    if matches!(stream.source, Source::Managed) {
+        let mut lease = stream
+            .displays
+            .as_ref()
+            .context("no display manager")?
+            .acquire()
+            .inspect_err(|_| stream.stats.display_error.store(true, Ordering::Release))?;
+        let source = Source::Parsec(lease.binding);
+        // capture() drops WGC and the encoder before the lease is released.
+        let result = capture(&stream, source, tx, idr);
+        if result.is_err()
+            && (stream.source.verify_display().is_err() || source.verify_display().is_err())
+        {
+            stream.stats.display_error.store(true, Ordering::Release);
+        }
+        lease.allow_reconnect = result.is_ok() && !stream.stats.finish.load(Ordering::Acquire);
+        return result;
+    }
+    capture(&stream, stream.source, tx, idr)
+}
+
+fn capture(
+    stream: &Stream,
+    source: Source,
+    tx: &mpsc::Sender<Result<Vec<u8>>>,
+    idr: &AtomicBool,
+) -> Result<()> {
     if tx.is_closed() {
         return Ok(());
     }
@@ -317,6 +367,10 @@ fn produce(stream: Stream, tx: &mpsc::Sender<Result<Vec<u8>>>, idr: &AtomicBool)
         }
         if Instant::now() >= session_check {
             ensure!(!source.disconnected(), "Windows session disconnected");
+            #[cfg(all(windows, feature = "capture-windows"))]
+            if matches!(stream.source, Source::Managed) {
+                crate::parsec::managed::ready()?;
+            }
             source.verify_display()?;
             session_check = Instant::now() + Duration::from_secs(1);
         }

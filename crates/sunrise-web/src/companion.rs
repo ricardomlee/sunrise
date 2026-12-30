@@ -151,6 +151,8 @@ mod tests {
             media_ip: Ipv4Addr::LOCALHOST,
             slot: Arc::new(tokio::sync::Semaphore::new(1)),
             source: Source::File,
+            #[cfg(all(windows, feature = "capture-windows"))]
+            displays: None,
             active: Mutex::new(Some(Session {
                 id: "current".into(),
                 stop,

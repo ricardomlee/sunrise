@@ -96,7 +96,7 @@ fn display(state: &str, label: &str, hint: &str) {
     }
 }
 
-fn post(url: &str, key: &str, body: &str) -> JsResult<js_sys::Promise> {
+fn post(url: &str, key: &str, body: &str, reconnect: bool) -> JsResult<js_sys::Promise> {
     let options = RequestInit::new();
     options.set_method("POST");
     options.set_body(&body.into());
@@ -107,6 +107,9 @@ fn post(url: &str, key: &str, body: &str) -> JsResult<js_sys::Promise> {
     request
         .headers()
         .set("Authorization", &format!("Bearer {key}"))?;
+    if url == "/stop" && reconnect {
+        request.headers().set("x-sunrise-reconnect", "1")?;
+    }
     if url == "/offer" {
         request
             .headers()
@@ -150,8 +153,8 @@ struct App {
 }
 
 impl App {
-    fn stop_session(&self, key: &str, id: &str) -> JsResult<js_sys::Promise> {
-        let stop = post("/stop", key, id)?;
+    fn stop_session(&self, key: &str, id: &str, reconnect: bool) -> JsResult<js_sys::Promise> {
+        let stop = post("/stop", key, id, reconnect)?;
         self.pending.replace(Some(stop.clone()));
         Ok(stop)
     }
@@ -170,7 +173,7 @@ impl App {
             let response: Response = JsFuture::from(request).await?.dyn_into()?;
             if app.generation.get() != epoch {
                 if let Some(id) = response.headers().get("x-sunrise-session")? {
-                    let _ = JsFuture::from(post("/stop", &key, &id)?).await;
+                    let _ = JsFuture::from(post("/stop", &key, &id, false)?).await;
                 }
             }
             Ok(response.into())
@@ -184,11 +187,15 @@ impl App {
     }
 
     fn close(&self, message: &str) {
+        self.disconnect(message, false);
+    }
+
+    fn disconnect(&self, message: &str, reconnect: bool) {
         self.remote.detach(true);
         self.generation.set(self.generation.get().wrapping_add(1));
         if let Some(link) = self.link.take() {
             if !link.id.is_empty() {
-                if let Ok(promise) = self.stop_session(&self.key.borrow(), &link.id) {
+                if let Ok(promise) = self.stop_session(&self.key.borrow(), &link.id, reconnect) {
                     spawn_local(async move {
                         let _ = JsFuture::from(promise).await;
                     });
@@ -330,7 +337,7 @@ impl App {
         }
         // The browser initiates connectivity checks to the single ICE-lite host.
         let response = self
-            .open_session(epoch, key, post("/offer", key, &sdp)?)
+            .open_session(epoch, key, post("/offer", key, &sdp, false)?)
             .await?;
         if self.generation.get() != epoch {
             return Ok(());
@@ -382,6 +389,7 @@ impl App {
         let label = match source.as_deref() {
             Some("replay") => "测试视频",
             Some("parsec") => "Parsec 虚拟屏",
+            Some("parsec-managed") => "按需虚拟屏",
             Some("rdp") => "RDP 桌面",
             _ => "远程桌面",
         };
@@ -532,7 +540,7 @@ pub fn start() -> JsResult<()> {
     })?;
     let a = app.clone();
     event(&element("apply"), "click", move || {
-        a.close("正在应用画质设置…");
+        a.disconnect("正在应用画质设置…", true);
         a.connect();
     })?;
     let a = app.clone();

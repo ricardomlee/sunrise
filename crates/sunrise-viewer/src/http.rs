@@ -23,6 +23,7 @@ fn terminal_message(code: u8) -> &'static str {
         6 => "网页接收视频过慢，请检查连接并重试。",
         7 => SESSION_OFFLINE,
         8 => PARSEC_UNAVAILABLE,
+        9 => "无法创建或维持虚拟屏。请检查主机本地桌面、Parsec VDD 版本和其他显示管理程序。",
         _ => "主机已结束本次视频传输，请重新连接。",
     }
 }
@@ -198,7 +199,7 @@ impl App {
         rendered: Rc<Cell<u32>>,
     ) -> Result<(), Failure> {
         if !old.is_empty() {
-            let stopped = JsFuture::from(self.stop_session(key, old)?).await;
+            let stopped = JsFuture::from(self.stop_session(key, old, true)?).await;
             if stopped.is_err() && self.generation.get() == epoch {
                 // A failed stop must be retried with the same id. Never ask the
                 // server to stop an unknown viewer.

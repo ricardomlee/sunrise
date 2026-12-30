@@ -3,6 +3,11 @@
 use anyhow::{Context, Result, ensure};
 
 #[cfg(all(windows, feature = "capture-windows"))]
+mod device;
+#[cfg(all(windows, feature = "capture-windows"))]
+pub mod managed;
+pub mod manager;
+#[cfg(all(windows, feature = "capture-windows"))]
 mod platform;
 #[cfg(all(windows, feature = "capture-windows"))]
 pub use platform::{Binding, check, resolve};
@@ -16,14 +21,17 @@ fn unique<T>(values: impl IntoIterator<Item = T>, what: &str) -> Result<T> {
 }
 
 #[cfg(any(test, all(windows, feature = "capture-windows")))]
+fn is_parsec(driver: &str) -> bool {
+    ["Parsec Virtual Display Adapter", "ParsecVDA"]
+        .iter()
+        .any(|known| driver.trim().eq_ignore_ascii_case(known))
+}
+
 fn parsec_device(adapters: impl IntoIterator<Item = (String, String)>) -> Result<String> {
     unique(
-        adapters.into_iter().filter_map(|(device, driver)| {
-            ["Parsec Virtual Display Adapter", "ParsecVDA"]
-                .iter()
-                .any(|known| driver.trim().eq_ignore_ascii_case(known))
-                .then_some(device)
-        }),
+        adapters
+            .into_iter()
+            .filter_map(|(device, driver)| is_parsec(&driver).then_some(device)),
         "active Parsec virtual display adapter (use one extended display)",
     )
 }

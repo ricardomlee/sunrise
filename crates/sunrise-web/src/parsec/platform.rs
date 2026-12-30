@@ -30,7 +30,7 @@ pub struct Binding {
     number: usize,
     adapter: (i32, u32),
     source: u32,
-    target: u32,
+    pub(super) target: u32,
 }
 
 impl Binding {
@@ -133,7 +133,7 @@ fn single_path(device: &str) -> Result<DISPLAYCONFIG_PATH_INFO> {
     unique(matches, "unmirrored Parsec display path")
 }
 
-pub fn resolve() -> Result<(Binding, Monitor)> {
+pub(super) fn console_session() -> Result<u32> {
     let mut session = u32::MAX;
     // SAFETY: the caller owns this output buffer. Only query our own process.
     unsafe { ProcessIdToSessionId(std::process::id(), &mut session) }?;
@@ -143,6 +143,17 @@ pub fn resolve() -> Result<(Binding, Monitor)> {
         session != 0 && session != u32::MAX && session == console && crate::video::local_active(),
         "Parsec capture requires your active local Windows console. An RDP or disconnected session cannot supply it"
     );
+    Ok(session)
+}
+
+pub(super) fn has_active_parsec() -> Result<bool> {
+    Ok(active_adapters()?
+        .iter()
+        .any(|(_, driver)| super::is_parsec(driver)))
+}
+
+pub fn resolve() -> Result<(Binding, Monitor)> {
+    let session = console_session()?;
     let device = parsec_device(active_adapters()?)?;
     let path = single_path(&device)?;
     let monitor = unique(
@@ -180,7 +191,12 @@ pub fn check(probe: bool) -> Result<()> {
     if !probe {
         return Ok(());
     }
+    probe_binding(binding, || Ok(()))
+}
+
+pub(super) fn probe_binding(binding: Binding, ready: impl Fn() -> Result<()>) -> Result<()> {
     // Keep only counters. Repeated WGC frames are normal for a static desktop.
+    ready()?;
     let mut capture = binding.capture()?;
     let mut visible = 0;
     let mut distinct = 0;
@@ -188,6 +204,7 @@ pub fn check(probe: bool) -> Result<()> {
     const SAMPLES: usize = 20;
     for i in 0..SAMPLES {
         if i % 5 == 0 {
+            ready()?;
             binding.verify()?;
         }
         let frame = capture.next_frame().context("Parsec WGC probe")?;

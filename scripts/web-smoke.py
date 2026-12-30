@@ -186,7 +186,7 @@ def test_session_errors(browser, link):
     page.route("**/stop", lambda r: r.fulfill(status=204))
     for code, message in [(2, "首帧"), (3, "停止输出"), (4, "H.264"), (5, "超时"),
                           (6, "过慢"), (1, "释放"), (7, "Windows 会话已断开"),
-                          (8, "Parsec 虚拟屏已不可用")]:
+                          (8, "Parsec 虚拟屏已不可用"), (9, "无法创建或维持虚拟屏")]:
         terminal = bytes(4) + bytes([code]) + bytes(11)
         page.route("**/frames", lambda r: r.fulfill(
             status=200, headers={"x-sunrise-session": "mock"},
@@ -216,7 +216,8 @@ def test_display_labels(browser, link):
     page.goto(ORIGIN)
     page.locator("#web-only").check()
     page.locator("#key").fill(link)
-    for source, label in [("rdp", "RDP 桌面"), ("parsec", "Parsec 虚拟屏")]:
+    for source, label in [("rdp", "RDP 桌面"), ("parsec", "Parsec 虚拟屏"),
+                          ("parsec-managed", "按需虚拟屏")]:
         page.evaluate("value => { window.testSource = value; }", source)
         page.locator("#connect").click()
         page.wait_for_selector("body[data-state=live]", timeout=10000)
@@ -236,7 +237,9 @@ def test_recovery(browser, link):
     key = link.split("#")[1]
     for kind in ("closed", "silent"):
         page = browser.new_page()
-        errors, sessions = [], []
+        errors, sessions, stops = [], [], []
+        page.on("request", lambda req: stops.append(req.headers.get("x-sunrise-reconnect"))
+                if req.url.endswith("/stop") else None)
         page.on("pageerror", lambda error: errors.append(error))
         page.add_init_script("""window.RTCPeerConnection = class extends window.RTCPeerConnection {
             constructor(...args) { super(...args); window.testPeer = this; }
@@ -257,6 +260,7 @@ def test_recovery(browser, link):
             # gets no close notification and must notice the missing frames.
             check_status("/stop", 204, key, body=sessions[-1].encode())
         page.locator("#metrics", has_text="WebCodecs").wait_for(timeout=14000)
+        assert stops == ["1"], stops
         assert page.locator("#canvas").is_visible()
         assert len(sessions) == 2 and sessions[0] != sessions[1]
         check_status("/stop", 204, key, body=sessions[-1].encode())
@@ -423,6 +427,9 @@ def test_devices(browser, link):
             return start.apply(this,args);
         };
     }""")
+    stops = []
+    page.on("request", lambda r: stops.append(r.headers.get("x-sunrise-reconnect"))
+            if r.url.endswith("/stop") else None)
     page.on("request", lambda r: profiles.append(r.headers.get("x-sunrise-quality"))
             if r.url.endswith("/frames") else None)
     page.goto(ORIGIN)
@@ -442,6 +449,7 @@ def test_devices(browser, link):
     page.locator("#apply").click()
     page.locator("#control").wait_for(timeout=8000)
     assert profiles == ["host", "smooth"], profiles
+    assert stops == ["1"], stops
     assert page.locator("#sound").get_attribute("aria-pressed") == "false"
     page.locator("#control").click()
     page.locator("#stage.controlling").wait_for(timeout=4000)
@@ -498,6 +506,7 @@ def test_devices(browser, link):
         page.screenshot(path=str(OUT / f"controls-{w}.png"))
     with page.expect_response(lambda r: r.url.endswith("/stop") and r.status == 204):
         page.locator("#stop").click()
+    assert stops == ["1", None], stops
     context.close()
     assert not errors, errors
     print("PASS mock devices: PCM stereo, volume, quality request, letterbox, mouse, touch, keys, Esc and blur")

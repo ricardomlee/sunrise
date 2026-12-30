@@ -121,6 +121,64 @@ and choose **重新连接**. A restart generates a new private link. The viewer
 cannot sign in, unlock the PC or switch sessions. Keep physical access to the
 active desktop private.
 
+## On-demand Parsec virtual display
+
+Experimental Windows mode for a host with **Parsec VDD 0.45** already installed.
+Run it from your own unlocked local console. It works without an RDP client.
+It cannot activate a disconnected session, log in, unlock Windows or switch
+desktops. The Rust host uses the
+[community-documented VDD interface](https://github.com/nomi-san/parsec-vdd/blob/main/docs/PARSEC_VDD_RE.md).
+It never installs, resets or updates the driver.
+
+Use this mode only when the adapter is idle. Check for other display managers
+such as ParsecVDisplay before starting. Sunrise requires exclusive device access
+and checks for existing Parsec screens, including present but inactive monitors.
+For an existing extended screen use [the capture-only mode below](#viewing-an-existing-parsec-virtual-display).
+Adding or removing a monitor can briefly blank a screen or rearrange windows.
+The other screens can stay visible to people nearby. Sunrise leaves monitor
+power, primary display selection and app placement to Windows.
+
+Run the preflight first. It checks the console, device and version without
+creating a display or capturing video.
+
+```powershell
+$web = '.\target\release\sunrise-web.exe'
+& $web --check-managed-parsec
+```
+
+After it passes, run a single local test when it is safe to change the layout.
+This creates one output, samples 20 WGC frames in memory, reports visibility
+and timestamp counts, then releases the output and checks removal. Neither
+command opens a listener, creates a link, needs FFmpeg or saves images.
+
+```powershell
+& $web --probe-managed-parsec
+```
+
+For regular viewing, build the full Web host as above. Use a trusted FFmpeg
+with H.264 NVENC and leave `SUNRISE_VIDEO_SOURCE` unset or set to
+`ffmpeg-nvenc`. Omit `--tailscale` to run on loopback.
+
+```powershell
+$env:SUNRISE_FFMPEG = (Get-Command ffmpeg.exe -CommandType Application).Source
+& $web --manage-parsec --tailscale
+```
+
+The host starts idle. An authenticated video session creates one screen.
+Windows must expose it as a single active, unmirrored output within five
+seconds of creation. Sunrise pins capture to the returned target and removes
+only the slot allocated to this session. A missing or ambiguous output stops
+capture without falling back to another screen. The viewer shows **按需虚拟屏**.
+Sound and control remain off by default. If granted, they apply to the entire
+user session.
+
+An explicit stop received for the active session starts cleanup after capture
+ends. A transport switch, quality change or lost video connection allows up to
+15 seconds after capture ends to reuse the screen. After that Sunrise removes
+the output. Driver operations can take several seconds. Ctrl+C requests cleanup
+even during the reconnect interval. If removal cannot be verified, check the
+local display state before retrying.
+
 ## Viewing an existing Parsec virtual display
 
 Use this mode for a Windows desktop that already has a single active, extended

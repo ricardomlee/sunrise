@@ -57,6 +57,8 @@ struct Host {
     slot: Arc<Semaphore>,
     active: Mutex<Option<Session>>,
     source: video::Source,
+    #[cfg(all(windows, feature = "capture-windows"))]
+    displays: Option<parsec::managed::Client>,
     options: Options,
 }
 
@@ -92,6 +94,18 @@ enum Mode {
     Parsec,
     CheckParsec,
     ProbeParsec,
+    ManageParsec,
+    CheckManaged,
+    ProbeManaged,
+}
+
+impl Mode {
+    fn diagnostic(self) -> bool {
+        matches!(
+            self,
+            Self::CheckParsec | Self::ProbeParsec | Self::CheckManaged | Self::ProbeManaged
+        )
+    }
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -110,20 +124,28 @@ impl Options {
                 "--tailscale" => opts.remote = true,
                 "--audio" => opts.audio = true,
                 "--allow-input" => opts.input = true,
-                "--parsec" | "--check-parsec" | "--probe-parsec" => {
+                "--parsec"
+                | "--check-parsec"
+                | "--probe-parsec"
+                | "--manage-parsec"
+                | "--check-managed-parsec"
+                | "--probe-managed-parsec" => {
                     ensure!(opts.mode == Mode::Normal, "select one Parsec mode");
                     opts.mode = match arg.as_str() {
                         "--parsec" => Mode::Parsec,
                         "--probe-parsec" => Mode::ProbeParsec,
+                        "--manage-parsec" => Mode::ManageParsec,
+                        "--check-managed-parsec" => Mode::CheckManaged,
+                        "--probe-managed-parsec" => Mode::ProbeManaged,
                         _ => Mode::CheckParsec,
                     };
                 }
                 _ => anyhow::bail!(
-                    "usage: sunrise-web [--tailscale] [--audio] [--allow-input] [--parsec] | --check-parsec | --probe-parsec"
+                    "usage: sunrise-web [--tailscale] [--audio] [--allow-input] [--parsec | --manage-parsec] | --check-parsec | --probe-parsec | --check-managed-parsec | --probe-managed-parsec"
                 ),
             }
         }
-        if matches!(opts.mode, Mode::CheckParsec | Mode::ProbeParsec) {
+        if opts.mode.diagnostic() {
             ensure!(
                 !(opts.remote || opts.audio || opts.input),
                 "run the local display check alone"
@@ -136,9 +158,13 @@ impl Options {
 #[tokio::main]
 async fn main() -> Result<()> {
     let options = Options::parse(env::args().skip(1))?;
-    if matches!(options.mode, Mode::CheckParsec | Mode::ProbeParsec) {
+    if options.mode.diagnostic() {
         #[cfg(all(windows, feature = "capture-windows"))]
-        return parsec::check(options.mode == Mode::ProbeParsec);
+        return match options.mode {
+            Mode::CheckManaged => parsec::managed::check(),
+            Mode::ProbeManaged => parsec::managed::probe(),
+            _ => parsec::check(options.mode == Mode::ProbeParsec),
+        };
         #[cfg(not(all(windows, feature = "capture-windows")))]
         anyhow::bail!("Parsec VDD needs Windows with capture-windows enabled");
     }
@@ -152,7 +178,13 @@ async fn main() -> Result<()> {
         !JS.is_empty() && WASM.starts_with(b"\0asm"),
         "viewer not embedded. Build using scripts/build-web.ps1"
     );
-    let source = video::Source::configured(options.mode == Mode::Parsec)?;
+    let source = video::Source::configured(options.mode)?;
+    #[cfg(all(windows, feature = "capture-windows"))]
+    let mut manager = if options.mode == Mode::ManageParsec {
+        Some(parsec::managed::start()?)
+    } else {
+        None
+    };
     ensure!(
         !matches!(source, video::Source::File) || !(options.input || options.audio),
         "file replay cannot access input or system audio"
@@ -175,6 +207,8 @@ async fn main() -> Result<()> {
         slot: Arc::new(Semaphore::new(1)),
         active: Mutex::new(None),
         source,
+        #[cfg(all(windows, feature = "capture-windows"))]
+        displays: manager.as_ref().map(|m| m.client.clone()),
         options,
     });
     str0m::crypto::from_feature_flags().install_process_default();
@@ -203,7 +237,7 @@ async fn main() -> Result<()> {
             h.insert("permissions-policy","camera=(), microphone=(), geolocation=()".parse().unwrap());
             r
         }))
-        .with_state(host);
+        .with_state(host.clone());
     // Private console only. Do not put this link in tracing or access logs.
     println!(
         "Sunrise Web   |   input={}   |   speaker audio={}   |   {source:?}   |   Ctrl+C to close\nPrivate link (valid until exit)\n{origin}/#{secret}",
@@ -213,6 +247,13 @@ async fn main() -> Result<()> {
     tokio::select! {
         r=axum::serve(listener,app)=>r?,
         r=endpoint.wait()=>r?,
+    }
+    // Revoke the session before removing the virtual output on Ctrl+C.
+    drop(host.active.lock().unwrap().take());
+    #[cfg(all(windows, feature = "capture-windows"))]
+    if let Some(owner) = &mut manager {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), host.slot.acquire()).await;
+        owner.shutdown()?;
     }
     Ok(())
 }
@@ -302,7 +343,14 @@ impl Host {
                 .map_or(b"host".as_slice(), |h| h.as_bytes()),
         )
         .ok_or(StatusCode::BAD_REQUEST)?;
-        Ok(video::Stream::new(self.source, quality))
+        let stream = video::Stream::new(self.source, quality);
+        #[cfg(all(windows, feature = "capture-windows"))]
+        let stream = {
+            let mut stream = stream;
+            stream.displays = self.displays.clone();
+            stream
+        };
+        Ok(stream)
     }
 
     fn reserve(&self, h: &HeaderMap) -> Result<tokio::sync::OwnedSemaphorePermit, StatusCode> {
@@ -356,6 +404,13 @@ async fn stop(
     authorized(&host, &h)?;
     let session = host.active.lock().unwrap().take_if(|s| s.id == id);
     if let Some(session) = session {
+        // A media handoff releases the old capture, but keeps its display warm.
+        if h.get("x-sunrise-reconnect").is_none_or(|v| v != "1") {
+            session
+                .stats
+                .finish
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         // Revoke input before waiting for the previous video socket to close.
         drop(session.companion);
         let _ = session.stop.send(());
@@ -370,7 +425,12 @@ mod tests {
     use super::*;
     #[test]
     fn no_implicit_control_or_audio() {
-        for flags in [vec![], vec!["--tailscale"], vec!["--tailscale", "--parsec"]] {
+        for flags in [
+            vec![],
+            vec!["--tailscale"],
+            vec!["--tailscale", "--parsec"],
+            vec!["--tailscale", "--manage-parsec"],
+        ] {
             let opts = Options::parse(flags.into_iter().map(String::from)).unwrap();
             assert!(!opts.input && !opts.audio);
         }
@@ -382,22 +442,70 @@ mod tests {
     }
     #[test]
     fn display_checks_are_local_only() {
-        for flag in ["--check-parsec", "--probe-parsec"] {
+        for flag in [
+            "--check-parsec",
+            "--probe-parsec",
+            "--check-managed-parsec",
+            "--probe-managed-parsec",
+        ] {
             let mode = Options::parse([flag.into()].into_iter()).unwrap().mode;
-            assert_eq!(
-                mode,
-                if flag == "--probe-parsec" {
-                    Mode::ProbeParsec
-                } else {
-                    Mode::CheckParsec
-                }
-            );
-            for other in ["--tailscale", "--audio", "--allow-input", "--parsec", flag] {
+            assert!(mode.diagnostic());
+            for other in [
+                "--tailscale",
+                "--audio",
+                "--allow-input",
+                "--parsec",
+                "--manage-parsec",
+                flag,
+            ] {
                 assert!(Options::parse([flag.into(), other.into()].into_iter()).is_err());
             }
         }
         let opts = Options::parse(["--parsec".into(), "--tailscale".into()].into_iter()).unwrap();
         assert!(opts.remote && opts.mode == Mode::Parsec);
+    }
+    #[tokio::test]
+    async fn only_current_authenticated_stop_can_end_a_display_lease() {
+        use std::sync::atomic::Ordering;
+
+        let host = Arc::new(Host {
+            origin: "http://localhost".into(),
+            bearer: "Bearer test".into(),
+            media_ip: Ipv4Addr::LOCALHOST,
+            slot: Arc::new(Semaphore::new(1)),
+            active: Mutex::new(None),
+            source: video::Source::File,
+            #[cfg(all(windows, feature = "capture-windows"))]
+            displays: None,
+            options: Options::default(),
+        });
+        for (handoff, finish) in [(Some("1"), false), (None, true), (Some("0"), true)] {
+            let stats = Arc::new(video::Stats::default());
+            let id = host.start(
+                host.slot.clone().try_acquire_owned().unwrap(),
+                stats.clone(),
+                std::future::pending(),
+            );
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ORIGIN, host.origin.parse().unwrap());
+            let state = State(host.clone());
+            assert_eq!(
+                stop(state.clone(), headers.clone(), id.clone()).await,
+                Err(StatusCode::UNAUTHORIZED)
+            );
+            headers.insert(header::AUTHORIZATION, host.bearer.parse().unwrap());
+            stop(state.clone(), headers.clone(), "stale".into())
+                .await
+                .unwrap();
+            assert!(!stats.finish.load(Ordering::Acquire));
+            assert!(host.active.lock().unwrap().is_some());
+            if let Some(value) = handoff {
+                headers.insert("x-sunrise-reconnect", value.parse().unwrap());
+            }
+            stop(state, headers, id).await.unwrap();
+            assert!(host.active.lock().unwrap().is_none());
+            assert_eq!(stats.finish.load(Ordering::Acquire), finish);
+        }
     }
     #[tokio::test]
     async fn busy_port_keeps_the_same_interface() -> Result<()> {
