@@ -24,6 +24,8 @@ pub enum Source {
     Desktop,
     #[cfg(all(windows, feature = "capture-windows"))]
     FfmpegNvenc,
+    #[cfg(all(windows, feature = "capture-windows"))]
+    Parsec(crate::parsec::Binding),
 }
 
 /// An allowlist keeps arbitrary encoder arguments out of the HTTP interface.
@@ -93,53 +95,77 @@ fn check_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-// Only query the state of this process's own Windows session. A failed
-// query tells us nothing about capture availability, so still try capture.
 #[cfg(all(windows, feature = "capture-windows"))]
-fn current_session_disconnected() -> bool {
-    use windows::{
-        Win32::System::RemoteDesktop::{
-            WTS_CONNECTSTATE_CLASS, WTS_CURRENT_SESSION, WTSConnectState, WTSDisconnected,
-            WTSFreeMemory, WTSQuerySessionInformationW,
-        },
-        core::PWSTR,
-    };
-    let mut ptr = PWSTR::null();
-    let mut len = 0;
-    // SAFETY: the API allocates a result buffer on success. For WTSConnectState
-    // the buffer holds a WTS_CONNECTSTATE_CLASS, not a string. Check its length,
-    // copy the value and release the returned buffer exactly once.
-    unsafe {
-        if WTSQuerySessionInformationW(
-            None,
-            WTS_CURRENT_SESSION,
-            WTSConnectState,
-            &mut ptr,
-            &mut len,
-        )
-        .is_err()
-            || ptr.is_null()
-        {
-            return false;
+mod session {
+    use windows::{Win32::System::RemoteDesktop::*, core::PWSTR};
+
+    // Query our own session only. These two WTS fields are binary values.
+    fn get(field: WTS_INFO_CLASS) -> Option<u32> {
+        let mut ptr = PWSTR::null();
+        let mut len = 0;
+        // SAFETY: WTS allocates the output. Only read the type associated
+        // with the requested field after checking its size, then free once.
+        unsafe {
+            WTSQuerySessionInformationW(None, WTS_CURRENT_SESSION, field, &mut ptr, &mut len)
+                .ok()?;
+            if ptr.is_null() {
+                return None;
+            }
+            let result = if field == WTSConnectState
+                && len as usize >= size_of::<WTS_CONNECTSTATE_CLASS>()
+            {
+                Some(ptr.0.cast::<WTS_CONNECTSTATE_CLASS>().read_unaligned().0 as u32)
+            } else if field == WTSClientProtocolType && len as usize >= size_of::<u16>() {
+                Some(u32::from(ptr.0.read_unaligned()))
+            } else {
+                None
+            };
+            WTSFreeMemory(ptr.0.cast());
+            result
         }
-        let disconnected = len as usize >= std::mem::size_of::<WTS_CONNECTSTATE_CLASS>()
-            && ptr.0.cast::<WTS_CONNECTSTATE_CLASS>().read_unaligned() == WTSDisconnected;
-        WTSFreeMemory(ptr.0.cast());
-        disconnected
     }
+
+    pub fn disconnected() -> bool {
+        get(WTSConnectState) == Some(WTSDisconnected.0 as u32)
+    }
+
+    pub fn rdp() -> bool {
+        get(WTSClientProtocolType) == Some(WTS_PROTOCOL_TYPE_RDP)
+    }
+
+    pub fn local_active() -> bool {
+        get(WTSConnectState) == Some(WTSActive.0 as u32)
+            && get(WTSClientProtocolType) == Some(WTS_PROTOCOL_TYPE_CONSOLE)
+    }
+}
+
+#[cfg(all(windows, feature = "capture-windows"))]
+pub use session::local_active;
+
+#[cfg(all(windows, feature = "capture-windows"))]
+fn desktop_label() -> &'static str {
+    if session::rdp() { "rdp" } else { "desktop" }
 }
 
 impl Source {
     pub fn disconnected(self) -> bool {
         #[cfg(all(windows, feature = "capture-windows"))]
         if !matches!(self, Self::File) {
-            return current_session_disconnected();
+            return session::disconnected();
         }
         false
     }
 
-    pub fn configured() -> Result<Self> {
-        let name = env::var("SUNRISE_VIDEO_SOURCE").unwrap_or_else(|_| "native-nvenc".into());
+    pub fn verify_display(self) -> Result<()> {
+        #[cfg(all(windows, feature = "capture-windows"))]
+        if let Self::Parsec(binding) = self {
+            binding.verify()?;
+        }
+        Ok(())
+    }
+
+    pub fn configured(parsec: bool) -> Result<Self> {
+        let name = source_name(parsec, env::var("SUNRISE_VIDEO_SOURCE").ok())?;
         match name.as_str() {
             "file" => {
                 let path = env::var("SUNRISE_H264_PATH")
@@ -157,7 +183,12 @@ impl Source {
                     Path::new(&path).is_absolute() && Path::new(&path).is_file(),
                     "invalid SUNRISE_FFMPEG"
                 );
-                Ok(Self::FfmpegNvenc)
+                if parsec {
+                    let (binding, _) = crate::parsec::resolve()?;
+                    Ok(Self::Parsec(binding))
+                } else {
+                    Ok(Self::FfmpegNvenc)
+                }
             }
             _ => anyhow::bail!(
                 "unsupported video source {name}. Build on Windows with native-nvenc or set SUNRISE_VIDEO_SOURCE=file"
@@ -169,9 +200,11 @@ impl Source {
         match self {
             Self::File => "replay",
             #[cfg(all(windows, feature = "native-nvenc"))]
-            Self::Desktop => "desktop",
+            Self::Desktop => desktop_label(),
             #[cfg(all(windows, feature = "capture-windows"))]
-            Self::FfmpegNvenc => "desktop",
+            Self::FfmpegNvenc => desktop_label(),
+            #[cfg(all(windows, feature = "capture-windows"))]
+            Self::Parsec(_) => "parsec",
         }
     }
 
@@ -193,8 +226,26 @@ impl Source {
             Self::Desktop => crate::encoder::paced_native_nvenc_source(profile)
                 .context("DXGI/NVENC unavailable in this Windows session"),
             #[cfg(all(windows, feature = "capture-windows"))]
-            Self::FfmpegNvenc => crate::encoder::web_ffmpeg_source(profile),
+            Self::FfmpegNvenc => crate::encoder::web_ffmpeg_source(profile, None),
+            #[cfg(all(windows, feature = "capture-windows"))]
+            Self::Parsec(binding) => {
+                let source = crate::encoder::web_ffmpeg_source(profile, Some(binding.capture()?))?;
+                binding.verify()?;
+                Ok(source)
+            }
         }
+    }
+}
+
+fn source_name(parsec: bool, configured: Option<String>) -> Result<String> {
+    if parsec {
+        ensure!(
+            configured.as_deref().is_none_or(|s| s == "ffmpeg-nvenc"),
+            "--parsec requires ffmpeg-nvenc. Unset the conflicting SUNRISE_VIDEO_SOURCE"
+        );
+        Ok("ffmpeg-nvenc".into())
+    } else {
+        Ok(configured.unwrap_or_else(|| "native-nvenc".into()))
     }
 }
 
@@ -266,12 +317,17 @@ fn produce(stream: Stream, tx: &mpsc::Sender<Result<Vec<u8>>>, idr: &AtomicBool)
         }
         if Instant::now() >= session_check {
             ensure!(!source.disconnected(), "Windows session disconnected");
+            source.verify_display()?;
             session_check = Instant::now() + Duration::from_secs(1);
         }
         if idr.swap(false, Ordering::Relaxed) {
             camera.request_idr()?;
         }
         let frame = camera.next_frame()?;
+        #[cfg(all(windows, feature = "capture-windows"))]
+        if let Source::Parsec(binding) = source {
+            ensure!(binding.on_console(), "Parsec console no longer active");
+        }
         ensure!(!frame.data.is_empty(), "empty H.264 access unit");
         let size = frame.data.len() as u64;
         if tx.blocking_send(Ok(frame.data)).is_err() {
@@ -286,6 +342,18 @@ fn produce(stream: Stream, tx: &mpsc::Sender<Result<Vec<u8>>>, idr: &AtomicBool)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parsec_never_falls_back_to_other_sources() {
+        assert_eq!(source_name(false, None).unwrap(), "native-nvenc");
+        assert_eq!(source_name(true, None).unwrap(), "ffmpeg-nvenc");
+        assert_eq!(
+            source_name(true, Some("ffmpeg-nvenc".into())).unwrap(),
+            "ffmpeg-nvenc"
+        );
+        for source in ["file", "native-nvenc", "auto", ""] {
+            assert!(source_name(true, Some(source.into())).is_err());
+        }
+    }
     #[test]
     fn profiles_are_bounded_and_explicit() {
         for (name, expected) in [

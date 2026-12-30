@@ -111,6 +111,8 @@ current page. The footer reports the transport actually displaying the picture.
 ## Reconnecting from a laptop
 
 For browser-only viewing, start the host in your signed-in local Windows desktop.
+When the viewer identifies an RDP desktop, keep the RDP window visible.
+Minimizing it can leave a black picture even with a steady frame counter.
 Keep that desktop active. Closing an RDP client can leave the host in a disconnected
 session even while the web page is still reachable. A virtual monitor alone does
 not reconnect that session. If you recognize the offline-session message, restore
@@ -118,6 +120,53 @@ the same desktop with your Windows account. Return to the original browser tab
 and choose **重新连接**. A restart generates a new private link. The viewer
 cannot sign in, unlock the PC or switch sessions. Keep physical access to the
 active desktop private.
+
+## Viewing an existing Parsec virtual display
+
+Use this mode for a Windows desktop that already has a single active, extended
+Parsec VDD screen. Run Sunrise in your signed-in local console session. Once
+started there, Sunrise can stream that screen without an RDP client. It leaves
+the display layout, power state and Windows sign-in unchanged. Windows and apps
+on any other screen stay on that screen. Place the app you want to see on the
+virtual screen first.
+
+The two checks below run locally without opening a port or generating a link.
+The first checks the session, adapter and display path using metadata alone.
+The second opens Windows Graphics Capture (WGC) and samples brightness in
+memory for about one second. It reports counts and saves no images. A static
+desktop can have one distinct timestamp. If all samples are near black, try a
+bright window on the virtual display before repeating the probe.
+
+```powershell
+$web = '.\target\release\sunrise-web.exe'
+& $web --check-parsec
+& $web --probe-parsec
+```
+
+After both checks pass, use a trusted local FFmpeg build with H.264 NVENC.
+The command below starts a silent, view-only session on the private tailnet.
+Omit `--tailscale` to test on loopback.
+
+```powershell
+$env:SUNRISE_FFMPEG = (Get-Command ffmpeg.exe -CommandType Application).Source
+& $web --parsec --tailscale
+```
+
+The display selection limits video capture. If you explicitly enable audio or
+control, those permissions still apply to the Windows session as a whole.
+The host pins WGC to the verified monitor handle and uses FFmpeg/NVENC. This
+mode overrides numeric monitor and capture backend preferences. Leave
+`SUNRISE_VIDEO_SOURCE` unset or set it to `ffmpeg-nvenc`. The initial encoder
+feed allows up to eight frames by default. The usual quality profiles apply.
+
+The host refuses to start if the adapter is missing or ambiguous, the
+selected source is cloned, or the host runs inside RDP. It checks the
+binding again when a viewer connects, when capture starts and once per
+second during streaming. Losing the selected display stops the stream.
+Reconnects require the same binding. If Windows reassigns the display, run
+the checks again and restart the host to receive a fresh link. No physical
+display fallback is attempted. This mode does not install or activate a
+virtual display, hide the physical monitor, unlock Windows or switch sessions.
 
 ## Capture
 

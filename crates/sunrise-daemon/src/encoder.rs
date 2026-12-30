@@ -77,20 +77,23 @@ pub(crate) fn run_encode_smoke(options: EncodeSmokeOptions) -> Result<EncodeSmok
 pub(crate) fn qsv_video_source_from_env_with_target(
     target: Option<VideoEncodeTarget>,
 ) -> Result<Box<dyn VideoSource>> {
-    ffmpeg_impl::hardware_video_source_from_env("h264_qsv", target, None)
+    ffmpeg_impl::hardware_video_source_from_env("h264_qsv", target, None, None)
 }
 
 #[cfg(all(target_os = "windows", feature = "capture-windows"))]
 pub(crate) fn ffmpeg_nvenc_video_source_from_env_with_target(
     target: Option<VideoEncodeTarget>,
 ) -> Result<Box<dyn VideoSource>> {
-    ffmpeg_impl::hardware_video_source_from_env("h264_nvenc", target, None)
+    ffmpeg_impl::hardware_video_source_from_env("h264_nvenc", target, None, None)
 }
 
 #[cfg(all(target_os = "windows", feature = "capture-windows"))]
 #[allow(dead_code)]
-pub(crate) fn web_ffmpeg_source(profile: Option<WebQuality>) -> Result<Box<dyn VideoSource>> {
-    ffmpeg_impl::hardware_video_source_from_env("h264_nvenc", None, profile)
+pub(crate) fn web_ffmpeg_source(
+    profile: Option<WebQuality>,
+    pinned: Option<crate::capture::WindowsCaptureSource>,
+) -> Result<Box<dyn VideoSource>> {
+    ffmpeg_impl::hardware_video_source_from_env("h264_nvenc", None, profile, pinned)
 }
 
 #[cfg(not(all(target_os = "windows", feature = "capture-windows")))]
@@ -207,6 +210,7 @@ mod ffmpeg_impl {
         encoder: &'static str,
         target: Option<VideoEncodeTarget>,
         profile: Option<super::WebQuality>,
+        pinned: Option<WindowsCaptureSource>,
     ) -> Result<Box<dyn VideoSource>> {
         let env_fps = std::env::var("SUNRISE_VIDEO_FPS")
             .ok()
@@ -230,13 +234,22 @@ mod ffmpeg_impl {
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("ffmpeg.exe"));
 
+        let (source, prefeed) = match pinned {
+            // WGC + NVENC can need more than three input frames before the first IDR.
+            Some(source) => (source, MAX_ENCODER_PREFEED_FRAMES),
+            None => (
+                WindowsCaptureSource::new(crate::capture::CaptureSourceOptions {
+                    monitor_index,
+                    timeout_ms,
+                })?,
+                DEFAULT_ENCODER_PREFEED_FRAMES,
+            ),
+        };
         Ok(Box::new(FfmpegHardwareVideoSource::new(
             ffmpeg_path,
             encoder,
-            crate::capture::CaptureSourceOptions {
-                monitor_index,
-                timeout_ms,
-            },
+            source,
+            prefeed,
             fps,
             target,
             profile.map(|q| q.bitrate),
@@ -414,12 +427,12 @@ mod ffmpeg_impl {
         fn new(
             ffmpeg_path: PathBuf,
             encoder: &'static str,
-            source_options: crate::capture::CaptureSourceOptions,
+            mut source: WindowsCaptureSource,
+            default_prefeed: usize,
             fps: u32,
             target: Option<VideoEncodeTarget>,
             bitrate: Option<u32>,
         ) -> Result<Self> {
-            let mut source = WindowsCaptureSource::new(source_options)?;
             let first_frame = source.next_frame()?;
             let width = first_frame.width;
             let height = first_frame.height;
@@ -429,7 +442,7 @@ mod ffmpeg_impl {
             let output_width = target.map(|target| target.width).unwrap_or(width);
             let output_height = target.map(|target| target.height).unwrap_or(height);
             let args = ffmpeg_pipe_args(encoder, width, height, fps, target, bitrate);
-            let max_prefeed_frames = encoder_prefeed_frames_from_env();
+            let max_prefeed_frames = encoder_prefeed_frames_from_env(default_prefeed);
 
             info!(
                 ffmpeg = %ffmpeg_path.display(),
@@ -626,11 +639,11 @@ mod ffmpeg_impl {
         }
     }
 
-    fn encoder_prefeed_frames_from_env() -> usize {
+    fn encoder_prefeed_frames_from_env(default: usize) -> usize {
         std::env::var("SUNRISE_ENCODER_PREFEED_FRAMES")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(DEFAULT_ENCODER_PREFEED_FRAMES)
+            .unwrap_or(default)
             .clamp(1, MAX_ENCODER_PREFEED_FRAMES)
     }
 

@@ -171,10 +171,22 @@ def test_session_errors(browser, link):
     assert page.locator("#key").is_hidden()
     page.unroute("**/offer")
     page.unroute("**/frames")
+    page.route("**/offer", lambda r: r.fulfill(status=424))
+    page.route("**/frames", lambda r: r.fulfill(status=424))
+    page.locator("#connect").click()
+    page.locator("#hint", has_text="Parsec 虚拟屏已不可用").wait_for(timeout=6000)
+    page.locator("#web-only").check()
+    page.locator("#connect").click()
+    page.locator("#hint", has_text="Parsec 虚拟屏已不可用").wait_for(timeout=6000)
+    assert page.locator("#key").is_hidden()
+    page.locator("#web-only").uncheck()
+    page.unroute("**/offer")
+    page.unroute("**/frames")
     page.route("**/offer", lambda r: r.fulfill(status=503))
     page.route("**/stop", lambda r: r.fulfill(status=204))
     for code, message in [(2, "首帧"), (3, "停止输出"), (4, "H.264"), (5, "超时"),
-                          (6, "过慢"), (1, "释放"), (7, "Windows 会话已断开")]:
+                          (6, "过慢"), (1, "释放"), (7, "Windows 会话已断开"),
+                          (8, "Parsec 虚拟屏已不可用")]:
         terminal = bytes(4) + bytes([code]) + bytes(11)
         page.route("**/frames", lambda r: r.fulfill(
             status=200, headers={"x-sunrise-session": "mock"},
@@ -185,6 +197,38 @@ def test_session_errors(browser, link):
     page.close()
     assert not errors, errors
     print("PASS disconnected session, terminal codes and in-memory reconnect")
+
+
+def test_display_labels(browser, link):
+    # Leave the real local H.264 response body and session lease intact.
+    # Only simulate Windows' source metadata, changing it on reconnect.
+    page = browser.new_page()
+    page.add_init_script("""{
+        const send = window.fetch.bind(window);
+        window.fetch = async (request, ...args) => {
+            const r = await send(request, ...args);
+            if (!r.ok || !request.url?.endsWith('/frames')) return r;
+            const headers = new Headers(r.headers);
+            headers.set('x-sunrise-source', window.testSource);
+            return new Response(r.body, {status: r.status, headers});
+        };
+    }""")
+    page.goto(ORIGIN)
+    page.locator("#web-only").check()
+    page.locator("#key").fill(link)
+    for source, label in [("rdp", "RDP 桌面"), ("parsec", "Parsec 虚拟屏")]:
+        page.evaluate("value => { window.testSource = value; }", source)
+        page.locator("#connect").click()
+        page.wait_for_selector("body[data-state=live]", timeout=10000)
+        assert page.locator("#source").inner_text() == label
+        if source == "rdp":
+            page.locator("#notice", has_text="最小化").wait_for(timeout=3000)
+        else:
+            assert page.locator("#notice").is_hidden()
+        with page.expect_response(lambda r: r.url.endswith("/stop") and r.status == 204):
+            page.locator("#stop").click()
+    page.close()
+    print("PASS RDP warning and Parsec source label after reconnect (simulated metadata)")
 
 
 def test_recovery(browser, link):
@@ -492,6 +536,7 @@ def main():
             test_viewer(browser, link)
             test_late_reply(browser, link)
             test_session_errors(browser, link)
+            test_display_labels(browser, link)
             test_web_only(browser, link)
             test_companion(browser, link)
             if args.devices:

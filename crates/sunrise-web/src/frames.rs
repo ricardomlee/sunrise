@@ -60,6 +60,7 @@ enum Stage {
     Timeout,
     Backpressure,
     Disconnected,
+    DisplayUnavailable,
 }
 fn terminal(stage: Stage) -> Bytes {
     let mut header = [0; 16];
@@ -73,6 +74,8 @@ pub async fn run(source: Stream, tx: mpsc::Sender<Bytes>) -> Result<()> {
     if result.is_err() {
         if source.source.disconnected() {
             stage = Stage::Disconnected;
+        } else if source.source.verify_display().is_err() {
+            stage = Stage::DisplayUnavailable;
         }
         let _ = tx
             .send_timeout(terminal(stage), Duration::from_millis(250))
@@ -124,6 +127,7 @@ mod tests {
     #[test]
     fn terminal_message_contains_no_host_details() {
         assert_eq!(terminal(Stage::Disconnected)[4], 7);
+        assert_eq!(terminal(Stage::DisplayUnavailable)[4], 8);
         let msg = terminal(Stage::FirstFrame);
         assert_eq!(msg.len(), 16);
         assert_eq!(&msg[..5], &[0, 0, 0, 0, 2]);

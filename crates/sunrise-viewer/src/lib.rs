@@ -21,6 +21,8 @@ mod http;
 type JsResult<T> = Result<T, JsValue>;
 const SESSION_OFFLINE: &str =
     "Sunrise 所在的 Windows 会话已断开。请在主机恢复原桌面，再点「重新连接」。";
+const PARSEC_UNAVAILABLE: &str =
+    "Parsec 虚拟屏已不可用。请检查主机的本地登录和虚拟屏状态。显示器变更后需重启 Sunrise。";
 fn window() -> web_sys::Window {
     web_sys::window().unwrap()
 }
@@ -121,6 +123,7 @@ struct Link {
     last_frame: f64,
     sampled: f64,
     frames: u32,
+    rdp: bool,
     live: bool,
     played: bool,
     retries: u8,
@@ -258,6 +261,7 @@ impl App {
             id: String::new(),
             _on_track: on_track,
             http: None,
+            rdp: false,
             live: false,
             played: false,
             retries: 0,
@@ -364,23 +368,24 @@ impl App {
             403 => return Err("访问地址不匹配，请使用主机显示的原始网址。".into()),
             409 => return Err("已有设备在观看。请先断开，或稍后重试。".into()),
             423 => return Err(SESSION_OFFLINE.into()),
+            424 => return Err(PARSEC_UNAVAILABLE.into()),
             422 => return Err("双方没有兼容的 H.264 格式，请用新版 Chrome 或 Edge。".into()),
             503 => return Err("主机无法绑定视频端口，请检查主机网络和 UDP 48124。".into()),
             _ => return Err("主机没有接受连接，请查看主机窗口。".into()),
         }
+        let source = response.headers().get("x-sunrise-source")?;
         if let Some(link) = self.link.borrow_mut().as_mut() {
             link.id = id;
+            link.rdp = source.as_deref() == Some("rdp");
         }
-        let replay = response.headers().get("x-sunrise-source")?.as_deref() == Some("replay");
-        quality().set_disabled(replay);
-        text(
-            "source",
-            if replay {
-                "测试视频"
-            } else {
-                "远程桌面"
-            },
-        );
+        quality().set_disabled(source.as_deref() == Some("replay"));
+        let label = match source.as_deref() {
+            Some("replay") => "测试视频",
+            Some("parsec") => "Parsec 虚拟屏",
+            Some("rdp") => "RDP 桌面",
+            _ => "远程桌面",
+        };
+        text("source", label);
         Ok(())
     }
 
@@ -442,6 +447,10 @@ impl App {
                 link.live = true;
                 link.played = true;
                 display("live", "已连接", "");
+                if link.rdp {
+                    self.remote
+                        .notify("请保持 RDP 窗口可见，最小化可能导致黑屏。");
+                }
             }
         } else if !link.live && state == State::Connected {
             text("hint", "已连到主机，正在等待第一帧画面…");

@@ -22,6 +22,7 @@ fn terminal_message(code: u8) -> &'static str {
         5 => "等待主机输出视频帧超时，请重新连接。",
         6 => "网页接收视频过慢，请检查连接并重试。",
         7 => SESSION_OFFLINE,
+        8 => PARSEC_UNAVAILABLE,
         _ => "主机已结束本次视频传输，请重新连接。",
     }
 }

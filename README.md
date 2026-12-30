@@ -9,6 +9,8 @@ This is intentionally not a full Sunshine replacement. The current milestone onl
 [Sunrise Web](docs/web.md) provides a Windows desktop host and Rust/WASM browser viewer.
 It starts in view-only mode. The host can separately allow playback of system audio
 and remote keyboard, mouse and touch control.
+For a signed-in local Windows console with an existing Parsec virtual display,
+see the [display checks and dedicated capture mode](docs/web.md#viewing-an-existing-parsec-virtual-display).
 
 ## Agent Quickstart
 

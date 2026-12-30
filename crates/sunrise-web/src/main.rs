@@ -13,6 +13,8 @@ mod frames;
 #[allow(dead_code)]
 #[path = "../../sunrise-daemon/src/media.rs"]
 mod media;
+#[cfg(any(test, all(windows, feature = "capture-windows")))]
+mod parsec;
 mod serve;
 mod sound;
 mod stream;
@@ -83,11 +85,21 @@ fn validate_endpoint(origin: &str, ip: Ipv4Addr) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum Mode {
+    #[default]
+    Normal,
+    Parsec,
+    CheckParsec,
+    ProbeParsec,
+}
+
 #[derive(Clone, Copy, Default, Debug)]
 struct Options {
     remote: bool,
     audio: bool,
     input: bool,
+    mode: Mode,
 }
 
 impl Options {
@@ -98,8 +110,24 @@ impl Options {
                 "--tailscale" => opts.remote = true,
                 "--audio" => opts.audio = true,
                 "--allow-input" => opts.input = true,
-                _ => anyhow::bail!("usage: sunrise-web [--tailscale] [--audio] [--allow-input]"),
+                "--parsec" | "--check-parsec" | "--probe-parsec" => {
+                    ensure!(opts.mode == Mode::Normal, "select one Parsec mode");
+                    opts.mode = match arg.as_str() {
+                        "--parsec" => Mode::Parsec,
+                        "--probe-parsec" => Mode::ProbeParsec,
+                        _ => Mode::CheckParsec,
+                    };
+                }
+                _ => anyhow::bail!(
+                    "usage: sunrise-web [--tailscale] [--audio] [--allow-input] [--parsec] | --check-parsec | --probe-parsec"
+                ),
             }
+        }
+        if matches!(opts.mode, Mode::CheckParsec | Mode::ProbeParsec) {
+            ensure!(
+                !(opts.remote || opts.audio || opts.input),
+                "run the local display check alone"
+            );
         }
         Ok(opts)
     }
@@ -107,6 +135,13 @@ impl Options {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let options = Options::parse(env::args().skip(1))?;
+    if matches!(options.mode, Mode::CheckParsec | Mode::ProbeParsec) {
+        #[cfg(all(windows, feature = "capture-windows"))]
+        return parsec::check(options.mode == Mode::ProbeParsec);
+        #[cfg(not(all(windows, feature = "capture-windows")))]
+        anyhow::bail!("Parsec VDD needs Windows with capture-windows enabled");
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -117,8 +152,7 @@ async fn main() -> Result<()> {
         !JS.is_empty() && WASM.starts_with(b"\0asm"),
         "viewer not embedded. Build using scripts/build-web.ps1"
     );
-    let options = Options::parse(env::args().skip(1))?;
-    let source = video::Source::configured()?;
+    let source = video::Source::configured(options.mode == Mode::Parsec)?;
     ensure!(
         !matches!(source, video::Source::File) || !(options.input || options.audio),
         "file replay cannot access input or system audio"
@@ -277,6 +311,10 @@ impl Host {
             warn!("cannot capture from a disconnected Windows session");
             return Err(StatusCode::LOCKED);
         }
+        if let Err(e) = self.source.verify_display() {
+            warn!("display unavailable: {e:#}");
+            return Err(StatusCode::FAILED_DEPENDENCY);
+        }
         self.slot
             .clone()
             .try_acquire_owned()
@@ -332,7 +370,7 @@ mod tests {
     use super::*;
     #[test]
     fn no_implicit_control_or_audio() {
-        for flags in [vec![], vec!["--tailscale"]] {
+        for flags in [vec![], vec!["--tailscale"], vec!["--tailscale", "--parsec"]] {
             let opts = Options::parse(flags.into_iter().map(String::from)).unwrap();
             assert!(!opts.input && !opts.audio);
         }
@@ -341,6 +379,25 @@ mod tests {
         let audio = Options::parse(["--audio".into()].into_iter()).unwrap();
         assert!(audio.audio && !audio.input);
         assert!(Options::parse(["--input".into()].into_iter()).is_err());
+    }
+    #[test]
+    fn display_checks_are_local_only() {
+        for flag in ["--check-parsec", "--probe-parsec"] {
+            let mode = Options::parse([flag.into()].into_iter()).unwrap().mode;
+            assert_eq!(
+                mode,
+                if flag == "--probe-parsec" {
+                    Mode::ProbeParsec
+                } else {
+                    Mode::CheckParsec
+                }
+            );
+            for other in ["--tailscale", "--audio", "--allow-input", "--parsec", flag] {
+                assert!(Options::parse([flag.into(), other.into()].into_iter()).is_err());
+            }
+        }
+        let opts = Options::parse(["--parsec".into(), "--tailscale".into()].into_iter()).unwrap();
+        assert!(opts.remote && opts.mode == Mode::Parsec);
     }
     #[tokio::test]
     async fn busy_port_keeps_the_same_interface() -> Result<()> {

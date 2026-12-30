@@ -364,6 +364,16 @@ mod windows_capture_impl {
     }
 
     impl WindowsCaptureSource {
+        /// Open exactly the handle verified by the caller. A Windows DISPLAY
+        /// number is not an index into the current enumeration.
+        #[allow(dead_code)]
+        pub(crate) fn wgc_monitor(monitor: Monitor, timeout_ms: u32) -> Result<Self> {
+            let source = WgcCaptureSource::from_monitors(vec![monitor], timeout_ms)?;
+            Ok(Self {
+                inner: WindowsCaptureSourceKind::Wgc(source),
+            })
+        }
+
         pub(crate) fn new(options: CaptureSourceOptions) -> Result<Self> {
             let inner = match capture_backend_from_env()? {
                 CaptureBackend::Dxgi => {
@@ -493,8 +503,15 @@ mod windows_capture_impl {
 
     impl WgcCaptureSource {
         fn new(options: CaptureSourceOptions) -> Result<Self> {
+            Self::from_monitors(
+                candidate_monitors(options.monitor_index)?,
+                options.timeout_ms,
+            )
+        }
+
+        fn from_monitors(monitors: Vec<Monitor>, timeout_ms: u32) -> Result<Self> {
             let mut last_error = None;
-            for monitor in candidate_monitors(options.monitor_index)? {
+            for monitor in monitors {
                 let info = monitor_info(monitor);
                 info!(
                     monitor_index = info.index,
@@ -514,7 +531,7 @@ mod windows_capture_impl {
                             monitor_index: info.index,
                             monitor_name: Some(info.name),
                             first_frame_timeout: Duration::from_millis(u64::from(
-                                options.timeout_ms.max(1000),
+                                timeout_ms.max(1000),
                             )),
                             last_frame: None,
                             reused_frame_count: 0,
@@ -595,6 +612,9 @@ mod windows_capture_impl {
     impl Drop for WgcCaptureSource {
         fn drop(&mut self) {
             if let Some(control) = self.control.take() {
+                // A full queue can block the callback in send(). Disconnect
+                // it before stop() joins the capture thread on viewer exit.
+                self.rx = mpsc::channel().1;
                 let _ = control.stop();
             }
         }
