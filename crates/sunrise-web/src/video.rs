@@ -39,6 +39,8 @@ pub enum Quality {
     Balanced,
     Sharp,
     Smooth,
+    Game60,
+    Game120,
 }
 impl Quality {
     pub fn parse(value: &[u8]) -> Option<Self> {
@@ -48,8 +50,14 @@ impl Quality {
             b"balanced" => Self::Balanced,
             b"sharp" => Self::Sharp,
             b"smooth" => Self::Smooth,
+            b"game60" => Self::Game60,
+            b"game120" => Self::Game120,
             _ => return None,
         })
+    }
+
+    pub fn game(self) -> bool {
+        matches!(self, Self::Game60 | Self::Game120)
     }
 
     #[cfg(any(test, all(windows, feature = "capture-windows")))]
@@ -60,6 +68,8 @@ impl Quality {
             Self::Balanced => (30, 12_000_000),
             Self::Sharp => (30, 25_000_000),
             Self::Smooth => (60, 32_000_000),
+            Self::Game60 => (60, 24_000_000),
+            Self::Game120 => (120, 45_000_000),
         })
     }
 }
@@ -67,6 +77,7 @@ impl Quality {
 #[derive(Default)]
 pub struct Stats {
     pub bytes: AtomicU64,
+    pub game: bool,
     #[cfg(all(windows, feature = "capture-windows"))]
     pub display: std::sync::OnceLock<crate::controls::Target>,
     pub finish: AtomicBool,
@@ -86,7 +97,10 @@ impl Stream {
         Self {
             source,
             quality,
-            stats: Arc::default(),
+            stats: Arc::new(Stats {
+                game: quality.game(),
+                ..Stats::default()
+            }),
             #[cfg(all(windows, feature = "capture-windows"))]
             displays: None,
         }
@@ -231,7 +245,26 @@ impl Source {
         #[cfg(all(windows, feature = "capture-windows"))]
         let profile = _quality
             .settings()
-            .map(|(fps, bitrate)| crate::encoder::WebQuality { fps, bitrate });
+            .map(|(fps, bitrate)| crate::encoder::WebQuality {
+                fps,
+                bitrate,
+                game: _quality.game(),
+            });
+        #[cfg(all(windows, feature = "native-nvenc"))]
+        if let Some(q) = profile.filter(|q| q.game) {
+            match self {
+                Self::Parsec(binding) => {
+                    let source = crate::game::open(q, Some(binding.verify()?))?;
+                    binding.verify()?;
+                    return Ok(source);
+                }
+                Self::FfmpegNvenc => return crate::game::open(q, None),
+                Self::Desktop if session::rdp() => return crate::game::open(q, None),
+                // Console DXGI already supplies native textures. Managed
+                // capture must first acquire and verify its pinned target.
+                _ => {}
+            }
+        }
         match self {
             Self::File => {
                 let source = media::AnnexBVideoSource::from_env();
@@ -385,6 +418,13 @@ fn capture(
             source.verify_display()?;
             session_check = Instant::now() + Duration::from_secs(1);
         }
+        // A single producer owns this channel. If the previous frame is
+        // still queued, skip this capture tick before consuming any IDR
+        // request. Dropping already encoded P frames would break the GOP.
+        if stream.stats.game && tx.capacity() == 0 {
+            next = (next + interval).max(Instant::now());
+            continue;
+        }
         if idr.swap(false, Ordering::Relaxed) {
             camera.request_idr()?;
         }
@@ -420,6 +460,22 @@ mod tests {
         }
     }
     #[test]
+    fn only_explicit_game_profiles_enable_game_controls() {
+        for quality in [
+            Quality::Host,
+            Quality::Smooth,
+            Quality::Sharp,
+            Quality::Balanced,
+            Quality::Saver,
+        ] {
+            assert!(!Stream::new(Source::File, quality).stats.game);
+        }
+        for quality in [Quality::Game60, Quality::Game120] {
+            assert!(Stream::new(Source::File, quality).stats.game);
+        }
+    }
+
+    #[test]
     fn profiles_are_bounded_and_explicit() {
         for (name, expected) in [
             ("host", None),
@@ -427,13 +483,15 @@ mod tests {
             ("balanced", Some((30, 12_000_000))),
             ("sharp", Some((30, 25_000_000))),
             ("smooth", Some((60, 32_000_000))),
+            ("game60", Some((60, 24_000_000))),
+            ("game120", Some((120, 45_000_000))),
         ] {
             assert_eq!(
                 Quality::parse(name.as_bytes()).unwrap().settings(),
                 expected
             );
         }
-        for bad in ["", "saver -i x", "4k", "1000"] {
+        for bad in ["", "saver -i x", "4k", "1000", "game", "game240", "game60 "] {
             assert_eq!(Quality::parse(bad.as_bytes()), None);
         }
     }

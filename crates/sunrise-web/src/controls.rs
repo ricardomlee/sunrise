@@ -13,6 +13,7 @@ pub enum Press {
 pub enum Action {
     Toggle(Press, bool),
     Move(u16, u16),
+    Relative(i16, i16),
     Wheel(i32),
 }
 
@@ -89,6 +90,11 @@ pub fn parse(msg: &str) -> Option<Action> {
         ["key", code, v] => toggle(key(code)?, v),
         ["button", button @ ("0" | "1" | "2"), v] => toggle(Press::Button(button.parse().ok()?), v),
         ["move", x, y] => Some(Action::Move(x.parse().ok()?, y.parse().ok()?)),
+        ["rel", dx, dy] => {
+            let delta = |s: &str| s.parse::<i16>().ok().filter(|n| (-8192..=8192).contains(n));
+            let (x, y) = (delta(dx)?, delta(dy)?);
+            (x != 0 || y != 0).then_some(Action::Relative(x, y))
+        }
         ["wheel", delta] => {
             let n = delta.parse::<i32>().ok()?;
             ((-1200..=1200).contains(&n) && n != 0).then_some(Action::Wheel(n))
@@ -175,6 +181,13 @@ impl Pointer {
             Action::Move(x, y) => {
                 self.0 = Some((x, y));
                 Ok(self.0)
+            }
+            Action::Relative(..) => {
+                // Windows can accelerate relative motion across a monitor
+                // boundary. Never allow it on a pinned virtual display.
+                ensure!(!pinned, "relative motion outside a pinned display");
+                self.0 = None;
+                Ok(None)
             }
             // A local mouse may have moved between the browser's last
             // pointer event and a click, long press or two-finger scroll.
@@ -263,6 +276,11 @@ pub fn device(stats: &crate::video::Stats) -> Result<impl FnMut(Action) -> Resul
                 let mut mi = MOUSEINPUT::default();
                 mi.dwFlags = match other {
                     Action::Move(..) => MOUSE_EVENT_FLAGS::default(),
+                    Action::Relative(x, y) => {
+                        mi.dx = i32::from(x);
+                        mi.dy = i32::from(y);
+                        MOUSEEVENTF_MOVE
+                    }
                     Action::Wheel(delta) => {
                         mi.mouseData = delta as u32;
                         MOUSEEVENTF_WHEEL
@@ -375,6 +393,27 @@ mod tests {
                 Some(xy)
             );
             assert_eq!(pointer.position(up, true).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn relative_motion_is_signed_and_cannot_escape_a_pinned_display() {
+        let mut pointer = Pointer::default();
+        let delta = parse("rel -8192 51").unwrap();
+        assert_eq!(delta, Action::Relative(-8192, 51));
+        pointer.position(Action::Move(45, 90), true).unwrap();
+        assert!(pointer.position(delta, true).is_err());
+        assert_eq!(pointer.position(delta, false).unwrap(), None);
+        assert_eq!(pointer.position(Action::Wheel(120), false).unwrap(), None);
+        for invalid in [
+            "rel -8193 0",
+            "rel 0 8193",
+            "rel 0 0",
+            "rel 1",
+            "rel -1 0 1",
+            "rel 1.0 2",
+        ] {
+            assert_eq!(parse(invalid), None);
         }
     }
 

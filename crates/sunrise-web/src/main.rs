@@ -10,6 +10,8 @@ mod controls;
 #[path = "../../sunrise-daemon/src/encoder.rs"]
 mod encoder;
 mod frames;
+#[cfg(all(windows, feature = "native-nvenc"))]
+mod game;
 #[allow(dead_code)]
 #[path = "../../sunrise-daemon/src/media.rs"]
 mod media;
@@ -344,6 +346,10 @@ impl Host {
                 .map_or(b"host".as_slice(), |h| h.as_bytes()),
         )
         .ok_or(StatusCode::BAD_REQUEST)?;
+        #[cfg(all(windows, not(feature = "native-nvenc")))]
+        if quality.game() && !matches!(self.source, video::Source::File) {
+            return Err(StatusCode::NOT_IMPLEMENTED);
+        }
         let stream = video::Stream::new(self.source, quality);
         #[cfg(all(windows, feature = "capture-windows"))]
         let stream = {

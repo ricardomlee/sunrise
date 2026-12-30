@@ -10,6 +10,7 @@ use crate::media::VideoSource;
 pub(crate) struct WebQuality {
     pub fps: u32,
     pub bitrate: u32,
+    pub game: bool,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -131,6 +132,10 @@ pub(crate) fn ffmpeg_nvenc_video_source_from_env_with_target(
         "FFmpeg NVENC video source requires Windows and the capture-windows feature; run: cargo run -p sunrise-daemon --features capture-windows"
     )
 }
+
+#[cfg(all(target_os = "windows", feature = "native-nvenc"))]
+#[allow(unused_imports)]
+pub(crate) use native_nvenc_impl::{GameEncoder, GameTexture};
 
 #[cfg(all(target_os = "windows", feature = "native-nvenc"))]
 pub(crate) fn run_native_nvenc_smoke(
@@ -1133,9 +1138,14 @@ mod native_nvenc_impl {
             fps,
             bitrate,
             refresh_wait.is_some(),
+            profile.is_some_and(|q| q.game),
         )?;
         if let Some(wait) = refresh_wait {
-            source.source.timeout_ms = configured.unwrap_or(wait);
+            source.source.timeout_ms = if profile.is_some_and(|q| q.game) {
+                0 // sample immediately, even when a desktop timeout was configured
+            } else {
+                configured.unwrap_or(wait)
+            };
             source.frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps));
         }
         Ok(Box::new(source))
@@ -1181,6 +1191,7 @@ mod native_nvenc_impl {
             fps,
             20_000_000,
             input_stage.nvenc_format(),
+            false,
         )?;
         let mut bitstreams = BitstreamPool::new(&encoder)?;
         let mut out = fs::File::create(&options.output_path).with_context(|| {
@@ -1444,6 +1455,7 @@ mod native_nvenc_impl {
             fps: u32,
             bitrate: u32,
             allow_idle_start: bool,
+            game: bool,
         ) -> Result<Self> {
             let mut source = DxgiTextureSource::new(options.monitor_index, options.timeout_ms)?;
             let (input_stage, width, height, source_dxgi_format) = match source.next_frame() {
@@ -1492,6 +1504,7 @@ mod native_nvenc_impl {
                 fps,
                 bitrate,
                 input_stage.nvenc_format(),
+                game,
             )?;
             let bitstreams = BitstreamPool::new(&encoder)?;
             let description = format!(
@@ -1587,6 +1600,84 @@ mod native_nvenc_impl {
                 frame_index,
                 timestamp_90khz,
             })
+        }
+    }
+
+    // WGC recycles the borrowed surface after its callback. Keep one private
+    // texture on the same D3D11 device. No Map, readback or CPU color conversion.
+    #[allow(dead_code)]
+    pub(crate) struct GameTexture {
+        stage: NvencInputStage,
+        size: (u32, u32),
+    }
+
+    #[allow(dead_code)]
+    impl GameTexture {
+        pub(crate) fn update(
+            slot: &mut Option<Self>,
+            frame: &windows_capture::frame::Frame<'_>,
+        ) -> Result<()> {
+            let size = (frame.width(), frame.height());
+            if frame.color_format() != windows_capture::settings::ColorFormat::Bgra8
+                || size.0 == 0
+                || size.1 == 0
+            {
+                bail!("invalid WGC game surface");
+            }
+            let format = DxgiDuplicationFormat::Bgra8;
+            let texture = match slot {
+                Some(t) if t.size != size => bail!("WGC display size changed"),
+                Some(t) => t,
+                None => slot.insert(Self {
+                    stage: NvencInputStage::Copy(D3D11CopyFrameBuffer::new(
+                        frame.device(),
+                        frame.device_context(),
+                        size.0,
+                        size.1,
+                        format,
+                    )?),
+                    size,
+                }),
+            };
+            let NvencInputStage::Copy(buffer) = &texture.stage else {
+                unreachable!("WGC always requests BGRA8")
+            };
+            buffer.copy_from(frame.as_raw_texture(), format)
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) struct GameEncoder {
+        pool: BitstreamPool,
+        encoder: Encoder,
+    }
+
+    #[allow(dead_code)]
+    impl GameEncoder {
+        pub(crate) fn new(texture: &GameTexture, q: super::WebQuality) -> Result<Self> {
+            let (width, height) = texture.size;
+            let encoder = create_encoder(
+                texture.stage.device(),
+                width,
+                height,
+                q.fps,
+                q.bitrate,
+                texture.stage.nvenc_format(),
+                true,
+            )?;
+            let pool = BitstreamPool::new(&encoder)?;
+            info!(
+                width,
+                height,
+                fps = q.fps,
+                bitrate = q.bitrate,
+                "WGC D3D11 game encoder ready"
+            );
+            Ok(Self { encoder, pool })
+        }
+
+        pub(crate) fn encode(&mut self, texture: &GameTexture, index: usize) -> Result<Vec<u8>> {
+            encode_input_stage_to_vec(&self.encoder, &mut self.pool, &texture.stage, index)
         }
     }
 
@@ -1982,6 +2073,7 @@ mod native_nvenc_impl {
         fps: u32,
         bitrate: u32,
         format: NVencBufferFormat,
+        game: bool,
     ) -> Result<Encoder> {
         if !nvenc_runtime_visible() {
             bail!(
@@ -2004,7 +2096,12 @@ mod native_nvenc_impl {
             )
             .map_err(nvenc_error)?;
 
-        config.preset_cfg.rc_params.rate_control_mode = NVencParamsRcMode::VBR;
+        if game {
+            config.preset_cfg.rc_params.rate_control_mode = NVencParamsRcMode::CBR;
+            config.preset_cfg.rc_params.look_ahead_depth = 0;
+        } else {
+            config.preset_cfg.rc_params.rate_control_mode = NVencParamsRcMode::VBR;
+        }
         config.preset_cfg.rc_params.average_bit_rate = bitrate;
         config.preset_cfg.gop_len = fps;
         config.preset_cfg.frame_interval_p = 1;
@@ -2095,9 +2192,8 @@ mod native_nvenc_impl {
                 None,
             )
             .map_err(nvenc_error)?;
-        drop(registered);
-
         let data = bitstream_bytes(&bitstream)?;
+        drop(registered);
         bitstreams.recycle(bitstream);
         Ok(data)
     }

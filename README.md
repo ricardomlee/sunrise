@@ -9,6 +9,8 @@ This is intentionally not a full Sunshine replacement. The current milestone onl
 [Sunrise Web](docs/web.md) provides a Windows desktop host and Rust/WASM browser viewer.
 It starts in view-only mode. The host can separately allow playback of system audio
 and remote keyboard, mouse and touch control.
+[Game mode](docs/web.md#game-mode) targets 60 or 120 fps with native NVENC
+and offers optional mouse lock for first-person games.
 On a signed-in local Windows console, Sunrise can
 [create a Parsec display on demand](docs/web.md#on-demand-parsec-virtual-display)
 or [capture an existing virtual display](docs/web.md#viewing-an-existing-parsec-virtual-display).

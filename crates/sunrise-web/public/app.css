@@ -54,6 +54,10 @@ body{grid-template-rows:62px minmax(0,1fr) var(--bottom)}
 #full-tools button{font-size:12px;height:32px;padding:0 10px;border-radius:8px}
 #full-tools:hover,#full-tools:focus-within{opacity:1}
 #stage:fullscreen #full-tools{display:flex}
+#lock{position:absolute;z-index:3;top:12px;right:12px;height:34px;padding:0 12px;border-color:#ffae805c;color:#ffbb91;background:#19171be8;font-size:13px}
+#lock:hover{background:#482e22}
+#stage.locked #full-tools{display:none}
+@media(max-width:600px){#lock{top:auto;bottom:8px;right:8px}#stage:fullscreen #lock{bottom:64px}}
 #change{display:inline-flex;background:none;border:0;font-size:13px;color:#ffbb9a;padding:0 8px;margin:8px 5px 0 0;height:26px}
 #settings{padding:0;width:36px}
 #settings svg{display:block;width:19px;height:19px}

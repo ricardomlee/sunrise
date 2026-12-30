@@ -16,6 +16,9 @@ pub(super) fn canvas() -> HtmlCanvasElement {
 fn terminal_message(code: u8) -> &'static str {
     match code {
         1 => "主机仍在释放上一次采集资源，请稍后重新连接。",
+        2 if game_mode() => {
+            "游戏模式未能生成首帧。请检查主机的显卡与桌面状态，或切回「流畅」重连。"
+        }
         2 => "主机未能生成首帧，请检查桌面是否可用及编码器是否正常。",
         3 => "主机停止输出画面，请检查桌面采集和编码器。",
         4 => "主机发送的 H.264 数据格式不完整，请重新连接。",
@@ -30,6 +33,7 @@ fn terminal_message(code: u8) -> &'static str {
 
 struct Decoder {
     inner: VideoDecoder,
+    submitted: Rc<Cell<f64>>,
     _on_frame: Closure<dyn FnMut(VideoFrame)>,
     _on_error: Closure<dyn FnMut()>,
     failed: Rc<Cell<bool>>,
@@ -49,7 +53,26 @@ impl Decoder {
             .get_context("2d")?
             .ok_or("无法创建画布。")?
             .dyn_into::<CanvasRenderingContext2d>()?;
+        let submitted = Rc::new(Cell::new(0.));
+        let newest = submitted.clone();
+        let budget_us = match selected_quality().as_str() {
+            "game60" => 25_000.,
+            "game120" => 12_500.,
+            _ => f64::INFINITY,
+        };
+        let mut last_draw = f64::NEG_INFINITY;
         let on_frame = Closure::wrap(Box::new(move |frame: VideoFrame| {
+            // Decode the entire prediction chain. Only skip the canvas copy
+            // when a newer timestamp is already queued (allow 1.5 frames).
+            // Keep making visible progress if decoding itself falls behind.
+            if frame
+                .timestamp()
+                .is_some_and(|t| newest.get() - t > budget_us)
+                && now() - last_draw < 64.
+            {
+                frame.close();
+                return;
+            }
             if output.width() != frame.display_width() || output.height() != frame.display_height()
             {
                 output.set_width(frame.display_width());
@@ -57,6 +80,7 @@ impl Decoder {
             }
             if ctx.draw_image_with_video_frame(&frame, 0., 0.).is_ok() {
                 rendered.set(rendered.get().wrapping_add(1));
+                last_draw = now();
             }
             frame.close();
         }) as Box<dyn FnMut(VideoFrame)>);
@@ -71,6 +95,7 @@ impl Decoder {
             .map_err(|_| "此浏览器不支持 WebCodecs，请用新版 Chrome 或 Edge。")?;
         Ok(Self {
             inner,
+            submitted,
             _on_frame: on_frame,
             _on_error: on_error,
             failed,
@@ -100,7 +125,9 @@ impl Decoder {
         let timestamp = u64::from_le_bytes(packet[8..16].try_into().unwrap()) as f64;
         let data = Uint8Array::from(&packet[16..]);
         let chunk = EncodedVideoChunk::new(&EncodedVideoChunkInit::new(&data, timestamp, kind))?;
-        self.inner.decode(&chunk)
+        self.inner.decode(&chunk)?;
+        self.submitted.set(timestamp);
+        Ok(())
     }
 }
 
@@ -213,6 +240,7 @@ impl App {
             return Ok(());
         }
         let mut decoder = Decoder::new(rendered)?;
+        let game = game_mode();
         let options = RequestInit::new();
         options.set_method("POST");
         options.set_signal(Some(&abort.signal()));
@@ -271,6 +299,32 @@ impl App {
                 }
                 if bytes.len() - pos < n + 16 {
                     break;
+                }
+                // A single fetch read can carry seconds of video after the
+                // browser has stalled. Yield a task (not just a microtask)
+                // so WebCodecs can deliver output before admitting more.
+                if game && decoder.inner.decode_queue_size() >= 8 {
+                    let until = now() + 1000.;
+                    while decoder.inner.decode_queue_size() >= 8 {
+                        let turn = js_sys::Promise::new(&mut |resolve, reject| {
+                            if let Err(e) = window()
+                                .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 1)
+                            {
+                                let _ = reject.call1(&JsValue::UNDEFINED, &e);
+                            }
+                        });
+                        JsFuture::from(turn).await?;
+                        if self.generation.get() != epoch {
+                            return Ok(());
+                        }
+                        if abort.signal().aborted()
+                            || now() >= until && decoder.inner.decode_queue_size() >= 8
+                        {
+                            return Err(Failure::Interrupted(
+                                "解码器长时间没有响应，请尝试降低帧率。",
+                            ));
+                        }
+                    }
                 }
                 decoder.decode(&bytes[pos..pos + 16 + n]).map_err(|e| {
                     if e.is_string() {

@@ -19,6 +19,7 @@
   <canvas id="canvas" hidden aria-label="网页串流画面"></canvas>
   <video id="video" muted autoplay playsinline disablepictureinpicture aria-label="串流画面"></video>
   <div id="notice" role="status" hidden></div>
+  <button id="lock" hidden title="锁定后可连续转动视角，按 Esc 释放">锁定鼠标</button>
   <div id="full-tools">
     <button id="full-sound" hidden aria-pressed="false">开启声音</button>
     <button id="full-control" hidden aria-pressed="false">启用控制</button>
@@ -57,6 +58,8 @@
       <option value="balanced">均衡 · 30 fps / 12 Mbps</option>
       <option value="sharp">清晰 · 30 fps / 25 Mbps</option>
       <option value="smooth">流畅 · 60 fps / 32 Mbps</option>
+      <option value="game60">游戏 · 60 fps / 24 Mbps</option>
+      <option value="game120">游戏 · 120 fps / 45 Mbps</option>
     </select>
   </label>
   <label id="level" class="row" hidden for="volume">音量

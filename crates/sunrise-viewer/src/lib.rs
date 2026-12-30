@@ -64,6 +64,9 @@ fn selected_quality() -> String {
         .get_attribute("data-current")
         .unwrap_or_else(|| "host".into())
 }
+fn game_mode() -> bool {
+    matches!(selected_quality().as_str(), "game60" | "game120")
+}
 fn recover() -> bool {
     element("recover")
         .unchecked_into::<HtmlInputElement>()
@@ -250,6 +253,14 @@ impl App {
         text("action", "连接");
         display("starting", "正在连接", "正在与主机协商视频格式…");
         let on_track = Closure::wrap(Box::new(move |ev: RtcTrackEvent| {
+            if game_mode() {
+                // Optional hint. The browser still controls actual playout.
+                let receiver = ev.receiver();
+                let key = "jitterBufferTarget".into();
+                if js_sys::Reflect::has(&receiver, &key).unwrap_or(false) {
+                    let _ = js_sys::Reflect::set(&receiver, &key, &0.into());
+                }
+            }
             if let Ok(stream) = MediaStream::new() {
                 stream.add_track(&ev.track());
                 let v = video();
@@ -377,6 +388,7 @@ impl App {
             423 => return Err(SESSION_OFFLINE.into()),
             424 => return Err(PARSEC_UNAVAILABLE.into()),
             422 => return Err("双方没有兼容的 H.264 格式，请用新版 Chrome 或 Edge。".into()),
+            501 => return Err("游戏模式需要原生 NVENC 版本，请切回桌面画质或更新主机。".into()),
             503 => return Err("主机无法绑定视频端口，请检查主机网络和 UDP 48124。".into()),
             _ => return Err("主机没有接受连接，请查看主机窗口。".into()),
         }
@@ -386,6 +398,9 @@ impl App {
             link.rdp = source.as_deref() == Some("rdp");
         }
         quality().set_disabled(source.as_deref() == Some("replay"));
+        self.remote
+            .allow_lock
+            .set(game_mode() && matches!(source.as_deref(), Some("desktop" | "rdp")));
         let label = match source.as_deref() {
             Some("replay") => "测试视频",
             Some("parsec") => "Parsec 虚拟屏",
@@ -393,7 +408,11 @@ impl App {
             Some("rdp") => "RDP 桌面",
             _ => "远程桌面",
         };
-        text("source", label);
+        if game_mode() && source.as_deref() != Some("replay") {
+            text("source", &format!("游戏 · {label}"));
+        } else {
+            text("source", label);
+        }
         Ok(())
     }
 

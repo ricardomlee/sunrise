@@ -78,6 +78,8 @@ pub(super) struct Remote {
     wire: RefCell<Option<Wire>>,
     player: RefCell<Option<Player>>,
     pub(super) controlling: Cell<bool>,
+    pub(super) allow_lock: Cell<bool>,
+    pub(super) locked: Cell<bool>,
     requested: Cell<bool>,
     ready: Cell<bool>,
     next_try: Cell<f64>,
@@ -120,6 +122,11 @@ impl Remote {
     pub(super) fn release(&self) {
         let requested = self.requested.replace(false);
         let active = self.controlling.replace(false);
+        self.locked.set(false);
+        show("lock", false);
+        if doc().pointer_lock_element() == Some(element("stage")) {
+            doc().exit_pointer_lock();
+        }
         if requested || active {
             show("notice", false);
             self.send("input off");
@@ -217,6 +224,7 @@ impl Remote {
                 self.controlling.set(true);
                 toggle("control", true, "释放控制");
                 element("stage").set_class_name("controlling");
+                show("lock", self.allow_lock.get() && controls::can_lock());
                 let _ = stage().focus();
                 self.notify("已启用控制 · 按 Esc 释放");
             }

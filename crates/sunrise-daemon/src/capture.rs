@@ -10,6 +10,9 @@ mod latest_frame;
 #[allow(unused_imports)]
 pub(crate) use windows_capture_impl::WindowsCaptureSource;
 #[cfg(all(target_os = "windows", feature = "native-nvenc"))]
+#[allow(unused_imports)]
+pub(crate) use windows_capture_impl::capture_cursor_from_env;
+#[cfg(all(target_os = "windows", feature = "native-nvenc"))]
 pub(crate) use windows_capture_impl::capture_one_wgc_frame;
 
 #[derive(Debug, Clone)]
@@ -841,7 +844,7 @@ mod windows_capture_impl {
         Ok((control, rx))
     }
 
-    fn capture_cursor_from_env() -> Result<bool> {
+    pub(crate) fn capture_cursor_from_env() -> Result<bool> {
         match std::env::var("SUNRISE_CAPTURE_CURSOR") {
             Ok(value) => parse_env_bool(&value).with_context(|| {
                 format!("failed to parse SUNRISE_CAPTURE_CURSOR={value:?} as a boolean")

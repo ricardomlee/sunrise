@@ -115,6 +115,7 @@ async fn run(host: Arc<Host>, mut ws: WebSocket) {
                     }
                     _=>{
                         let Some(action)=controls::parse(&msg) else {continue};
+                        if matches!(action,controls::Action::Relative(..)) && !stats.game {continue;}
                         let Some(input)=held.as_mut() else {continue;};
                         if input.apply(action).is_ok(){continue;}
                         held=None;

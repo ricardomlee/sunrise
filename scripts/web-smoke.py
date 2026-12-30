@@ -237,7 +237,7 @@ def test_recovery(browser, link):
     key = link.split("#")[1]
     for kind in ("closed", "silent"):
         page = browser.new_page()
-        errors, sessions, stops = [], [], []
+        errors, sessions, stops, profiles = [], [], [], []
         page.on("request", lambda req: stops.append(req.headers.get("x-sunrise-reconnect"))
                 if req.url.endswith("/stop") else None)
         page.on("pageerror", lambda error: errors.append(error))
@@ -248,12 +248,25 @@ def test_recovery(browser, link):
         def record(response):
             if response.status == 200 and response.url.endswith(("/offer", "/frames")):
                 sessions.append(response.headers["x-sunrise-session"])
+                profiles.append(response.request.headers.get("x-sunrise-quality"))
 
         page.on("response", record)
-        page.goto(link)
+        if kind == "closed":
+            page.goto(ORIGIN)
+            page.locator("#settings").click()
+            page.locator("#quality").select_option("game120")
+            page.locator("#dismiss").click()
+            page.locator("#key").fill(link)
+            page.locator("#connect").click()
+        else:
+            page.goto(link)
         page.locator("#metrics", has_text="WebRTC").wait_for(timeout=12000)
         page.wait_for_timeout(1200)
         if kind == "closed":
+            assert page.evaluate("""() => {
+                const receiver = window.testPeer.getReceivers()[0];
+                return !('jitterBufferTarget' in receiver) || receiver.jitterBufferTarget === 0;
+            }""")
             page.evaluate("window.testPeer.close()")
         else:
             # Stop only this synthetic session on the local host. The browser
@@ -263,6 +276,7 @@ def test_recovery(browser, link):
         assert stops == ["1"], stops
         assert page.locator("#canvas").is_visible()
         assert len(sessions) == 2 and sessions[0] != sessions[1]
+        assert profiles == (["game120"] if kind == "closed" else ["host"]) * 2, profiles
         check_status("/stop", 204, key, body=sessions[-1].encode())
         page.locator("#hint", has_text="正在重试").wait_for(timeout=5000)
         if kind == "closed":
@@ -410,10 +424,38 @@ def test_devices(browser, link, managed=False):
 
     page.route_web_socket("**/companion", socket)
     page.add_init_script("""{
+        // Deliver the first few real, decoded game frames as a burst. Even
+        // superseded images must be closed, but should not all be painted.
+        const close = VideoFrame.prototype.close;
+        const draw = CanvasRenderingContext2D.prototype.drawImage;
+        window.burst = {closed:[], painted:[]};
+        VideoFrame.prototype.close = function() {
+            if (window.measuring) burst.closed.push(this.timestamp);
+            return close.call(this);
+        };
+        CanvasRenderingContext2D.prototype.drawImage = function(frame, ...args) {
+            if (window.measuring) burst.painted.push(frame.timestamp);
+            return draw.call(this, frame, ...args);
+        };
+        window.VideoDecoder = class extends window.VideoDecoder {
+            constructor(init) {
+                let batch = [];
+                super({...init, output(frame) {
+                    if (!window.gameProbe || !batch) return init.output(frame);
+                    batch.push(frame);
+                    if (batch.length < 5) return;
+                    window.measuring = true;
+                    for (const pending of batch) init.output(pending);
+                    window.measuring = false;
+                    batch = null;
+                }});
+            }
+        };
         const fetch = window.fetch.bind(window);
         window.fetch = async (req, ...args) => {
             let response = await fetch(req, ...args);
             if (req.url && req.url.endsWith('/frames') && response.status === 200) {
+                window.gameProbe = req.headers.get('x-sunrise-quality') === 'game60';
                 const h = new Headers(response.headers);
                 h.set('x-sunrise-source',window.testManaged ? 'parsec-managed' : 'desktop');
                 response = new Response(response.body,{headers:h});
@@ -471,6 +513,7 @@ def test_devices(browser, link, managed=False):
         events.clear()
     page.locator("#control").click()
     page.locator("#stage.controlling").wait_for(timeout=4000)
+    assert page.locator("#lock").is_hidden()
     box = page.locator("#stage").bounding_box()
     cx, cy = box["width"]/2, box["y"] + box["height"]/2
     # The stage is taller than the 16:9 picture. Click the upper bar first.
@@ -523,9 +566,48 @@ def test_devices(browser, link, managed=False):
         assert page.evaluate("document.body.scrollWidth <= innerWidth")
         if not managed:
             page.screenshot(path=str(OUT / f"controls-{w}.png"))
+    page.set_viewport_size({"width": 1080, "height": 760})
+    page.locator("#settings").click()
+    page.locator("#quality").select_option("game60")
+    page.locator("#apply").click()
+    page.locator("#control").wait_for(timeout=8000)
+    assert profiles == ["host", "smooth", "game60"], profiles
+    batch = page.evaluate("window.burst")
+    assert len(batch["closed"]) == 5 and 0 < len(batch["painted"]) < 5, batch
+    assert batch["painted"][0] == batch["closed"][0], batch
+    assert page.locator("#lock").is_hidden()
+    page.locator("#control").click()
+    page.locator("#stage.controlling").wait_for(timeout=4000)
+    if managed:
+        assert page.locator("#lock").is_hidden()
+        page.keyboard.press("Escape")
+    else:
+        page.locator("#lock").click()
+        page.locator("#stage.locked").wait_for(timeout=4000)
+        assert page.evaluate("document.pointerLockElement === document.getElementById('stage')")
+        events.clear()
+        page.evaluate("""() => {
+            const stage = document.getElementById('stage');
+            stage.dispatchEvent(new MouseEvent('mousemove',{movementX:-31, movementY:7}));
+            for (const [name, button] of [['mousedown',2],['mousedown',0],['mouseup',0],['mouseup',2]])
+                stage.dispatchEvent(new MouseEvent(name,{button}));
+            stage.dispatchEvent(new WheelEvent('wheel',{deltaY:-120}));
+        }""")
+        page.keyboard.down("w")
+        page.evaluate("document.exitPointerLock()")
+        page.locator("#stage.controlling").wait_for(state="detached", timeout=4000)
+        page.keyboard.up("w")
+        page.wait_for_timeout(150)
+        assert "rel -31 7" in events and "wheel 120" in events, events
+        assert [e for e in events if e.startswith("button ")] == [
+            "button 2 1", "button 0 1", "button 0 0", "button 2 0"], events
+        assert not any(e.startswith("move ") for e in events), events
+        assert events[-2:] == ["key KeyW 1", "input off"], events
+        assert page.locator("#lock").is_hidden()
+        print("PASS game selection, pointer lock, signed motion, chords, wheel and forced release")
     with page.expect_response(lambda r: r.url.endswith("/stop") and r.status == 204):
         page.locator("#stop").click()
-    assert stops == ["1", None], stops
+    assert stops == ["1", "1", None], stops
     context.close()
     assert not errors, errors
     if managed:

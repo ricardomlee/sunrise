@@ -21,7 +21,7 @@ web-sys = { version = "=0.3.82", features = [
   "Document", "Element", "Event", "EventTarget", "Headers", "HtmlElement", "HtmlInputElement",
   "HtmlMediaElement", "HtmlVideoElement", "KeyboardEvent", "Location", "MediaStream", "MediaStreamTrack",
   "Request", "RequestInit", "Response", "RtcPeerConnection", "RtcPeerConnectionState",
-  "RtcRtpTransceiver", "RtcRtpTransceiverDirection", "RtcRtpTransceiverInit", "RtcSdpType",
+  "RtcRtpReceiver", "RtcRtpTransceiver", "RtcRtpTransceiverDirection", "RtcRtpTransceiverInit", "RtcSdpType",
   "RtcSessionDescription", "RtcSessionDescriptionInit", "RtcTrackEvent", "Window", "History",
   "RtcIceGatheringState", "Performance", "VideoPlaybackQuality",
   "AbortController", "AbortSignal", "ReadableStream", "ReadableStreamDefaultReader", "VideoDecoder",

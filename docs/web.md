@@ -66,8 +66,9 @@ device flags. Use only on your own active desktop with a trusted viewer.
   drag with one finger, or move a second finger vertically to scroll. The viewer
   excludes letterboxing. Windows maps the position to the captured monitor.
   Keyboard shortcuts act on the foreground Windows application. Browser and OS
-  shortcuts can stay local. This mode uses absolute pointer input. It does not
-  provide raw mouse lock, IME text injection, clipboard sync or gamepads.
+  shortcuts can stay local. The default pointer is absolute. See
+  [game mode](#game-mode) for relative motion. IME text injection,
+  clipboard sync and gamepads are unavailable.
 - Use **Esc** or **释放控制** to release input. Loss of focus, a hidden tab,
   a broken control socket and a video transport switch all release held keys
   and buttons. Re-enable control explicitly after reconnecting. Windows can
@@ -86,6 +87,48 @@ device flags. Use only on your own active desktop with a trusted viewer.
 | 均衡 | 30 | 12 |
 | 清晰 | 30 | 25 |
 | 流畅 | 60 | 32 |
+| 游戏 · 60 fps | 60 | 24 |
+| 游戏 · 120 fps | 120 | 45 |
+
+## Game mode
+
+Build with `scripts/build-web.ps1` and use the same host flags as above.
+Start with **串流设置 → 画质 → 游戏 · 60 fps → 应用并重连**. You can
+also choose the preset before connecting. Try 120 fps on a high-refresh
+display with enough bandwidth. Both are targets at the existing desktop
+resolution. The host leaves the display mode and Windows session alone.
+The normal quality presets remain available if GPU setup fails.
+
+For a first-person game, start the host with `--allow-input`, click
+**启用控制**, then **锁定鼠标** on the picture. Turn the camera without
+hitting the edge of the browser. **Esc**, losing pointer lock or focus,
+and disconnecting all release control. Re-enable it after reconnecting.
+For menus and strategy games, leave the pointer unlocked. Mouse lock needs
+browser Pointer Lock support. Windows receives relative SendInput motion,
+which is subject to OS settings and the game's input policy. A pinned Parsec
+display keeps absolute input so motion cannot cross onto another display.
+Selecting game mode never grants input or sound.
+
+- The local native path polls DXGI at the frame deadline. The RDP, FFmpeg
+  desktop and pinned Parsec paths use WGC on the selected monitor. In game
+  mode WGC copies the current BGRA texture into one persistent D3D11 texture
+  on the GPU. NVENC consumes it directly, without a CPU pixel buffer, FFmpeg
+  subprocess or waiting for the next frame to delimit the current one.
+  The WGC device must support NVIDIA hardware encoding. An existing
+  `ffmpeg-nvenc` host still validates its configured executable at startup
+  for the other presets. A disconnected or minimized RDP session can still
+  interrupt capture. The usual Parsec session and binding checks still apply.
+- H.264 uses the ultra-low-latency preset, CBR, no B frames and zero
+  lookahead depth. A busy outgoing video channel skips a capture tick before
+  encoding, keeping reference frames intact. Game mode requests a zero
+  WebRTC jitter buffer target where supported. The browser determines actual
+  buffering. Automatic WebCodecs fallback keeps the same game preset.
+  Under load the viewer can skip painting stale decoded images. It still
+  decodes the H.264 reference chain and closes each frame.
+- Every five seconds the WGC game path logs encoded fps, the rate of frames
+  sampled from a new WGC callback (`fresh_fps`), and mean encoding time
+  (`mean_encode_us`). An idle screen can reuse many textures. Neither the
+  encode time nor the control RTT measures input-to-display latency.
 
 ## Recovering during playback
 
@@ -295,8 +338,9 @@ Use those flags only in the isolated test environment.
 
 Add `--devices` to the script with Playwright 1.48 or later to simulate a
 permitted device socket in the browser. It checks decoded stereo samples,
-volume, quality selection, mouse and touch mapping, keyboard input, focus
-loss and narrow layouts. These checks never inject input on the host. A Windows
+volume, game profile switching, pointer lock and release, simultaneous mouse
+buttons, touch mapping, keyboard input, focus loss and narrow layouts.
+These checks never inject input on the host. A Windows
 hardware test should also verify both transports using a separate laptop,
 a disposable text editor window and a short sound played through the default
 speaker device. Disconnect with a modifier held and verify it is released.
