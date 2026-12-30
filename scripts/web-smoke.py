@@ -42,12 +42,25 @@ def test_viewer(browser, link):
     page.on("pageerror", lambda error: errors.append(error))
     page.goto(ORIGIN)
     page.locator("#connect").wait_for()
+    # Decode the embedded artwork under the viewer's content security policy.
+    page.locator(".brand").evaluate("image => image.decode()")
+    page.evaluate("""async () => {
+        const cover = getComputedStyle(document.querySelector('#cover')).backgroundImage;
+        const icons = Array.from(document.querySelectorAll('link[rel=icon]'), link => link.href);
+        if (!cover.includes('/connect.webp') || !icons.length) throw Error('Missing artwork');
+        for (const url of [...icons, '/connect.webp']) {
+            const image = new Image();
+            image.src = url;
+            await image.decode();
+        }
+    }""")
     page.screenshot(path=str(OUT / "landing.png"))
     page.locator("#key").fill("a" * 48)
     page.locator("#key").press("Enter")
     page.locator("#hint", has_text="失效").wait_for()
     page.goto(link)
     page.wait_for_selector("body[data-state=live]", timeout=20000)
+    assert page.locator("#cover").is_hidden()
     assert page.url == ORIGIN + "/"
     assert page.locator("#source").inner_text() == "测试视频"
     assert "640 × 360" in page.locator("#metrics").inner_text()

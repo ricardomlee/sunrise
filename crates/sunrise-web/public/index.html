@@ -5,12 +5,14 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="color-scheme" content="dark">
   <title>Sunrise · 远程桌面</title>
+  <link rel="icon" href="/favicon.ico">
+  <link rel="icon" type="image/svg+xml" sizes="any" href="/favicon.svg">
   <link rel="stylesheet" href="/app.css">
   <script type="module" src="/boot.js"></script>
 </head>
 <body id="app" data-state="idle">
 <header>
-  <div class="brand"><svg viewBox="0 0 36 27" aria-hidden="true"><path fill="currentColor" d="M3 16a15 15 0 0 1 30 0zm-2 3h34v3H1zm5 6h24v2H6z"/></svg>Sunrise</div>
+  <img class="brand" src="/sunrise.svg" alt="Sunrise" width="126" height="28">
   <div class="connection" role="status"><i></i><span id="status">载入中</span></div>
 </header>
 <main id="stage" tabindex="-1" aria-label="串流画面">
@@ -23,26 +25,6 @@
     <button id="exit-full">退出全屏</button>
   </div>
   <div id="cover">
-    <svg class="land" viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
-      <defs>
-       <linearGradient id="sky" x2="0" y2="1">
-         <stop stop-color="#131421"/><stop offset=".36" stop-color="#443449"/><stop offset=".68" stop-color="#c56351"/><stop offset="1" stop-color="#271e29"/>
-       </linearGradient>
-       <radialGradient id="glow" r=".58"><stop stop-color="#ffb35a" stop-opacity=".91"/><stop offset="1" stop-color="#ed7459" stop-opacity="0"/></radialGradient>
-       <linearGradient id="dusk" x2="0" y2="1"><stop offset=".40" stop-color="#161221" stop-opacity="0"/><stop offset=".91" stop-color="#0e0e17"/></linearGradient>
-      </defs>
-      <rect width="1600" height="900" fill="url(#sky)"/>
-      <ellipse cx="800" cy="515" rx="790" ry="407" fill="url(#glow)"/>
-      <g fill="none" stroke="#ffddc9" opacity=".19">
-        <circle cx="800" cy="510" r="319"/><circle cx="800" cy="510" r="426"/><circle cx="800" cy="510" r="544"/>
-      </g>
-      <circle cx="800" cy="487" r="133" fill="#ffda94"/>
-      <path fill="#954959" d="M0 487 149 405 252 449 260 446 483 506 527 488 640 520 714 504 803 535 1027 444 1114 473 1363 369 1600 434V900H0Z"/>
-      <path fill="#633850" d="M0 336 121 387 202 375 490 521 665 537 735 572 875 542 940 545 1158 479 1432 412 1600 368V900H0Z"/>
-      <path fill="#37263b" d="M0 431 228 504 345 498 532 572 761 629 917 588 998 586 1190 501 1282 536 1430 471 1600 437V900H0Z"/>
-      <path fill="#201b2f" d="M0 486 224 545 283 585 581 663 832 697 1010 621 1170 640 1395 543 1600 525V900H0Z"/>
-      <rect width="1600" height="900" fill="url(#dusk)"/>
-    </svg>
     <div class="intro">
       <h1>连接到桌面</h1>
       <p id="hint" aria-live="polite">正在加载播放器…</p>

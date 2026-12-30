@@ -147,6 +147,10 @@ async fn main() -> Result<()> {
     let app = Router::new()
         .route("/",get(async || Html(include_str!("../public/index.html"))))
         .route("/app.css",get(async || ([(header::CONTENT_TYPE,"text/css")],include_str!("../public/app.css"))))
+        .route("/sunrise.svg",get(async || ([(header::CONTENT_TYPE,"image/svg+xml")],include_str!("../public/sunrise.svg"))))
+        .route("/favicon.ico",get(async || ([(header::CONTENT_TYPE,"image/x-icon")],include_bytes!("../public/favicon.ico").as_slice())))
+        .route("/favicon.svg",get(async || ([(header::CONTENT_TYPE,"image/svg+xml")],include_str!("../public/favicon.svg"))))
+        .route("/connect.webp",get(async || ([(header::CONTENT_TYPE,"image/webp")],include_bytes!("../public/connect.webp").as_slice())))
         .route("/boot.js",get(async || ([(header::CONTENT_TYPE,"text/javascript")],
             "import init from '/viewer.js'; init().catch(()=>{document.getElementById('hint').textContent='加载失败，请刷新页面。'});")))
         .route("/viewer.js",get(async || ([(header::CONTENT_TYPE,"text/javascript")],JS)))
