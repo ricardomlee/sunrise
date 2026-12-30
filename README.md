@@ -1,4 +1,4 @@
-# sunrise
+# ![Sunrise](docs/assets/sunrise-banner.png)
 
 sunrise is a clean-room Rust foundation for a minimal Sunshine-compatible / NVIDIA GameStream-compatible host that Moonlight clients can probe.
 
