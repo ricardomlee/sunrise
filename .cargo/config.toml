@@ -1,0 +1,3 @@
+[target.wasm32-unknown-unknown]
+# WebCodecs and CanvasRenderingContext2D.drawImage(VideoFrame) bindings.
+rustflags = ["--cfg=web_sys_unstable_apis"]

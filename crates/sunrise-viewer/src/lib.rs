@@ -1,0 +1,515 @@
+//! Browser-side signaling, playback and session lifecycle, compiled to WebAssembly.
+#![cfg(target_arch = "wasm32")]
+
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+use wasm_bindgen::{JsCast, prelude::*};
+use wasm_bindgen_futures::{JsFuture, spawn_local};
+use web_sys::{
+    Document, Element, HtmlInputElement, HtmlVideoElement, MediaStream, Request, RequestInit,
+    Response, RtcPeerConnection as Peer, RtcPeerConnectionState as State,
+    RtcRtpTransceiverDirection, RtcRtpTransceiverInit, RtcSdpType, RtcSessionDescriptionInit,
+    RtcTrackEvent,
+};
+
+mod http;
+
+type JsResult<T> = Result<T, JsValue>;
+const SESSION_OFFLINE: &str =
+    "Sunrise 所在的 Windows 会话已断开。请在主机恢复原桌面，再点「重新连接」。";
+fn window() -> web_sys::Window {
+    web_sys::window().unwrap()
+}
+fn doc() -> Document {
+    window().document().unwrap()
+}
+fn element(id: &str) -> Element {
+    doc().get_element_by_id(id).unwrap()
+}
+fn input() -> HtmlInputElement {
+    element("key").unchecked_into()
+}
+fn input_mode() -> HtmlInputElement {
+    element("web-only").unchecked_into()
+}
+fn video() -> HtmlVideoElement {
+    element("video").unchecked_into()
+}
+fn text(id: &str, value: &str) {
+    element(id).set_text_content(Some(value))
+}
+fn now() -> f64 {
+    window().performance().unwrap().now()
+}
+fn show(id: &str, visible: bool) {
+    let e = element(id);
+    if visible {
+        let _ = e.remove_attribute("hidden");
+    } else {
+        let _ = e.set_attribute("hidden", "");
+    }
+}
+
+fn display(state: &str, label: &str, hint: &str) {
+    let _ = element("app").set_attribute("data-state", state);
+    text("status", label);
+    text("hint", hint);
+    show("connect", state == "idle");
+    show("mode-choice", state == "idle");
+    show("stop", state != "idle");
+    show("full", state == "live");
+    show("cover", state != "live");
+}
+
+fn post(url: &str, key: &str, body: &str) -> JsResult<js_sys::Promise> {
+    let options = RequestInit::new();
+    options.set_method("POST");
+    options.set_body(&body.into());
+    if url == "/stop" {
+        js_sys::Reflect::set(&options, &"keepalive".into(), &JsValue::TRUE)?;
+    }
+    let request = Request::new_with_str_and_init(url, &options)?;
+    request
+        .headers()
+        .set("Authorization", &format!("Bearer {key}"))?;
+    Ok(window().fetch_with_request(&request))
+}
+
+// Detach the callback before dropping its Rust closure, even during a retry.
+struct Link {
+    peer: Peer,
+    id: String,
+    _on_track: Closure<dyn FnMut(RtcTrackEvent)>,
+    last_frame: f64,
+    sampled: f64,
+    frames: u32,
+    live: bool,
+    played: bool,
+    retries: u8,
+    retry_at: Option<f64>,
+    http: Option<(web_sys::AbortController, Rc<Cell<u32>>)>,
+}
+impl Drop for Link {
+    fn drop(&mut self) {
+        if let Some((abort, _)) = &self.http {
+            abort.abort();
+        }
+        self.peer.set_ontrack(None);
+        self.peer.close();
+    }
+}
+#[derive(Default)]
+struct App {
+    link: RefCell<Option<Link>>,
+    key: RefCell<String>,
+    generation: Cell<u32>,
+    pending: RefCell<Option<js_sys::Promise>>,
+}
+
+impl App {
+    fn stop_session(&self, key: &str, id: &str) -> JsResult<js_sys::Promise> {
+        let stop = post("/stop", key, id)?;
+        self.pending.replace(Some(stop.clone()));
+        Ok(stop)
+    }
+
+    // The viewer can close while a request is in flight, before it has an id.
+    // In that case a retry waits for the late reply AND the matching /stop.
+    async fn open_session(
+        self: &Rc<Self>,
+        epoch: u32,
+        key: &str,
+        request: js_sys::Promise,
+    ) -> JsResult<Response> {
+        let app = self.clone();
+        let key = key.to_owned();
+        let pending = wasm_bindgen_futures::future_to_promise(async move {
+            let response: Response = JsFuture::from(request).await?.dyn_into()?;
+            if app.generation.get() != epoch {
+                if let Some(id) = response.headers().get("x-sunrise-session")? {
+                    let _ = JsFuture::from(post("/stop", &key, &id)?).await;
+                }
+            }
+            Ok(response.into())
+        });
+        self.pending.replace(Some(pending.clone()));
+        let result = JsFuture::from(pending).await;
+        if self.generation.get() == epoch {
+            self.pending.take();
+        }
+        result?.dyn_into()
+    }
+
+    fn close(&self, message: &str) {
+        self.generation.set(self.generation.get().wrapping_add(1));
+        if let Some(link) = self.link.take() {
+            if !link.id.is_empty() {
+                if let Ok(promise) = self.stop_session(&self.key.borrow(), &link.id) {
+                    spawn_local(async move {
+                        let _ = JsFuture::from(promise).await;
+                    });
+                }
+            }
+        }
+        let v = video();
+        let _ = v.pause();
+        v.set_src_object(None);
+        http::canvas().set_width(0);
+        show("canvas", false);
+        show("video", true);
+        if doc().fullscreen_element().is_some() {
+            doc().exit_fullscreen();
+        }
+        text("metrics", "未接收视频");
+        text(
+            "action",
+            if self.key.borrow().is_empty() {
+                "连接"
+            } else {
+                "重新连接"
+            },
+        );
+        text("source", "远程桌面");
+        show("key", self.key.borrow().is_empty());
+        display("idle", "待连接", message);
+    }
+
+    fn connect(self: &Rc<Self>) {
+        if self.link.borrow().is_some() {
+            return;
+        }
+        if self.key.borrow().is_empty() {
+            let pasted = input().value();
+            let key = pasted.trim().rsplit('#').next().unwrap_or_default();
+            if key.len() != 48 || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
+                text("hint", "请粘贴主机窗口里的完整链接，包含 # 后的连接码。");
+                return;
+            }
+            self.key.replace(key.into());
+            input().set_value("");
+        }
+        let Ok(peer) = Peer::new() else {
+            self.close("浏览器无法启动 WebRTC，请使用新版 Chrome 或 Edge。");
+            return;
+        };
+        show("key", false);
+        text("action", "连接");
+        display("starting", "正在连接", "正在与主机协商视频格式…");
+        let on_track = Closure::wrap(Box::new(move |ev: RtcTrackEvent| {
+            if let Ok(stream) = MediaStream::new() {
+                stream.add_track(&ev.track());
+                let v = video();
+                v.set_muted(true);
+                v.set_src_object(Some(&stream));
+                if let Ok(playing) = v.play() {
+                    spawn_local(async move {
+                        let _ = JsFuture::from(playing).await;
+                    });
+                }
+            }
+        }) as Box<dyn FnMut(RtcTrackEvent)>);
+        peer.set_ontrack(Some(on_track.as_ref().unchecked_ref()));
+        self.link.replace(Some(Link {
+            peer: peer.clone(),
+            id: String::new(),
+            _on_track: on_track,
+            http: None,
+            live: false,
+            played: false,
+            retries: 0,
+            retry_at: None,
+            frames: 0,
+            last_frame: now(),
+            sampled: now(),
+        }));
+        let app = self.clone();
+        let epoch = app.generation.get();
+        let key = app.key.borrow().clone();
+        spawn_local(async move {
+            let previous = app.pending.borrow().clone();
+            if let Some(p) = previous {
+                // Bound the wait if the previous connection disappeared offline.
+                let timeout = js_sys::Promise::new(&mut |resolve, _| {
+                    let _ = window()
+                        .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 4000);
+                });
+                let race = js_sys::Promise::race(&js_sys::Array::of2(&p, &timeout));
+                let _ = JsFuture::from(race).await;
+                if app.generation.get() != epoch {
+                    return;
+                }
+                app.pending.take();
+                if let Some(link) = app.link.borrow_mut().as_mut() {
+                    link.last_frame = now();
+                    link.sampled = link.last_frame;
+                }
+            }
+            if app.generation.get() != epoch {
+                return;
+            }
+            if input_mode().checked() {
+                app.fallback();
+                return;
+            }
+            if let Err(e) = app.negotiate(peer, epoch, &key).await {
+                if epoch == app.generation.get() {
+                    if e.as_string().as_deref() == Some("fallback") {
+                        app.fallback();
+                        return;
+                    }
+                    app.close(
+                        &e.as_string()
+                            .unwrap_or_else(|| "协商失败，请检查主机窗口并重试。".into()),
+                    );
+                }
+            }
+        });
+    }
+
+    async fn negotiate(self: &Rc<Self>, peer: Peer, epoch: u32, key: &str) -> JsResult<()> {
+        let init = RtcRtpTransceiverInit::new();
+        init.set_direction(RtcRtpTransceiverDirection::Recvonly);
+        peer.add_transceiver_with_str_and_init("video", &init);
+        let offer: RtcSessionDescriptionInit =
+            JsFuture::from(peer.create_offer()).await?.unchecked_into();
+        let sdp = offer.get_sdp().ok_or("浏览器没有返回 SDP。")?;
+        if !sdp.contains("H264/90000") {
+            return Err("fallback".into());
+        }
+        JsFuture::from(peer.set_local_description(&offer)).await?;
+        if self.generation.get() != epoch {
+            return Ok(());
+        }
+        // The browser initiates connectivity checks to the single ICE-lite host.
+        let response = self
+            .open_session(epoch, key, post("/offer", key, &sdp)?)
+            .await?;
+        if self.generation.get() != epoch {
+            return Ok(());
+        }
+        if matches!(response.status(), 422 | 503) {
+            return Err("fallback".into());
+        }
+        self.record_response(&response)?;
+        let sdp = JsFuture::from(response.text()?)
+            .await?
+            .as_string()
+            .ok_or("主机应答为空。")?;
+        if self.generation.get() != epoch {
+            return Ok(());
+        }
+        let answer = RtcSessionDescriptionInit::new(RtcSdpType::Answer);
+        answer.set_sdp(&sdp);
+        JsFuture::from(peer.set_remote_description(&answer))
+            .await
+            .map_err(|_| JsValue::from_str("fallback"))?;
+        Ok(())
+    }
+
+    fn record_response(&self, response: &Response) -> JsResult<()> {
+        let id = response
+            .headers()
+            .get("x-sunrise-session")?
+            .unwrap_or_default();
+        match response.status() {
+            200 if !id.is_empty() => {}
+            401 => {
+                self.key.borrow_mut().clear();
+                return Err("连接码已失效。请从主机复制最新的完整链接。".into());
+            }
+            403 => return Err("访问地址不匹配，请使用主机显示的原始网址。".into()),
+            409 => return Err("已有设备在观看。请先断开，或稍后重试。".into()),
+            423 => return Err(SESSION_OFFLINE.into()),
+            422 => return Err("双方没有兼容的 H.264 格式，请用新版 Chrome 或 Edge。".into()),
+            503 => return Err("主机无法绑定视频端口，请检查主机网络和 UDP 48124。".into()),
+            _ => return Err("主机没有接受连接，请查看主机窗口。".into()),
+        }
+        if let Some(link) = self.link.borrow_mut().as_mut() {
+            link.id = id;
+        }
+        let replay = response.headers().get("x-sunrise-source")?.as_deref() == Some("replay");
+        text(
+            "source",
+            if replay {
+                "测试视频"
+            } else {
+                "远程桌面"
+            },
+        );
+        Ok(())
+    }
+
+    fn tick(self: &Rc<Self>) {
+        let mut current = self.link.borrow_mut();
+        let Some(link) = current.as_mut() else {
+            return;
+        };
+        let v = video();
+        let state = link.peer.connection_state();
+        let t = now();
+        // Retry only this link. Stop/pagehide drops it, including the timer.
+        if let Some(when) = link.retry_at {
+            if t >= when && !doc().hidden() {
+                link.retry_at = None;
+                if let Some((abort, _)) = link.http.take() {
+                    abort.abort();
+                }
+                drop(current);
+                self.fallback();
+            }
+            return;
+        }
+        // A hidden <video> can stop presenting while RTP is still arriving.
+        // Give it a full observation window when it becomes visible again.
+        if link.live && doc().hidden() {
+            link.last_frame = t;
+            return;
+        }
+        let (frames, width, height, transport) = if let Some((_, rendered)) = link.http.as_ref() {
+            let c = http::canvas();
+            (rendered.get(), c.width(), c.height(), "WebCodecs")
+        } else {
+            let q = v.get_video_playback_quality();
+            (
+                q.total_video_frames()
+                    .saturating_sub(q.dropped_video_frames()),
+                v.video_width(),
+                v.video_height(),
+                "WebRTC",
+            )
+        };
+        if frames > link.frames && width > 0 && height > 0 {
+            link.last_frame = t;
+            let measured = (frames - link.frames) as f64 * 1000.0 / (t - link.sampled).max(1.);
+            text(
+                "metrics",
+                &format!("{width} × {height}   ·   {measured:.0} fps   ·   {transport}"),
+            );
+            link.frames = frames;
+            link.sampled = t;
+            if !link.live {
+                link.live = true;
+                link.played = true;
+                display("live", "已连接", "");
+            }
+        } else if !link.live && state == State::Connected {
+            text("hint", "已连到主机，正在等待第一帧画面…");
+        } else if link.live && t - link.last_frame > 2500. {
+            text("metrics", "画面暂停更新");
+        }
+        let gap = t - link.last_frame;
+        if link.http.is_none() && !link.id.is_empty() {
+            let limit = if link.live {
+                4500.
+            } else if state == State::Connected {
+                7500.
+            } else {
+                3000.
+            };
+            // A working HTTP signaling path can survive a failed UDP route.
+            // Sample the latest frame first so a late tick cannot trigger a switch.
+            if matches!(state, State::Closed | State::Failed) || gap > limit {
+                drop(current);
+                self.fallback();
+                return;
+            }
+        }
+        if let Some((abort, _)) = &link.http {
+            if link.live && gap > 8000. && !abort.signal().aborted() {
+                // Let receive() finish dropping the reader and decoder before retry.
+                abort.abort();
+                return;
+            }
+        }
+        if gap > 16000. {
+            let message = if link.http.is_some() {
+                "网页通道等待画面超时，请检查主机窗口后重新连接。"
+            } else {
+                "与主机协商视频超时，请检查网络后重新连接。"
+            };
+            drop(current);
+            self.close(message);
+        }
+    }
+}
+
+fn event(target: &web_sys::EventTarget, name: &str, f: impl FnMut() + 'static) -> JsResult<()> {
+    let callback = Closure::wrap(Box::new(f) as Box<dyn FnMut()>);
+    target.add_event_listener_with_callback(name, callback.as_ref().unchecked_ref())?;
+    callback.forget();
+    Ok(())
+}
+
+#[wasm_bindgen(start)]
+pub fn start() -> JsResult<()> {
+    let app = Rc::new(App::default());
+    let a = app.clone();
+    event(&window(), "hashchange", move || {
+        let _ = open_link(&a);
+    })?;
+    let a = app.clone();
+    let keydown = Closure::wrap(Box::new(move |key: web_sys::KeyboardEvent| {
+        if key.key() == "Enter" {
+            a.connect();
+        }
+    }) as Box<dyn FnMut(web_sys::KeyboardEvent)>);
+    element("key").add_event_listener_with_callback("keydown", keydown.as_ref().unchecked_ref())?;
+    keydown.forget();
+    let a = app.clone();
+    event(&element("connect"), "click", move || a.connect())?;
+    let a = app.clone();
+    event(&element("stop"), "click", move || {
+        a.close("已断开。需要时可再次连接。")
+    })?;
+    let a = app.clone();
+    event(&doc(), "visibilitychange", move || {
+        if !doc().hidden() {
+            if let Some(link) = a.link.borrow_mut().as_mut() {
+                if link.live {
+                    link.last_frame = now();
+                }
+            }
+        }
+    })?;
+    let a = app.clone();
+    event(&window(), "pagehide", move || {
+        a.close("已断开。需要时可再次连接。")
+    })?;
+    event(&element("full"), "click", || {
+        if doc().fullscreen_element().is_none() {
+            let _ = element("stage").request_fullscreen();
+        } else {
+            doc().exit_fullscreen();
+        }
+    })?;
+    let a = app.clone();
+    let timer = Closure::wrap(Box::new(move || a.tick()) as Box<dyn FnMut()>);
+    window().set_interval_with_callback_and_timeout_and_arguments_0(
+        timer.as_ref().unchecked_ref(),
+        750,
+    )?;
+    timer.forget();
+    open_link(&app)
+}
+
+fn open_link(app: &Rc<App>) -> JsResult<()> {
+    let hash = window().location().hash()?;
+    window()
+        .history()?
+        .replace_state_with_url(&JsValue::NULL, "", Some("/"))?;
+    if app.link.borrow().is_some() {
+        return Ok(());
+    }
+    show("connect", true);
+    if hash.len() > 1 {
+        app.key.borrow_mut().clear();
+        show("key", true);
+        input().set_value(&hash);
+        app.connect();
+    } else {
+        app.close("粘贴主机窗口里的完整链接，即可查看桌面。");
+    }
+    Ok(())
+}

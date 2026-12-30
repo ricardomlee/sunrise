@@ -4,6 +4,10 @@ sunrise is a clean-room Rust foundation for a minimal Sunshine-compatible / NVID
 
 This is intentionally not a full Sunshine replacement. The current milestone only exposes enough HTTP and HTTPS surface area for early Moonlight discovery experiments.
 
+## Browser preview
+
+For the independent read-only Windows host and Rust/WASM viewer, see [Sunrise Web](docs/web.md).
+
 ## Agent Quickstart
 
 If you are an automated coding agent, start with [`AGENTS.md`](AGENTS.md) and [`docs/agent-runbook.md`](docs/agent-runbook.md).

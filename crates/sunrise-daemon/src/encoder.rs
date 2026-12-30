@@ -125,7 +125,15 @@ pub(crate) fn run_native_nvenc_smoke(
 
 #[cfg(all(target_os = "windows", feature = "native-nvenc"))]
 pub(crate) fn native_nvenc_video_source_from_env() -> Result<Box<dyn VideoSource>> {
-    native_nvenc_impl::native_nvenc_video_source_from_env()
+    native_nvenc_impl::native_nvenc_video_source_from_env(None)
+}
+
+#[cfg(all(target_os = "windows", feature = "native-nvenc"))]
+#[allow(dead_code)]
+pub(crate) fn paced_native_nvenc_source() -> Result<Box<dyn VideoSource>> {
+    // The Web worker already sleeps until the frame deadline. After the first
+    // texture, poll briefly and reuse the last texture on a static desktop.
+    native_nvenc_impl::native_nvenc_video_source_from_env(Some(1))
 }
 
 #[cfg(not(all(target_os = "windows", feature = "native-nvenc")))]
@@ -1019,7 +1027,9 @@ mod native_nvenc_impl {
 
     use super::{NativeNvencSmokeOptions, NativeNvencSmokeReport};
 
-    pub(crate) fn native_nvenc_video_source_from_env() -> Result<Box<dyn VideoSource>> {
+    pub(crate) fn native_nvenc_video_source_from_env(
+        refresh_wait: Option<u32>,
+    ) -> Result<Box<dyn VideoSource>> {
         let fps = std::env::var("SUNRISE_VIDEO_FPS")
             .ok()
             .and_then(|value| value.parse::<u32>().ok())
@@ -1028,19 +1038,27 @@ mod native_nvenc_impl {
         let monitor_index = std::env::var("SUNRISE_CAPTURE_MONITOR")
             .ok()
             .and_then(|value| value.parse::<usize>().ok());
-        let timeout_ms = std::env::var("SUNRISE_CAPTURE_TIMEOUT_MS")
+        let configured = std::env::var("SUNRISE_CAPTURE_TIMEOUT_MS")
             .ok()
             .and_then(|value| value.parse::<u32>().ok())
-            .unwrap_or(33)
-            .max(1);
-
-        Ok(Box::new(NativeNvencVideoSource::new(
+            .map(|ms| ms.max(1));
+        let mut source = NativeNvencVideoSource::new(
             CaptureSourceOptions {
                 monitor_index,
-                timeout_ms,
+                timeout_ms: if refresh_wait.is_some() {
+                    750
+                } else {
+                    configured.unwrap_or(33)
+                },
             },
             fps,
-        )?))
+            refresh_wait.is_some(),
+        )?;
+        if let Some(wait) = refresh_wait {
+            source.source.timeout_ms = configured.unwrap_or(wait);
+            source.frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+        }
+        Ok(Box::new(source))
     }
 
     pub(crate) fn run_native_nvenc_smoke(
@@ -1181,6 +1199,7 @@ mod native_nvenc_impl {
     }
 
     struct DxgiTextureSource {
+        monitor: Monitor,
         duplication: DxgiDuplicationApi,
         timeout_ms: u32,
     }
@@ -1199,6 +1218,7 @@ mod native_nvenc_impl {
                 "starting zero-copy DXGI texture source"
             );
             Ok(Self {
+                monitor: selected.monitor,
                 duplication: selected.duplication,
                 timeout_ms: timeout_ms.max(1),
             })
@@ -1212,6 +1232,7 @@ mod native_nvenc_impl {
     }
 
     struct SelectedDxgiTextureSource {
+        monitor: Monitor,
         duplication: DxgiDuplicationApi,
         info: MonitorInfo,
     }
@@ -1246,7 +1267,13 @@ mod native_nvenc_impl {
                 "probing zero-copy DXGI texture monitor"
             );
             match DxgiDuplicationApi::new(monitor) {
-                Ok(duplication) => return Ok(SelectedDxgiTextureSource { duplication, info }),
+                Ok(duplication) => {
+                    return Ok(SelectedDxgiTextureSource {
+                        monitor,
+                        duplication,
+                        info,
+                    });
+                }
                 Err(err) => {
                     warn!(
                         monitor_index = info.index,
@@ -1331,22 +1358,45 @@ mod native_nvenc_impl {
     unsafe impl Send for NativeNvencVideoSource {}
 
     impl NativeNvencVideoSource {
-        fn new(options: CaptureSourceOptions, fps: u32) -> Result<Self> {
+        fn new(options: CaptureSourceOptions, fps: u32, allow_idle_start: bool) -> Result<Self> {
             let mut source = DxgiTextureSource::new(options.monitor_index, options.timeout_ms)?;
-            let first_frame = source.next_frame()?;
-            let width = first_frame.width();
-            let height = first_frame.height();
-            let source_dxgi_format = first_frame.format();
+            let (input_stage, width, height, source_dxgi_format) = match source.next_frame() {
+                Ok(frame) => {
+                    let stage = NvencInputStage::new(
+                        frame.device(),
+                        frame.device_context(),
+                        frame.width(),
+                        frame.height(),
+                        frame.format(),
+                    )?;
+                    stage.update_from_frame(&frame)?;
+                    (stage, frame.width(), frame.height(), frame.format())
+                }
+                Err(DxgiDuplicationError::Timeout) if allow_idle_start => {
+                    // A stationary desktop may not produce any DXGI update. Seed
+                    // only this output, without touching focus or moving the mouse.
+                    let dx = &source.duplication;
+                    let width = dx.width();
+                    let height = dx.height();
+                    let format = dx.format();
+                    let stage = NvencInputStage::new(
+                        dx.device(),
+                        dx.device_context(),
+                        width,
+                        height,
+                        format,
+                    )?;
+                    let frame = crate::capture::capture_one_wgc_frame(source.monitor, 1500)
+                        .context(
+                            "DXGI first frame timed out and WGC could not capture the same monitor",
+                        )?;
+                    stage.seed_from_wgc(dx.device_context(), frame)?;
+                    info!(width, height, "first frame from WGC, continuing with DXGI");
+                    (stage, width, height, format)
+                }
+                Err(err) => return Err(err).context("failed to acquire initial DXGI frame"),
+            };
             let source_format = format!("{source_dxgi_format:?}");
-            let input_stage = NvencInputStage::new(
-                first_frame.device(),
-                first_frame.device_context(),
-                width,
-                height,
-                source_dxgi_format,
-            )?;
-            input_stage.update_from_frame(&first_frame)?;
-            drop(first_frame);
 
             let fps = fps.max(1);
             let encoder = create_encoder(
@@ -1476,6 +1526,46 @@ mod native_nvenc_impl {
                     source_format,
                 )?))
             }
+        }
+
+        fn seed_from_wgc(
+            &self,
+            context: &ID3D11DeviceContext,
+            mut frame: crate::capture::CapturedVideoFrame,
+        ) -> Result<()> {
+            let texture = self.texture();
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: the owned input stage and destination descriptor are live.
+            unsafe {
+                texture.GetDesc(&mut desc);
+            }
+            let pitch = desc.Width.checked_mul(4).context("WGC pitch overflow")?;
+            let required = (pitch as usize)
+                .checked_mul(desc.Height as usize)
+                .context("WGC size overflow")?;
+            if required == 0
+                || frame.width != desc.Width
+                || frame.height != desc.Height
+                || frame.stride != pitch
+                || frame.bgra.len() != required
+            {
+                bail!("WGC and DXGI frame dimensions or pitch differ");
+            }
+            match desc.Format {
+                DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {}
+                DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
+                    for pixel in frame.bgra.chunks_exact_mut(4) {
+                        pixel.swap(0, 2);
+                    }
+                }
+                _ => bail!("unexpected NVENC input format for first frame"),
+            }
+            // SAFETY: the checked buffer covers the entire four-byte texture.
+            // UpdateSubresource copies the data before the slice is dropped.
+            unsafe {
+                context.UpdateSubresource(texture, 0, None, frame.bgra.as_ptr().cast(), pitch, 0);
+            }
+            Ok(())
         }
 
         fn update_from_frame(&self, frame: &DxgiDuplicationFrame<'_>) -> Result<()> {

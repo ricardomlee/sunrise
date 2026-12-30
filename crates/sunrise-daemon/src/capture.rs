@@ -5,6 +5,8 @@ use anyhow::Result;
 #[cfg(all(target_os = "windows", feature = "capture-windows"))]
 #[allow(unused_imports)]
 pub(crate) use windows_capture_impl::WindowsCaptureSource;
+#[cfg(all(target_os = "windows", feature = "native-nvenc"))]
+pub(crate) use windows_capture_impl::capture_one_wgc_frame;
 
 #[derive(Debug, Clone)]
 pub(crate) struct CaptureSourceOptions {
@@ -764,7 +766,10 @@ mod windows_capture_impl {
         }
     }
 
-    fn capture_one_wgc_frame(monitor: Monitor, timeout_ms: u32) -> Result<CapturedVideoFrame> {
+    pub(crate) fn capture_one_wgc_frame(
+        monitor: Monitor,
+        timeout_ms: u32,
+    ) -> Result<CapturedVideoFrame> {
         let timeout = Duration::from_millis(u64::from(timeout_ms.max(1000)));
         let (control, rx) = start_wgc_capture(monitor, true)?;
         let frame = rx
