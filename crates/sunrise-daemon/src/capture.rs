@@ -2,6 +2,10 @@ use std::{path::PathBuf, time::Duration};
 
 use anyhow::Result;
 
+#[cfg(any(test, all(target_os = "windows", feature = "capture-windows")))]
+#[path = "latest_frame.rs"]
+mod latest_frame;
+
 #[cfg(all(target_os = "windows", feature = "capture-windows"))]
 #[allow(unused_imports)]
 pub(crate) use windows_capture_impl::WindowsCaptureSource;
@@ -60,7 +64,8 @@ pub(crate) struct CapturedVideoFrame {
     pub(crate) depth_pitch: u32,
     pub(crate) source_format: String,
     pub(crate) frame_index: u64,
-    pub(crate) bgra: Vec<u8>,
+    // Reusing an idle WGC frame must not copy a full desktop every tick.
+    pub(crate) bgra: std::sync::Arc<Vec<u8>>,
 }
 
 #[cfg(all(target_os = "windows", feature = "capture-windows"))]
@@ -131,7 +136,7 @@ mod windows_capture_impl {
     use std::{
         fs,
         path::Path,
-        sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
+        sync::mpsc::{RecvTimeoutError, TryRecvError},
         thread,
         time::{Duration, Instant},
     };
@@ -152,7 +157,7 @@ mod windows_capture_impl {
 
     use super::{
         CaptureLoopOptions, CaptureLoopReport, CaptureSmokeOptions, CaptureSmokeReport,
-        CaptureSourceOptions, CapturedVideoFrame,
+        CaptureSourceOptions, CapturedVideoFrame, latest_frame,
     };
 
     pub(crate) fn run_capture_list() -> Result<()> {
@@ -474,7 +479,7 @@ mod windows_capture_impl {
                             depth_pitch,
                             source_format: format!("{source_format:?}"),
                             frame_index: self.frame_index,
-                            bgra,
+                            bgra: bgra.into(),
                         });
                     }
                     Err(err) => {
@@ -493,7 +498,7 @@ mod windows_capture_impl {
 
     struct WgcCaptureSource {
         control: Option<windows_capture::capture::CaptureControl<WgcFrameCapture, String>>,
-        rx: Receiver<WgcFrameResult>,
+        rx: latest_frame::Receiver<WgcFrameResult>,
         monitor_index: usize,
         monitor_name: Option<String>,
         first_frame_timeout: Duration,
@@ -612,9 +617,7 @@ mod windows_capture_impl {
     impl Drop for WgcCaptureSource {
         fn drop(&mut self) {
             if let Some(control) = self.control.take() {
-                // A full queue can block the callback in send(). Disconnect
-                // it before stop() joins the capture thread on viewer exit.
-                self.rx = mpsc::channel().1;
+                // Publishing never waits for a reader, even during shutdown.
                 let _ = control.stop();
             }
         }
@@ -750,17 +753,17 @@ mod windows_capture_impl {
     type WgcFrameResult = std::result::Result<CapturedVideoFrame, String>;
 
     struct WgcFrameCapture {
-        tx: SyncSender<WgcFrameResult>,
+        tx: Option<latest_frame::Sender<WgcFrameResult>>,
         stop_after_first: bool,
     }
 
     impl GraphicsCaptureApiHandler for WgcFrameCapture {
-        type Flags = (SyncSender<WgcFrameResult>, bool);
+        type Flags = (latest_frame::Sender<WgcFrameResult>, bool);
         type Error = String;
 
         fn new(ctx: CaptureContext<Self::Flags>) -> std::result::Result<Self, Self::Error> {
             Ok(Self {
-                tx: ctx.flags.0,
+                tx: Some(ctx.flags.0),
                 stop_after_first: ctx.flags.1,
             })
         }
@@ -770,18 +773,25 @@ mod windows_capture_impl {
             frame: &mut Frame,
             capture_control: InternalCaptureControl,
         ) -> std::result::Result<(), Self::Error> {
+            let Some(tx) = &self.tx else {
+                return Ok(());
+            };
             let result = wgc_frame_to_captured_frame(frame).map_err(|err| err.to_string());
-            let _ = self.tx.send(result);
-            if self.stop_after_first {
+            let stop = self.stop_after_first || result.is_err();
+            tx.publish(result);
+            if stop {
+                // A subsequent on_closed must not overwrite a one-shot frame
+                // or the actual capture error.
+                self.tx.take();
                 capture_control.stop();
             }
             Ok(())
         }
 
         fn on_closed(&mut self) -> std::result::Result<(), Self::Error> {
-            let _ = self
-                .tx
-                .send(Err("Windows Graphics Capture item closed".to_string()));
+            if let Some(tx) = self.tx.take() {
+                tx.publish(Err("Windows Graphics Capture item closed".to_string()));
+            }
             Ok(())
         }
     }
@@ -808,9 +818,9 @@ mod windows_capture_impl {
         stop_after_first: bool,
     ) -> Result<(
         windows_capture::capture::CaptureControl<WgcFrameCapture, String>,
-        Receiver<WgcFrameResult>,
+        latest_frame::Receiver<WgcFrameResult>,
     )> {
-        let (tx, rx) = mpsc::sync_channel(8);
+        let (tx, rx) = latest_frame::channel();
         let cursor = if capture_cursor_from_env()? {
             CursorCaptureSettings::WithCursor
         } else {
@@ -874,7 +884,7 @@ mod windows_capture_impl {
             depth_pitch,
             source_format: format!("WGC {source_format:?}"),
             frame_index,
-            bgra,
+            bgra: bgra.into(),
         })
     }
 

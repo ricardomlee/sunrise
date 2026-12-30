@@ -260,6 +260,17 @@ $env:SUNRISE_FFMPEG = (Get-Command ffmpeg.exe -CommandType Application).Source
 .\target\release\sunrise-web.exe --tailscale
 ```
 
+For interactive WGC streaming the encoder samples the newest available raw
+desktop image. A newer capture replaces an unread image, so dragging a window
+doesn't leave a queue of old positions to play back. Idle capture reuses the
+previous pixel buffer. The live FFmpeg NVENC path requests zero output delay
+and disables lookahead. Encoded H.264 frames still travel in order.
+
+To compare responsiveness, keep the display resolution, quality profile and
+transport fixed. Try dragging a window, then stop abruptly and watch for
+continued motion. The viewer's RTT measures a control exchange. It excludes
+the time spent acquiring, encoding, decoding and presenting the next image.
+
 ## Repeatable tests
 
 For the offline browser test, supply Python Playwright, local Chrome and FFmpeg

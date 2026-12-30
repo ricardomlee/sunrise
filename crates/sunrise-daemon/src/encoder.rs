@@ -412,7 +412,7 @@ mod ffmpeg_impl {
         stdin: ChildStdin,
         frames: Receiver<Vec<u8>>,
         stderr_tail: Arc<Mutex<Vec<u8>>>,
-        pending_input: Option<Vec<u8>>,
+        pending_input: Option<Arc<Vec<u8>>>,
         encoder: &'static str,
         description: String,
         width: u32,
@@ -727,6 +727,16 @@ mod ffmpeg_impl {
     ) -> Vec<String> {
         let mut args = ffmpeg_input_args(encoder, width, height, fps);
         append_encoder_args(&mut args, encoder, fps, bitrate);
+        if encoder.eq_ignore_ascii_case("h264_nvenc") {
+            // NVENC's zero-reordering mode and FFmpeg's asynchronous output
+            // queue are separate. Avoid waiting for more input surfaces.
+            args.extend([
+                "-delay".into(),
+                "0".into(),
+                "-rc-lookahead".into(),
+                "0".into(),
+            ]);
+        }
         args.extend([
             "-vf".to_string(),
             encoder_filter(encoder, target),
@@ -966,6 +976,21 @@ mod ffmpeg_impl {
             assert!(args.windows(2).any(|pair| pair == ["-bf", "0"]));
             assert!(args.windows(2).any(|pair| pair == ["-g", "60"]));
             assert_eq!(args.last().map(String::as_str), Some("qsv.h264"));
+        }
+
+        #[test]
+        fn live_nvenc_uses_immediate_output_without_changing_qsv() {
+            for bitrate in [None, Some(12_000_000)] {
+                let args = ffmpeg_pipe_args("h264_nvenc", 2560, 1600, 30, None, bitrate);
+                for option in ["-delay", "-rc-lookahead", "-bf"] {
+                    assert!(args.windows(2).any(|pair| pair == [option, "0"]));
+                }
+                assert!(args.windows(2).any(|pair| pair == ["-zerolatency", "1"]));
+            }
+            for encoder in ["h264_qsv", "libx264"] {
+                let args = ffmpeg_pipe_args(encoder, 1920, 1080, 60, None, None);
+                assert!(!args.iter().any(|s| s == "-delay" || s == "-rc-lookahead"));
+            }
         }
 
         #[test]
@@ -1619,7 +1644,7 @@ mod native_nvenc_impl {
             match desc.Format {
                 DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {}
                 DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
-                    for pixel in frame.bgra.chunks_exact_mut(4) {
+                    for pixel in std::sync::Arc::make_mut(&mut frame.bgra).chunks_exact_mut(4) {
                         pixel.swap(0, 2);
                     }
                 }
