@@ -28,7 +28,7 @@ use axum::{
 use identity::ServerIdentity;
 use pairing::PairingState;
 use sunrise_config::{SunriseConfig, default_config_path, load_or_generate};
-use sunrise_protocol::{ServerInfo, placeholder_app_png, serverinfo_xml};
+use sunrise_protocol::{ServerInfo, desktop_app_png, serverinfo_xml};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
@@ -927,7 +927,7 @@ async fn appasset() -> Response {
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "image/png")],
-        placeholder_app_png(),
+        desktop_app_png(),
     )
         .into_response()
 }

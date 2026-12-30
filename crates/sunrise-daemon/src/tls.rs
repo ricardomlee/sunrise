@@ -2,7 +2,7 @@ use std::{net::IpAddr, net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use sunrise_protocol::{
-    ServerInfo, applist_xml, cancel_xml, launch_xml, pair_xml, placeholder_app_png, resume_xml,
+    ServerInfo, applist_xml, cancel_xml, desktop_app_png, launch_xml, pair_xml, resume_xml,
     serverinfo_xml,
 };
 use tokio::{
@@ -95,7 +95,7 @@ async fn handle_tls_connection(
         HttpsResponse::xml("200 OK", applist_xml())
     } else if method == "GET" && path == "/appasset" {
         info!("appasset requested");
-        HttpsResponse::png("200 OK", placeholder_app_png().to_vec())
+        HttpsResponse::png("200 OK", desktop_app_png().to_vec())
     } else if method == "GET" && (path == "/launch" || path == "/resume") {
         let app_id = query_value(query, "appid")
             .and_then(|value| value.parse::<u32>().ok())

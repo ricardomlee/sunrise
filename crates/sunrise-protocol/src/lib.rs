@@ -110,15 +110,13 @@ pub fn applist_xml() -> String {
     .concat()
 }
 
-pub fn placeholder_app_png() -> &'static [u8] {
-    &[
-        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
-        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
-        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60,
-        0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0xE2, 0x21, 0xBC, 0x33, 0x00, 0x00, 0x00, 0x00, 0x49,
-        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-    ]
+/// Portrait artwork for the Desktop entry returned by both /appasset endpoints.
+pub fn desktop_app_png() -> &'static [u8] {
+    include_bytes!("../assets/desktop.png")
 }
+
+// Retain the original public name for existing hosts.
+pub use desktop_app_png as placeholder_app_png;
 
 pub fn launch_xml(session_url: &str) -> String {
     session_xml(session_url, 1, 0)
@@ -253,10 +251,13 @@ mod tests {
     }
 
     #[test]
-    fn placeholder_app_asset_is_png() {
-        let png = placeholder_app_png();
+    fn desktop_app_asset_is_a_portrait_png() {
+        let png = desktop_app_png();
 
         assert!(png.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+        let width = u32::from_be_bytes(png[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(png[20..24].try_into().unwrap());
+        assert!(width >= 200 && width * 3 == height * 2);
         assert!(png.ends_with(&[0xAE, 0x42, 0x60, 0x82]));
     }
 
