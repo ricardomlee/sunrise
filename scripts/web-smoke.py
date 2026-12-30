@@ -424,8 +424,8 @@ def test_devices(browser, link, managed=False):
 
     page.route_web_socket("**/companion", socket)
     page.add_init_script("""{
-        // Deliver the first few real, decoded game frames as a burst. Even
-        // superseded images must be closed, but should not all be painted.
+        // Two batches of real decoded frames, one game tick apart. Keep
+        // drawing on the second tick even with a fixed decoder delay.
         const close = VideoFrame.prototype.close;
         const draw = CanvasRenderingContext2D.prototype.drawImage;
         window.burst = {closed:[], painted:[]};
@@ -444,9 +444,17 @@ def test_devices(browser, link, managed=False):
                     if (!window.gameProbe || !batch) return init.output(frame);
                     batch.push(frame);
                     if (batch.length < 5) return;
+                    const start = performance.now();
                     window.measuring = true;
-                    for (const pending of batch) init.output(pending);
-                    window.measuring = false;
+                    try {
+                        for (const [i,pending] of batch.entries()) {
+                            performance.now = () => start + (i < 2 ? 0 : 1000/60);
+                            init.output(pending);
+                        }
+                    } finally {
+                        delete performance.now;
+                        window.measuring = false;
+                    }
                     batch = null;
                 }});
             }
@@ -574,7 +582,7 @@ def test_devices(browser, link, managed=False):
     assert profiles == ["host", "smooth", "game60"], profiles
     batch = page.evaluate("window.burst")
     assert len(batch["closed"]) == 5 and 0 < len(batch["painted"]) < 5, batch
-    assert batch["painted"][0] == batch["closed"][0], batch
+    assert batch["painted"][:2] == batch["closed"][::2][:2], batch
     assert page.locator("#lock").is_hidden()
     page.locator("#control").click()
     page.locator("#stage.controlling").wait_for(timeout=4000)

@@ -55,20 +55,20 @@ impl Decoder {
             .dyn_into::<CanvasRenderingContext2d>()?;
         let submitted = Rc::new(Cell::new(0.));
         let newest = submitted.clone();
-        let budget_us = match selected_quality().as_str() {
-            "game60" => 25_000.,
-            "game120" => 12_500.,
+        let interval_ms = match selected_quality().as_str() {
+            "game60" => 1000. / 60.,
+            "game120" => 1000. / 120.,
             _ => f64::INFINITY,
         };
         let mut last_draw = f64::NEG_INFINITY;
         let on_frame = Closure::wrap(Box::new(move |frame: VideoFrame| {
-            // Decode the entire prediction chain. Only skip the canvas copy
-            // when a newer timestamp is already queued (allow 1.5 frames).
-            // Keep making visible progress if decoding itself falls behind.
+            // A decoder can deliver every frame on time while running a few
+            // frames behind submission. Only coalesce a burst immediately
+            // after painting, never throttle that steady output to a fixed rate.
             if frame
                 .timestamp()
-                .is_some_and(|t| newest.get() - t > budget_us)
-                && now() - last_draw < 64.
+                .is_some_and(|t| newest.get() - t > 1.5 * interval_ms * 1000.)
+                && now() - last_draw < interval_ms / 4.
             {
                 frame.close();
                 return;
