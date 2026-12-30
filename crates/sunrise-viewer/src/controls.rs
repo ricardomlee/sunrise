@@ -120,10 +120,10 @@ fn install_lock(app: &Rc<App>) -> JsResult<()> {
                 let x = e.movement_x().clamp(-8192, 8192);
                 let y = e.movement_y().clamp(-8192, 8192);
                 if x != 0 || y != 0 {
-                    r.send(&format!("rel {x} {y}"));
+                    r.action(&format!("rel {x} {y}"));
                 }
             } else if (0..=2).contains(&e.button()) {
-                r.send(&format!(
+                r.action(&format!(
                     "button {} {}",
                     e.button(),
                     u8::from(name == "mousedown")
@@ -167,7 +167,7 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
             if touch && !e.is_primary() {
                 if down {
                     if g.dragging {
-                        r.send("button 0 0");
+                        r.action("button 0 0");
                         g.dragging = false;
                     }
                     g.start = None;
@@ -178,7 +178,7 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
                         if up {
                             g.scroll = None;
                         } else if (y - last).abs() >= 3 {
-                            r.send(&format!("wheel {}", ((y - last) * 4).clamp(-1200, 1200)));
+                            r.action(&format!("wheel {}", ((y - last) * 4).clamp(-1200, 1200)));
                             g.scroll = Some((id, y));
                         }
                     }
@@ -202,12 +202,12 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
                 } else if let Some((sx, sy, start)) = g.start {
                     if up {
                         if g.dragging {
-                            r.send(&format!("move {nx} {ny}"));
-                            r.send("button 0 0");
+                            r.action(&format!("move {nx} {ny}"));
+                            r.action("button 0 0");
                         } else {
                             let button = if now() - start > 550. { 2 } else { 0 };
-                            r.send(&format!("button {button} 1"));
-                            r.send(&format!("button {button} 0"));
+                            r.action(&format!("button {button} 1"));
+                            r.action(&format!("button {button} 0"));
                         }
                         *g = Gesture::default();
                         return;
@@ -217,13 +217,13 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
                             return;
                         }
                         g.dragging = true;
-                        r.send("button 0 1");
+                        r.action("button 0 1");
                     }
                 }
             }
-            r.send(&format!("move {nx} {ny}"));
+            r.action(&format!("move {nx} {ny}"));
             if !touch && (down || up) && (0..=2).contains(&e.button()) {
-                r.send(&format!("button {} {}", e.button(), u8::from(down)));
+                r.action(&format!("button {} {}", e.button(), u8::from(down)));
             }
         })?;
     }
@@ -256,9 +256,9 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
         let delta = (-e.delta_y() * step).round().clamp(-1200., 1200.) as i32;
         if delta != 0 {
             if let Some((x, y)) = target {
-                r.send(&format!("move {x} {y}"));
+                r.action(&format!("move {x} {y}"));
             }
-            r.send(&format!("wheel {delta}"));
+            r.action(&format!("wheel {delta}"));
         }
     })?;
     for name in ["keydown", "keyup"] {
@@ -280,7 +280,7 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
                 return;
             }
             e.prevent_default();
-            r.send(&format!("key {} {}", e.code(), u8::from(name == "keydown")));
+            r.action(&format!("key {} {}", e.code(), u8::from(name == "keydown")));
         })?;
     }
     let a = app.clone();
@@ -293,6 +293,8 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
             && e.target() != Some(element("control").into())
             && e.target() != Some(element("lock").into())
             && e.target() != Some(element("full-control").into())
+            && e.target() != Some(element("performance").into())
+            && e.target() != Some(element("full-performance").into())
         {
             a.remote.release();
         }

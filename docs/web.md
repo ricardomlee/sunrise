@@ -130,6 +130,43 @@ Selecting game mode never grants input or sound.
   (`mean_encode_us`). An idle screen can reuse many textures. Neither the
   encode time nor the control RTT measures input-to-display latency.
 
+## Finding the source of lag
+
+During playback, choose **性能** in the header or fullscreen toolbar. Compare
+the same moving scene for 15 seconds on WebRTC and then on WebCodecs with
+the same quality preset. The panel starts hidden, accepts no pointer input,
+and needs no additional permission. It updates about every 750 ms. A dash
+means a measurement is unavailable or still warming up.
+
+| Readout | Interpretation |
+| --- | --- |
+| 新画面 / 主机输出 / 播放 | Fresh desktop samples, encoded frames reaching the transport and browser playback per second. A static desktop may legitimately reuse textures. |
+| WGC 新帧等待 / DXGI 取帧 | Age of a fresh texture from the WGC callback to encode start, or time spent acquiring and staging a fresh DXGI frame. Both exclude repeats. |
+| 编码均值 / 峰值 | Mean and maximum native encoder call time over the interval. FFmpeg exposes only the combined source call time because it can prefeed several inputs. |
+| 主机排队 / 主机跳采 | Time from encoder return to dequeue by the video transport, and game ticks skipped while its one-frame channel was full. |
+| 控制 / ICE 往返 | Round trip over the authenticated companion WebSocket and the selected WebRTC candidate pair when available. The two can take different paths. |
+| WebRTC | Mean jitter buffer residence and decode time from separate interval counters, estimated wait from compositor submission to expected display, and dropped frames. |
+| WebCodecs | Peak decoder queue at submission, time from submission to output callback, synchronous canvas draw time and skipped paints. |
+
+**探测往返** sends a marker without injecting input. With control enabled,
+**输入后首帧** samples real input instead. Move the pointer or drag a window
+to generate samples. The marker follows the input on the same ordered
+connection. The host returns the media timestamp of the first fresh sample
+after the marker. The browser matches that exact RTP or WebCodecs timestamp
+and measures elapsed time on its own clock. The endpoint is estimated display
+time for WebRTC and draw completion for WebCodecs. This cannot establish
+that an application processed the event or that a physical display lit up.
+Unmatched probes expire. FFmpeg cannot reliably associate output with a fresh
+input sample, so the probe is unavailable there. Replay tests use file reads.
+
+With `--tailscale`, a visible panel samples local `tailscale status --json` at
+most every ten seconds per stream. The peer comes from the outgoing media
+destination for WebRTC or Serve's single forwarded address for WebCodecs.
+Only the path category reaches the viewer. Missing or inactive peers show
+an unknown route. No active pings, desktop pixels, key codes, peer names or
+addresses are included in telemetry. Reconnection and transport changes
+discard old browser samples.
+
 ## Recovering during playback
 
 The settings panel can disable automatic recovery after a picture has appeared.

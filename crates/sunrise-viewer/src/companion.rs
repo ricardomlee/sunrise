@@ -75,13 +75,14 @@ impl Drop for Wire {
 
 #[derive(Default)]
 pub(super) struct Remote {
+    pub(super) monitor: Rc<performance::Monitor>,
     wire: RefCell<Option<Wire>>,
     player: RefCell<Option<Player>>,
     pub(super) controlling: Cell<bool>,
     pub(super) allow_lock: Cell<bool>,
     pub(super) locked: Cell<bool>,
     requested: Cell<bool>,
-    ready: Cell<bool>,
+    pub(super) ready: Cell<bool>,
     next_try: Cell<f64>,
     last_response: Cell<f64>,
     bytes: Cell<Option<(f64, u64)>>,
@@ -141,6 +142,7 @@ impl Remote {
         toggle("sound", false, "开启声音");
     }
     fn unavailable(&self) {
+        self.monitor.reset();
         self.ready.set(false);
         self.release();
         self.bytes.set(None);
@@ -178,6 +180,7 @@ impl Remote {
         };
         let parts = s.split(' ').collect::<Vec<_>>();
         match parts.as_slice() {
+            ["meter" | "probe", ..] => self.monitor.received(&parts),
             ["ready", input, audio] => {
                 self.ready.set(true);
                 self.last_response.set(now());

@@ -1442,6 +1442,7 @@ mod native_nvenc_impl {
         frame_index: u32,
         encode_index: usize,
         reused_frames: u64,
+        timing: crate::media::FrameTiming,
     }
 
     // The NVENC session, D3D11 resources, and bitstream pool are owned by one video source and are
@@ -1534,6 +1535,7 @@ mod native_nvenc_impl {
                 frame_index: 1,
                 encode_index: 0,
                 reused_frames: 0,
+                timing: Default::default(),
             })
         }
 
@@ -1563,6 +1565,10 @@ mod native_nvenc_impl {
     }
 
     impl VideoSource for NativeNvencVideoSource {
+        fn timing(&self) -> crate::media::FrameTiming {
+            self.timing
+        }
+
         fn display_number(&self) -> Option<usize> {
             self.source.monitor.index().ok()
         }
@@ -1579,16 +1585,26 @@ mod native_nvenc_impl {
         }
 
         fn next_frame(&mut self) -> Result<EncodedVideoFrame> {
+            let start = Instant::now();
+            let reused = self.reused_frames;
             if self.encode_index > 0 {
                 self.refresh_input_stage()?;
             }
-
+            // The initial texture was acquired during construction.
+            let fresh = self.encode_index > 0 && self.reused_frames == reused;
+            let encoding = Instant::now();
             let data = encode_input_stage_to_vec(
                 &self.encoder,
                 &mut self.bitstreams,
                 &self.input_stage,
                 self.encode_index,
             )?;
+            self.timing = crate::media::FrameTiming {
+                backend: "dxgi",
+                sampled: fresh.then_some(start),
+                capture: fresh.then_some(encoding - start),
+                encode: Some(encoding.elapsed()),
+            };
             let frame_index = self.frame_index;
             let timestamp_90khz = frame_index.saturating_mul(self.timestamp_step);
 

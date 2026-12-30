@@ -2,7 +2,7 @@
 //! Only the current raw texture is replaceable. Never skip an encoded P frame.
 use crate::{
     encoder::{GameEncoder, GameTexture, WebQuality},
-    media::{EncodedVideoFrame, VideoSource},
+    media::{EncodedVideoFrame, FrameTiming, VideoSource},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -24,7 +24,7 @@ struct Latest {
     first: Option<mpsc::SyncSender<()>>,
     texture: Option<GameTexture>,
     error: Option<String>,
-    fresh: bool,
+    arrived: Option<Instant>,
 }
 
 impl Latest {
@@ -53,7 +53,7 @@ impl GraphicsCaptureApiHandler for Latest {
             first: Some(ctx.flags),
             texture: None,
             error: None,
-            fresh: false,
+            arrived: None,
         })
     }
 
@@ -62,11 +62,12 @@ impl GraphicsCaptureApiHandler for Latest {
         frame: &mut Frame,
         control: InternalCaptureControl,
     ) -> Result<(), String> {
+        let arrived = Instant::now();
         if let Err(e) = GameTexture::update(&mut self.texture, frame) {
             self.error = Some(format!("{e:#}"));
             control.stop();
         } else {
-            self.fresh = true;
+            self.arrived = Some(arrived);
         }
         self.signal();
         Ok(())
@@ -103,6 +104,7 @@ struct Game {
     encoded: u32,
     fresh: u32,
     encode_time: Duration,
+    timing: FrameTiming,
 }
 
 // SAFETY: As with the DXGI source, the native session has one owner. Only
@@ -158,10 +160,14 @@ pub fn open(profile: WebQuality, pinned: Option<Monitor>) -> Result<Box<dyn Vide
         encoded: 0,
         fresh: 0,
         encode_time: Duration::ZERO,
+        timing: FrameTiming::default(),
     }))
 }
 
 impl VideoSource for Game {
+    fn timing(&self) -> FrameTiming {
+        self.timing
+    }
     fn display_number(&self) -> Option<usize> {
         Some(self.monitor)
     }
@@ -184,9 +190,17 @@ impl VideoSource for Game {
         let mut latest = shared.lock();
         let start = Instant::now();
         let data = self.encoder.encode(latest.texture()?, self.index)?;
-        self.encode_time += start.elapsed();
-        self.fresh += u32::from(std::mem::take(&mut latest.fresh));
+        let encode = start.elapsed();
+        let sampled = latest.arrived.take();
         drop(latest);
+        self.timing = FrameTiming {
+            backend: "wgc",
+            sampled,
+            capture: sampled.map(|at| start - at),
+            encode: Some(encode),
+        };
+        self.encode_time += encode;
+        self.fresh += u32::from(sampled.is_some());
         self.encoded += 1;
         let elapsed = self.sample.elapsed().as_secs_f64();
         if elapsed >= 5.0 {

@@ -17,6 +17,8 @@ use web_sys::{
 mod companion;
 mod controls;
 mod http;
+mod performance;
+mod samples;
 
 type JsResult<T> = Result<T, JsValue>;
 const SESSION_OFFLINE: &str =
@@ -85,6 +87,7 @@ fn display(state: &str, label: &str, hint: &str) {
     show("mode-choice", state == "idle");
     show("stop", state != "idle");
     show("full", state == "live");
+    show("performance", state == "live");
     show("cover", state != "live");
     show("apply", state == "live");
     show(
@@ -487,6 +490,7 @@ impl App {
         let gap = t - link.last_frame;
         if link.live && !link.id.is_empty() {
             self.pulse(&link.id, t);
+            self.remote.measure(link, frames, t);
         }
         if gap > 2500. && link.live {
             self.remote.release();
@@ -546,6 +550,7 @@ pub fn start() -> JsResult<()> {
     let app = Rc::new(App::default());
     companion::install(&app)?;
     controls::install(&app)?;
+    performance::install(&app)?;
     event(&element("settings"), "click", || {
         panel(element("panel").has_attribute("hidden"))
     })?;
@@ -584,6 +589,7 @@ pub fn start() -> JsResult<()> {
     event(&doc(), "visibilitychange", move || {
         if doc().hidden() {
             a.remote.release();
+            a.remote.monitor.reset();
         } else {
             if let Some(link) = a.link.borrow_mut().as_mut() {
                 if link.live {

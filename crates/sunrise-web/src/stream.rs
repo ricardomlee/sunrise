@@ -55,12 +55,20 @@ pub async fn run(mut rtc: Rtc, socket: UdpSocket, source: Stream) -> Result<()> 
     let start = Instant::now();
     let mut deadline = start + Duration::from_secs(15);
     let mut track = None;
+    let mut identified = local.ip().is_loopback();
     let mut feed: Option<Feed> = None;
     while rtc.is_alive() {
         // Drain all RTC output before the next input, including writes.
         let timeout = match rtc.poll_output()? {
             Output::Transmit(pkt) => {
                 if allowed(local.ip(), pkt.destination.ip()) {
+                    if !identified
+                        && rtc.is_connected()
+                        && pkt.contents.first().is_some_and(|byte| byte >> 6 == 2)
+                    {
+                        source.stats.route.identify(pkt.destination.ip());
+                        identified = true;
+                    }
                     socket.send_to(&pkt.contents, pkt.destination).await?;
                 }
                 continue;
@@ -111,11 +119,13 @@ pub async fn run(mut rtc: Rtc, socket: UdpSocket, source: Stream) -> Result<()> 
                 if rtc.accepts(&packet){rtc.handle_input(packet)?;}
             }
             frame=async {feed.as_mut().unwrap().frames.recv().await}, if feed.is_some()=>{
-                let data=frame.context("capture worker stopped")??;
+                let frame=frame.context("capture worker stopped")??;
                 let now=Instant::now();
                 let (mid,pt)=track.context("no track")?;
-                let time=MediaTime::from_micros(now.duration_since(start).as_micros() as u64);
-                rtc.writer(mid).context("missing writer")?.write(pt,now,time,data)?;
+                // Use the exact 32-bit RTP timestamp the browser sees for this access unit.
+                let ticks=(now.duration_since(start).as_micros()*90/1000) as u64;
+                source.stats.meter.record(frame.timing, frame.ready, u64::from(ticks as u32));
+                rtc.writer(mid).context("missing writer")?.write(pt,now,MediaTime::from_90khz(ticks),frame.data)?;
                 deadline=now+Duration::from_secs(10);
             }
             _=tokio::time::sleep_until(timeout.min(deadline).into())=>{

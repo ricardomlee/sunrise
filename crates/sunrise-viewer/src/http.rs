@@ -33,6 +33,7 @@ fn terminal_message(code: u8) -> &'static str {
 
 struct Decoder {
     inner: VideoDecoder,
+    monitor: Rc<performance::Monitor>,
     submitted: Rc<Cell<f64>>,
     _on_frame: Closure<dyn FnMut(VideoFrame)>,
     _on_error: Closure<dyn FnMut()>,
@@ -47,7 +48,7 @@ impl Drop for Decoder {
 }
 
 impl Decoder {
-    fn new(rendered: Rc<Cell<u32>>) -> JsResult<Self> {
+    fn new(rendered: Rc<Cell<u32>>, monitor: Rc<performance::Monitor>) -> JsResult<Self> {
         let output = canvas();
         let ctx = output
             .get_context("2d")?
@@ -61,16 +62,20 @@ impl Decoder {
             _ => f64::INFINITY,
         };
         let mut last_draw = f64::NEG_INFINITY;
+        let meter = monitor.clone();
         let on_frame = Closure::wrap(Box::new(move |frame: VideoFrame| {
+            let stamp = frame.timestamp();
+            let measured = meter.active().then(now);
             // A decoder can deliver every frame on time while running a few
             // frames behind submission. Only coalesce a burst immediately
             // after painting, never throttle that steady output to a fixed rate.
-            if frame
-                .timestamp()
-                .is_some_and(|t| newest.get() - t > 1.5 * interval_ms * 1000.)
-                && now() - last_draw < interval_ms / 4.
+            if stamp.is_some_and(|t| newest.get() - t > 1.5 * interval_ms * 1000.)
+                && measured.unwrap_or_else(now) - last_draw < interval_ms / 4.
             {
                 frame.close();
+                if let Some(start) = measured {
+                    meter.decoded(stamp, start, None);
+                }
                 return;
             }
             if output.width() != frame.display_width() || output.height() != frame.display_height()
@@ -78,11 +83,15 @@ impl Decoder {
                 output.set_width(frame.display_width());
                 output.set_height(frame.display_height());
             }
-            if ctx.draw_image_with_video_frame(&frame, 0., 0.).is_ok() {
+            let painted = ctx.draw_image_with_video_frame(&frame, 0., 0.).is_ok();
+            if painted {
                 rendered.set(rendered.get().wrapping_add(1));
                 last_draw = now();
             }
             frame.close();
+            if let Some(start) = measured {
+                meter.decoded(stamp, start, painted.then_some(last_draw));
+            }
         }) as Box<dyn FnMut(VideoFrame)>);
         let failed = Rc::new(Cell::new(false));
         let flag = failed.clone();
@@ -95,6 +104,7 @@ impl Decoder {
             .map_err(|_| "此浏览器不支持 WebCodecs，请用新版 Chrome 或 Edge。")?;
         Ok(Self {
             inner,
+            monitor,
             submitted,
             _on_frame: on_frame,
             _on_error: on_error,
@@ -114,7 +124,8 @@ impl Decoder {
             self.inner.configure(&config)?;
             self.initialized = true;
         }
-        if self.inner.decode_queue_size() > 60 {
+        let queue = self.inner.decode_queue_size();
+        if queue > 60 {
             return Err("解码队列已满，请关闭其他耗用显卡的应用后重连。".into());
         }
         let kind = if packet[4] == 1 {
@@ -125,6 +136,7 @@ impl Decoder {
         let timestamp = u64::from_le_bytes(packet[8..16].try_into().unwrap()) as f64;
         let data = Uint8Array::from(&packet[16..]);
         let chunk = EncodedVideoChunk::new(&EncodedVideoChunkInit::new(&data, timestamp, kind))?;
+        self.monitor.submitted(timestamp, queue + 1);
         self.inner.decode(&chunk)?;
         self.submitted.set(timestamp);
         Ok(())
@@ -239,7 +251,7 @@ impl App {
         if self.generation.get() != epoch {
             return Ok(());
         }
-        let mut decoder = Decoder::new(rendered)?;
+        let mut decoder = Decoder::new(rendered, self.remote.monitor.clone())?;
         let game = game_mode();
         let options = RequestInit::new();
         options.set_method("POST");

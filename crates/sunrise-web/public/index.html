@@ -13,14 +13,38 @@
 <body id="app" data-state="idle">
 <header>
   <img class="brand" src="/sunrise.svg" alt="Sunrise" width="126" height="28">
-  <div class="connection" role="status"><i></i><span id="status">载入中</span></div>
+  <div class="connection">
+    <button id="performance" hidden aria-pressed="false" aria-controls="telemetry" title="显示或隐藏串流性能"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 13h5l3-9 4 16 3-10 2 3h3"/></svg>性能</button>
+    <i></i><span id="status" role="status">载入中</span>
+  </div>
 </header>
 <main id="stage" tabindex="-1" aria-label="串流画面">
   <canvas id="canvas" hidden aria-label="网页串流画面"></canvas>
   <video id="video" muted autoplay playsinline disablepictureinpicture aria-label="串流画面"></video>
+  <aside id="telemetry" aria-label="串流性能" hidden>
+    <div class="perf-title"><strong id="perf-transport"></strong><span id="perf-path">—</span></div>
+    <div class="perf-fps">
+      <div><b id="perf-fresh">—</b>新画面</div>
+      <div><b id="perf-host">—</b>主机输出</div>
+      <div><b id="perf-play">—</b>播放 fps</div>
+    </div>
+    <dl>
+      <dt id="perf-capture-label">采集</dt><dd id="perf-capture">—</dd>
+      <dt>编码均值 / 峰值</dt><dd id="perf-encode">—</dd>
+      <dt>主机排队</dt><dd id="perf-queue">—</dd>
+      <dt id="perf-rtt-label">控制往返</dt><dd><span id="perf-rtt">—</span><span id="perf-ice" hidden></span></dd>
+      <dt id="perf-buffer-label">抖动缓冲</dt><dd id="perf-buffer">—</dd>
+      <dt id="perf-decode-label">解码</dt><dd id="perf-decode">—</dd>
+      <dt id="perf-render-label">预计显示等待</dt><dd id="perf-render">—</dd>
+      <dt id="perf-skip-label">主机跳采 / 浏览器丢帧</dt><dd id="perf-skip">—</dd>
+    </dl>
+    <div class="perf-result"><span id="perf-probe-label">探测往返</span><strong id="perf-probe">—</strong></div>
+    <small id="perf-note"></small>
+  </aside>
   <div id="notice" role="status" hidden></div>
   <button id="lock" hidden title="锁定后可连续转动视角，按 Esc 释放">锁定鼠标</button>
   <div id="full-tools">
+    <button id="full-performance" aria-pressed="false" aria-controls="telemetry">性能</button>
     <button id="full-sound" hidden aria-pressed="false">开启声音</button>
     <button id="full-control" hidden aria-pressed="false">启用控制</button>
     <button id="exit-full">退出全屏</button>

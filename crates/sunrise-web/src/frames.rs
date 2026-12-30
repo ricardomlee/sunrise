@@ -92,7 +92,7 @@ pub async fn run(source: Stream, tx: mpsc::Sender<Bytes>) -> Result<()> {
 }
 
 async fn send_frames(source: Stream, tx: &mpsc::Sender<Bytes>, stage: &mut Stage) -> Result<()> {
-    let mut feed = Feed::start(source).await?;
+    let mut feed = Feed::start(source.clone()).await?;
     let start = Instant::now();
     let mut first = true;
     loop {
@@ -108,7 +108,9 @@ async fn send_frames(source: Stream, tx: &mpsc::Sender<Bytes>, stage: &mut Stage
         };
         let frame = next.context("video worker stopped")??;
         *stage = Stage::Format;
-        let packet = frame_bytes(frame, start.elapsed().as_micros() as u64)?;
+        let stamp = start.elapsed().as_micros() as u64;
+        source.stats.meter.record(frame.timing, frame.ready, stamp);
+        let packet = frame_bytes(frame.data, stamp)?;
         if first {
             ensure!(
                 packet[4] == 1 && packet[5] != 0,

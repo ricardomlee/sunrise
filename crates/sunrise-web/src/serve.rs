@@ -61,7 +61,7 @@ fn machine(status: &Value) -> Result<(Ipv4Addr, String)> {
     Ok((ip, format!("https://{host}:8444")))
 }
 
-fn cli() -> Result<PathBuf> {
+pub(super) fn cli() -> Result<PathBuf> {
     #[cfg(windows)]
     {
         let root = std::env::var_os("ProgramFiles").context("ProgramFiles not defined")?;

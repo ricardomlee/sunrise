@@ -75,11 +75,19 @@ async fn run(host: Arc<Host>, mut ws: WebSocket) {
     let mut deadline = Instant::now() + Duration::from_secs(5);
     let mut budget = 1024u32;
     let mut refill = Instant::now();
+    let mut probe: Option<oneshot::Receiver<u64>> = None;
+    let mut probe_id = 0;
+    let mut next_probe = Instant::now();
     loop {
         let outgoing = tokio::select! {
             biased;
             _=&mut stop=>break, // session removed, including transport changes
             _=tokio::time::sleep_until(deadline)=>break,
+            stamp=async {probe.as_mut().unwrap().await},if probe.is_some()=>{
+                probe=None;
+                let Ok(stamp)=stamp else {continue};
+                Message::Text(format!("probe {probe_id} {stamp}").into())
+            }
             packet=ws.recv()=>{
                 let msg=match packet {
                     Some(Ok(Message::Text(text)))=>text,
@@ -106,6 +114,21 @@ async fn run(host: Arc<Host>, mut ws: WebSocket) {
                         if held.is_some(){"input on"}else{"input error"}
                     }
                     "input on"|"audio on"=>"denied",
+                    "meter"=>{
+                        let route=stats.route.label(host.options.remote);
+                        let Some(report)=stats.meter.report(route) else {continue};
+                        if !send(&mut ws,Message::Text(report.into())).await{break;}
+                        continue;
+                    }
+                    _ if msg.starts_with("probe ")=>{
+                        let Ok(id)=msg[6..].parse::<u32>() else {continue};
+                        if Instant::now() >= next_probe {
+                            probe_id=id;
+                            probe=stats.meter.arm();
+                            next_probe=Instant::now()+Duration::from_millis(300);
+                        }
+                        continue;
+                    }
                     _ if msg.starts_with("ping ")=>{
                         let Ok(stamp)=msg[5..].parse::<u64>() else {break};
                         deadline=Instant::now()+Duration::from_secs(5);

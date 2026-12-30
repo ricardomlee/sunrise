@@ -232,6 +232,31 @@ def test_display_labels(browser, link):
     print("PASS RDP warning and Parsec source label after reconnect (simulated metadata)")
 
 
+def check_performance(page, transport, already_open=False):
+    """Use the real loopback lease, matching WebRTC and WebCodecs frame keys."""
+    if not already_open:
+        assert page.locator("#telemetry").is_hidden()
+        page.locator("#performance").click()
+    page.locator("#perf-transport", has_text=transport).wait_for(timeout=4000)
+    assert page.locator("#telemetry").evaluate("el => getComputedStyle(el).pointerEvents") == "none"
+    page.locator("#perf-path", has_text="本机").wait_for(timeout=5000)
+    page.locator("#perf-probe", has_text="ms").wait_for(timeout=8500)
+    assert 0 < float(page.locator("#perf-probe").inner_text().split()[0]) <= 2200
+    assert page.locator("#perf-encode").inner_text() == "—"
+    assert page.locator("#perf-fresh").inner_text() == "—"
+    for name in ["host", "play"]:
+        assert float(page.locator("#perf-" + name).inner_text()) > 0
+    for name in ["decode", "render", "queue", "rtt"]:
+        page.locator("#perf-" + name, has_text="ms").wait_for(timeout=4000)
+    unit = "帧" if transport == "WebCodecs" else "ms"
+    page.locator("#perf-buffer", has_text=unit).wait_for(timeout=4000)
+    assert page.locator("#perf-ice").is_visible() == (transport == "WebRTC")
+    assert page.locator("#control").is_hidden()
+    assert page.locator("#sound").is_hidden()
+    page.screenshot(path=str(OUT / f"performance-{transport}.png"))
+    print(f"PASS {transport} frame-matched probe, interval counters and read-only diagnostics")
+
+
 def test_recovery(browser, link):
     """Exercise a real, local WebRTC peer then interrupt its media."""
     key = link.split("#")[1]
@@ -263,6 +288,7 @@ def test_recovery(browser, link):
         page.locator("#metrics", has_text="WebRTC").wait_for(timeout=12000)
         page.wait_for_timeout(1200)
         if kind == "closed":
+            check_performance(page, "WebRTC")
             assert page.evaluate("""() => {
                 const receiver = window.testPeer.getReceivers()[0];
                 return !('jitterBufferTarget' in receiver) || receiver.jitterBufferTarget === 0;
@@ -277,8 +303,11 @@ def test_recovery(browser, link):
         assert page.locator("#canvas").is_visible()
         assert len(sessions) == 2 and sessions[0] != sessions[1]
         assert profiles == (["game120"] if kind == "closed" else ["host"]) * 2, profiles
+        if kind == "closed":
+            check_performance(page, "WebCodecs", already_open=True)
         check_status("/stop", 204, key, body=sessions[-1].encode())
         page.locator("#hint", has_text="正在重试").wait_for(timeout=5000)
+        assert page.locator("#telemetry").is_hidden()
         if kind == "closed":
             page.locator("#stop").click()
             page.wait_for_timeout(3200)
@@ -389,6 +418,15 @@ def test_companion(browser, link):
     assert not page.locator("#sound").is_visible()
     page.locator("#recover").uncheck()
     page.locator("#dismiss").click()
+    check_performance(page, "WebCodecs")
+    page.locator("#full").click()
+    page.locator("#stage:fullscreen").wait_for()
+    assert page.locator("#telemetry").is_visible()
+    page.locator("#full-performance").click()
+    assert page.locator("#telemetry").is_hidden()
+    page.locator("#exit-full").click()
+    page.locator("#stage:fullscreen").wait_for(state="detached")
+    assert page.locator("#performance").get_attribute("aria-pressed") == "false"
     check_status("/stop", 204, link.split("#")[1], body=sessions[0].encode())
     page.locator("body[data-state=idle]").wait_for(timeout=5000)
     page.wait_for_timeout(1500)
@@ -412,6 +450,8 @@ def test_devices(browser, link, managed=False):
                 route.send("ready 1 0" if managed else "ready 1 1")
             elif msg.startswith("ping "):
                 route.send("stats " + msg.split()[1] + " 16000")
+            elif msg == "meter":
+                route.send("meter direct wgc 60.0 48.0 12500 4700 9100 1300 1")
             else:
                 events.append(msg)
                 if msg == "input on":
@@ -428,12 +468,26 @@ def test_devices(browser, link, managed=False):
         // drawing on the second tick even with a fixed decoder delay.
         const close = VideoFrame.prototype.close;
         const draw = CanvasRenderingContext2D.prototype.drawImage;
+        const send = WebSocket.prototype.send;
+        WebSocket.prototype.send = function(message) {
+            if (message.startsWith("probe ")) {
+                window.frameProbe = [this, message];
+                return;
+            }
+            return send.call(this, message);
+        };
         window.burst = {closed:[], painted:[]};
         VideoFrame.prototype.close = function() {
             if (window.measuring) burst.closed.push(this.timestamp);
             return close.call(this);
         };
         CanvasRenderingContext2D.prototype.drawImage = function(frame, ...args) {
+            if (window.frameProbe) {
+                const [socket, message] = window.frameProbe;
+                window.frameProbe = null;
+                const data = message + " " + frame.timestamp;
+                queueMicrotask(() => socket.dispatchEvent(new MessageEvent("message", {data})));
+            }
             if (window.measuring) burst.painted.push(frame.timestamp);
             return draw.call(this, frame, ...args);
         };
@@ -519,6 +573,12 @@ def test_devices(browser, link, managed=False):
         assert page.locator("#control").get_attribute("aria-pressed") == "false"
         assert page.locator("#sound").is_hidden()
         events.clear()
+        page.locator("#performance").click()
+        page.locator("#perf-path", has_text="直连").wait_for(timeout=4000)
+        assert page.locator("#perf-encode").inner_text() == "4.7 / 9.1 ms"
+        assert page.locator("#perf-capture").inner_text() == "12.5 ms"
+        assert page.locator("#perf-fresh").inner_text() == "48.0"
+        assert not events
     page.locator("#control").click()
     page.locator("#stage.controlling").wait_for(timeout=4000)
     assert page.locator("#lock").is_hidden()
@@ -532,6 +592,14 @@ def test_devices(browser, link, managed=False):
     page.keyboard.press("Control+a")
     page.mouse.wheel(0, 120)
     page.touchscreen.tap(cx, cy)
+    if managed:
+        page.locator("#perf-probe-label", has_text="输入后首帧").wait_for(timeout=3000)
+        page.locator("#perf-probe", has_text="ms").wait_for(timeout=3500)
+        for pressed in ["false", "true"]:
+            page.locator("#performance").click()
+            assert page.locator("#performance").get_attribute("aria-pressed") == pressed
+            assert page.locator("#stage.controlling").is_visible()
+            assert page.evaluate("document.activeElement === document.getElementById('stage')")
     page.wait_for_timeout(200)
     assert "move 32768 32768" in events, events
     assert events.count("button 0 1") == events.count("button 0 0") == 2, events
@@ -572,6 +640,13 @@ def test_devices(browser, link, managed=False):
     for w, h in [(375, 720), (667, 375), (320, 568)]:
         page.set_viewport_size({"width": w, "height": h})
         assert page.evaluate("document.body.scrollWidth <= innerWidth")
+        if managed:
+            assert page.locator("#telemetry").evaluate("""el => {
+                const box = el.getBoundingClientRect();
+                return box.bottom <= el.parentElement.getBoundingClientRect().bottom &&
+                    box.right <= innerWidth && el.scrollWidth <= el.clientWidth;
+            }""")
+            page.screenshot(path=str(OUT / f"performance-{w}.png"))
         if not managed:
             page.screenshot(path=str(OUT / f"controls-{w}.png"))
     page.set_viewport_size({"width": 1080, "height": 760})

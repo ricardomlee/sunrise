@@ -77,6 +77,8 @@ impl Quality {
 #[derive(Default)]
 pub struct Stats {
     pub bytes: AtomicU64,
+    pub meter: crate::performance::Meter,
+    pub route: crate::route::Route,
     pub game: bool,
     #[cfg(all(windows, feature = "capture-windows"))]
     pub display: std::sync::OnceLock<crate::controls::Target>,
@@ -303,8 +305,14 @@ fn source_name(parsec: bool, configured: Option<String>) -> Result<String> {
     }
 }
 
+pub struct Frame {
+    pub data: Vec<u8>,
+    pub timing: media::FrameTiming,
+    pub ready: Instant,
+}
+
 pub struct Feed {
-    pub frames: mpsc::Receiver<Result<Vec<u8>>>,
+    pub frames: mpsc::Receiver<Result<Frame>>,
     pub request_idr: Arc<AtomicBool>,
 }
 
@@ -331,7 +339,7 @@ impl Feed {
     }
 }
 
-fn produce(stream: Stream, tx: &mpsc::Sender<Result<Vec<u8>>>, idr: &AtomicBool) -> Result<()> {
+fn produce(stream: Stream, tx: &mpsc::Sender<Result<Frame>>, idr: &AtomicBool) -> Result<()> {
     if tx.is_closed() {
         return Ok(());
     }
@@ -360,7 +368,7 @@ fn produce(stream: Stream, tx: &mpsc::Sender<Result<Vec<u8>>>, idr: &AtomicBool)
 fn capture(
     stream: &Stream,
     source: Source,
-    tx: &mpsc::Sender<Result<Vec<u8>>>,
+    tx: &mpsc::Sender<Result<Frame>>,
     idr: &AtomicBool,
 ) -> Result<()> {
     if tx.is_closed() {
@@ -422,20 +430,40 @@ fn capture(
         // still queued, skip this capture tick before consuming any IDR
         // request. Dropping already encoded P frames would break the GOP.
         if stream.stats.game && tx.capacity() == 0 {
+            stream.stats.meter.skip();
             next = (next + interval).max(Instant::now());
             continue;
         }
         if idr.swap(false, Ordering::Relaxed) {
             camera.request_idr()?;
         }
+        let begin = Instant::now();
         let frame = camera.next_frame()?;
+        let ready = Instant::now();
+        let mut timing = camera.timing();
+        if matches!(source, Source::File) {
+            timing.backend = "file";
+            timing.sampled = Some(begin);
+        } else if timing.backend.is_empty() {
+            // FFmpeg may prefeed multiple inputs before receiving an access unit.
+            // Only the combined call duration is known.
+            timing.backend = "ffmpeg";
+            timing.capture = Some(ready - begin);
+        }
         #[cfg(all(windows, feature = "capture-windows"))]
         if let Source::Parsec(binding) = source {
             ensure!(binding.on_console(), "Parsec console no longer active");
         }
         ensure!(!frame.data.is_empty(), "empty H.264 access unit");
         let size = frame.data.len() as u64;
-        if tx.blocking_send(Ok(frame.data)).is_err() {
+        if tx
+            .blocking_send(Ok(Frame {
+                data: frame.data,
+                timing,
+                ready,
+            }))
+            .is_err()
+        {
             break;
         }
         stream.stats.bytes.fetch_add(size, Ordering::Relaxed);

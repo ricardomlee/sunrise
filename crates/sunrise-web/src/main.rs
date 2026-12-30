@@ -17,6 +17,8 @@ mod game;
 mod media;
 #[cfg(any(test, all(windows, feature = "capture-windows")))]
 mod parsec;
+mod performance;
+mod route;
 mod serve;
 mod sound;
 mod stream;
@@ -325,6 +327,17 @@ async fn offer(
 async fn http_frames(State(host): State<Arc<Host>>, h: HeaderMap) -> Result<Response, StatusCode> {
     let guard = host.reserve(&h)?;
     let stream = host.stream(&h)?;
+    // Serve sets one source IP on the loopback proxy request. No lookup
+    // for ambiguous headers. WebRTC uses the actual outgoing media path.
+    if host.options.remote && h.get_all("x-forwarded-for").iter().count() == 1 {
+        if let Some(ip) = h
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+        {
+            stream.stats.route.identify(ip);
+        }
+    }
     let (tx, body) = frames::pipe();
     let id = host.start(guard, stream.stats.clone(), frames::run(stream, tx));
     Ok((

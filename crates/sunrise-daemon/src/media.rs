@@ -36,7 +36,21 @@ pub(crate) struct EncodedVideoFrame {
     pub(crate) timestamp_90khz: u32,
 }
 
+// Local monotonic timestamps only. A reused texture has no new sample.
+#[derive(Clone, Copy, Default)]
+#[allow(dead_code)]
+pub(crate) struct FrameTiming {
+    pub(crate) backend: &'static str,
+    pub(crate) sampled: Option<std::time::Instant>,
+    pub(crate) capture: Option<Duration>,
+    pub(crate) encode: Option<Duration>,
+}
+
 pub(crate) trait VideoSource: Send {
+    #[allow(dead_code)]
+    fn timing(&self) -> FrameTiming {
+        FrameTiming::default()
+    }
     // The DISPLAY number of the monitor actually opened, including fallback.
     #[allow(dead_code)]
     fn display_number(&self) -> Option<usize> {
