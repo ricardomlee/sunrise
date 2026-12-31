@@ -5,7 +5,7 @@ use super::{
     clock::{Clock, Event},
     gpu::{Gpu, Surface},
 };
-use crate::{Mode, Options, bitstream};
+use crate::{Mode, Options};
 use ::windows::{Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32, core::Interface};
 use anyhow::{Context, Result, ensure};
 use libloading::os::windows::Library;
@@ -295,7 +295,13 @@ impl Encoder {
     }
 
     // Called in submission order, after the corresponding async event if any.
-    pub fn retire(&mut self, i: usize, id: u32, clock: &Clock) -> Result<(u64, usize)> {
+    pub fn retire(
+        &mut self,
+        i: usize,
+        id: u32,
+        clock: &Clock,
+        consume: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<(u64, usize, u32)> {
         let slot = &mut self.slots[i];
         ensure!(slot.pending, "empty encoder slot");
         let mut lock = MaybeUninit::<NV_ENC_LOCK_BITSTREAM>::zeroed();
@@ -310,12 +316,9 @@ impl Encoder {
         let timestamp = clock.now();
         // The driver owns these bytes and guarantees their validity only
         // until unlock. The sink cannot retain a reference across release.
-        let bytes = unsafe {
-            ensure!(
-                (*p).hwEncodeStatus == 0,
-                "NVENC hardware status {}",
-                (*p).hwEncodeStatus
-            );
+        // The API return is NVENCSTATUS. The separate per-picture hardware
+        // field is an opaque u32. Retain it for diagnostics and validate data.
+        let (bytes, hw_status, result) = unsafe {
             ensure!(
                 (*p).outputTimeStamp == u64::from(id) + 1,
                 "NVENC timestamp mismatch at {id}"
@@ -324,13 +327,13 @@ impl Encoder {
             let data = (*p).bitstreamBufferPtr;
             ensure!(n > 0 && !data.is_null(), "empty bitstream");
             let packet = std::slice::from_raw_parts(data.cast::<u8>(), n);
-            if id == 0 {
-                bitstream::validate_first(packet)?;
-            }
-            bitstream::consume(packet, self.mode == Mode::Serial)
+            (n, (*p).hwEncodeStatus, consume(packet))
         };
         slot.release(&self.session, self.mode == Mode::Serial)?;
-        Ok((timestamp, bytes))
+        result.with_context(|| {
+            format!("invalid picture {id} (hwEncodeStatus={hw_status}, bytes={bytes})")
+        })?;
+        Ok((timestamp, bytes, hw_status))
     }
 
     pub fn finish(&self) -> Result<()> {

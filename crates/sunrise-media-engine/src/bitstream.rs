@@ -12,18 +12,35 @@ fn headers(data: &[u8]) -> impl Iterator<Item = (usize, u8)> + '_ {
         .map(move |(i, w)| (if i > 0 && data[i - 1] == 0 { i - 1 } else { i }, w[3] & 31))
 }
 
-pub fn validate_first(data: &[u8]) -> Result<()> {
+pub fn validate_picture(data: &[u8], first: bool) -> Result<()> {
+    ensure!(
+        data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1]),
+        "missing Annex B prefix"
+    );
     let (mut sps, mut pps) = (false, false);
-    for (_, kind) in headers(data) {
+    for (offset, kind) in headers(data) {
         match kind {
             7 => sps = true,
             8 => pps = true,
-            5 if sps && pps => return Ok(()),
+            1 | 5 => {
+                ensure!(
+                    !first || (kind == 5 && sps && pps),
+                    "expected SPS and PPS before first IDR"
+                );
+                let header = offset + if data[offset + 2] == 1 { 3 } else { 4 };
+                ensure!(
+                    data[header] & 0x80 == 0 && data.len() > header + 2,
+                    "invalid or truncated H.264 picture"
+                );
+                // The first slice starts at macroblock zero (ue(v) code 1).
+                ensure!(data[header + 1] & 0x80 != 0, "missing first slice");
+                return Ok(());
+            }
             1..=5 => break,
             _ => {}
         }
     }
-    anyhow::bail!("expected Annex B SPS and PPS before first IDR")
+    anyhow::bail!("missing H.264 picture")
 }
 
 // Same sink for the synchronous and asynchronous encoders. No packet
@@ -47,12 +64,8 @@ pub fn replay(data: &[u8], warmup: usize, frames: usize) -> Result<()> {
     );
     offsets.push(data.len());
     let units: Vec<_> = offsets.windows(2).map(|w| &data[w[0]..w[1]]).collect();
-    validate_first(units[0])?;
-    for unit in &units {
-        ensure!(
-            headers(unit).any(|(_, k)| matches!(k, 1 | 5)),
-            "empty access unit"
-        );
+    for (i, unit) in units.iter().enumerate() {
+        validate_picture(unit, i == 0)?;
     }
     for copy in [true, false] {
         for i in 0..warmup {
@@ -84,9 +97,25 @@ mod tests {
     use super::*;
     #[test]
     fn first_picture_needs_parameter_sets_before_idr() {
-        validate_first(&[0, 0, 0, 1, 0x67, 0, 0, 1, 0x68, 0, 0, 1, 0x65, 1]).unwrap();
-        assert!(validate_first(&[0, 0, 1, 5, 0, 0, 1, 7, 0, 0, 1, 8]).is_err());
-        assert!(validate_first(&[0, 0, 1, 7, 0, 0, 1, 8, 0, 0, 1, 1]).is_err());
+        validate_picture(
+            &[0, 0, 0, 1, 0x67, 0, 0, 1, 0x68, 0, 0, 1, 0x65, 0x88, 2],
+            true,
+        )
+        .unwrap();
+        assert!(validate_picture(&[0, 0, 1, 5, 0, 0, 1, 7, 0, 0, 1, 8], true).is_err());
+        assert!(validate_picture(&[0, 0, 1, 7, 0, 0, 1, 8, 0, 0, 1, 1], true).is_err());
+    }
+    #[test]
+    fn accepts_sliced_picture_and_rejects_damaged_output() {
+        validate_picture(&[0, 0, 1, 0x41, 0x9a, 2, 0, 0, 1, 0x41, 0x1, 3], false).unwrap();
+        for bad in [
+            &[0, 0, 1, 0x41][..],
+            &[0, 0, 1, 0x41, 3, 2],
+            &[0, 0, 1, 0xc1, 0x80, 2],
+            &[0, 0, 1, 7],
+        ] {
+            assert!(validate_picture(bad, false).is_err());
+        }
     }
     #[test]
     fn borrowed_sink_has_no_rust_heap_allocation() {

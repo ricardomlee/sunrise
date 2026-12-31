@@ -53,6 +53,7 @@ pub struct Frame {
     pub locked: u64,
     pub released: u64,
     pub bytes: usize,
+    pub hw_status: u32,
 }
 
 #[cfg(any(windows, test))]
@@ -80,7 +81,12 @@ pub fn summary(frames: &[Frame]) -> anyhow::Result<Value> {
     let elapsed = frames.last().unwrap().released - frames[0].released;
     anyhow::ensure!(elapsed > 0, "empty sample interval");
     let bytes = frames.iter().map(|f| f.bytes as u64).sum::<u64>();
+    let mut hardware = std::collections::BTreeMap::<u32, usize>::new();
+    for f in frames {
+        *hardware.entry(f.hw_status).or_default() += 1;
+    }
     Ok(json!({
+        "hw_status_counts":hardware,
         "frames":frames.len(), "bytes":bytes,
         "completed_fps":(frames.len()-1) as f64 * 10_000_000. / elapsed as f64,
         "ms":{
@@ -114,12 +120,14 @@ mod tests {
             locked: t + 30_000,
             released: t + 31_000,
             bytes: 10,
+            hw_status: 2,
         }
     }
     #[test]
     fn measures_output_intervals_and_separates_compositor() {
         let d = summary(&[sample(1), sample(100001), sample(200001)]).unwrap();
         assert_eq!(d["completed_fps"], 100.);
+        assert_eq!(d["hw_status_counts"]["2"], 3);
         assert_eq!(d["ms"]["source_to_bitstream"]["p95"], 3.);
         assert_eq!(d["ms"]["acquire_to_bitstream"]["p99"], 2.);
     }

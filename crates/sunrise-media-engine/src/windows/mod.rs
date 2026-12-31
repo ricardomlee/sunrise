@@ -4,9 +4,10 @@ mod nvenc;
 mod window;
 
 use crate::{
-    Mode, Options, Source,
+    Mode, Options, Source, bitstream,
     metrics::{self, Frame},
     pipeline::{Pipeline, Step},
+    verify,
 };
 use anyhow::{Context, Result, ensure};
 use clock::{Clock, wait_any};
@@ -22,6 +23,8 @@ struct Run<'a> {
     encoder: Encoder,
     capture: Option<Capture>,
     depth: usize,
+    copy: bool,
+    verification: Vec<u8>,
 }
 
 struct Samples {
@@ -75,12 +78,20 @@ impl Run<'_> {
         while q.step() != Step::Done {
             if self.retire_next(&q)? {
                 let i = q.received % self.encoder.len();
-                let (locked, bytes) =
-                    self.encoder
-                        .retire(i, (first + q.received) as u32, &self.clock)?;
+                let id = first + q.received;
+                let (locked, bytes, hw_status) =
+                    self.encoder.retire(i, id as u32, &self.clock, |packet| {
+                        bitstream::validate_picture(packet, id == 0)?;
+                        if id < verify::COUNT && self.opt.verify.is_some() {
+                            self.verification.extend_from_slice(packet);
+                        }
+                        bitstream::consume(packet, self.copy);
+                        Ok(())
+                    })?;
                 let frame: &mut Frame = &mut frames[q.received];
                 frame.locked = locked;
                 frame.bytes = bytes;
+                frame.hw_status = hw_status;
                 frame.released = self.clock.now();
                 progress = frame.released;
                 q.retired();
@@ -142,6 +153,8 @@ fn benchmark(opt: &Options, gpu: &Gpu, mode: Mode) -> Result<()> {
         clock: Clock::new()?,
         capture,
         depth,
+        copy: mode == Mode::Serial,
+        verification: Vec::new(),
     };
     // Warmup has an independent drain. No pending samples or stale WGC
     // timestamps can leak across the measurement boundary.
@@ -149,6 +162,9 @@ fn benchmark(opt: &Options, gpu: &Gpu, mode: Mode) -> Result<()> {
     let sample = run.measure(opt.warmup, opt.frames)?;
     run.encoder.finish()?;
     let short_interval = run.capture.take().map(|cap| cap.requested_short_interval);
+    if let Some(path) = &opt.verify {
+        verify::decode(path, &run.verification)?;
+    }
     let results = metrics::summary(&sample.frames)?;
     let budget = 10_000_000_u64 / u64::from(opt.fps);
     let over = sample
@@ -170,7 +186,7 @@ fn benchmark(opt: &Options, gpu: &Gpu, mode: Mode) -> Result<()> {
             "registered_at_setup":setup_registrations,"registrations_in_run":sample.registrations,
             "owner_rust_allocations":sample.allocations,"bitstream_copy_bytes":copied,
             "wgc_replaced":sample.replaced,"wgc_skipped":sample.skipped,"wgc_short_interval":short_interval,
-            "over_frame_budget":over,"result":results,
+            "warmup_decoded":opt.verify.as_ref().map(|_|verify::COUNT),"over_frame_budget":over,"result":results,
         })
     );
     Ok(())

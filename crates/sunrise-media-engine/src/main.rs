@@ -6,13 +6,15 @@ mod bitstream;
 mod metrics;
 #[cfg(any(windows, test))]
 mod pipeline;
+#[cfg(any(windows, test))]
+mod verify;
 #[cfg(windows)]
 mod windows;
 
 const USAGE: &str = "\
 sunrise-media-engine [--source gpu|window] [--mode serial|pooled|async|all]
     [--width 1920] [--height 1080] [--fps 120] [--mbps 24]
-    [--warmup 60] [--frames 600] [--depth 2]
+    [--warmup 60] [--frames 600] [--depth 2] [--verify-ffmpeg PATH]
 sunrise-media-engine --replay FILE.h264 [--frames 600] [--warmup 60]
 
 gpu renders into encoder surfaces as fast as possible. window captures only
@@ -42,6 +44,7 @@ struct Options {
     frames: usize,
     depth: usize,
     replay: Option<PathBuf>,
+    verify: Option<PathBuf>,
 }
 
 impl Options {
@@ -57,6 +60,7 @@ impl Options {
             frames: 600,
             depth: 2,
             replay: None,
+            verify: None,
         };
         let mut hardware = false;
         while let Some(flag) = args.next() {
@@ -65,6 +69,7 @@ impl Options {
                 .with_context(|| format!("missing value for {flag}"))?;
             hardware |= !matches!(flag.as_str(), "--frames" | "--warmup" | "--replay");
             match flag.as_str() {
+                "--verify-ffmpeg" => opt.verify = Some(v.into()),
                 "--replay" => opt.replay = Some(v.into()),
                 "--source" => {
                     opt.source = match v.as_str() {
@@ -111,6 +116,12 @@ impl Options {
             "invalid frame count"
         );
         ensure!((1..=4).contains(&opt.depth), "depth must be 1..4");
+        if let Some(path) = &opt.verify {
+            ensure!(
+                path.is_absolute() && opt.warmup >= 8,
+                "--verify-ffmpeg requires an absolute path and at least 8 warmup frames"
+            );
+        }
         Ok(opt)
     }
 }
@@ -143,6 +154,7 @@ mod tests {
             "--frames 1",
             "--source desktop",
             "--mode unknown",
+            "--verify-ffmpeg ffmpeg",
             "--fps 0",
             "--replay path --source gpu",
             "--width",

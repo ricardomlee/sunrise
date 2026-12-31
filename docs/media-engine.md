@@ -23,9 +23,25 @@ $bench = ".\target\release\sunrise-media-engine.exe"
 The default is 1920×1080, H.264 P3 ultra-low-latency, 120 fps time base,
 24 Mbit/s CBR, one frame of VBV, one-second GOP, no B frames, lookahead or
 multipass. Use `--width`, `--height`, `--fps`, `--mbps` for other workloads.
-Every run checks the initial SPS, PPS and IDR, hardware status, non-empty
-outputs, timestamps and completion order. Failures exit nonzero. Each
-successful mode prints one JSON line after draining and flushing.
+Every run checks NVENC API return values, initial SPS, PPS and IDR,
+a first H.264 slice in every access unit, timestamps and completion order.
+Failures exit nonzero. Each successful mode prints one JSON line after
+draining and flushing. The hardware field in the lock structure is reported
+as a histogram in `result.hw_status_counts`. It is independent of the API
+return value and is not interpreted as an NVENCSTATUS error code.
+
+For independent validation, optionally pass `--verify-ffmpeg` with an absolute
+path to an existing trusted FFmpeg executable supporting `-fps_mode`. The
+benchmark keeps the first eight compressed warmup samples in memory, then
+pipes them to the local decoder **after** timing. It requires eight decoded
+frames and at least two distinct checksums. The checksums and video are
+never printed or written to disk. `warmup_decoded` is 8 on success and null
+if this check was not requested.
+
+```powershell
+$ffmpeg = (Get-Command ffmpeg.exe -CommandType Application).Source
+& $bench --source gpu --mode all --verify-ffmpeg $ffmpeg
+```
 
 * `gpu` draws moving tiles straight into each encoder input on the first
   NVIDIA DXGI adapter. Unpaced, it measures available throughput and
