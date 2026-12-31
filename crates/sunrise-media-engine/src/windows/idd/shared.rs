@@ -1,9 +1,6 @@
 //! One shared allocation on two D3D11 devices belonging to the same GPU.
 //! The NT handle is unnamed, opened in-process and immediately closed.
-use crate::windows::{
-    direct::{HEIGHT, WIDTH},
-    gpu::{Gpu, Surface},
-};
+use crate::windows::gpu::{Gpu, Surface};
 use ::windows::{
     Win32::Graphics::{Direct3D11::*, Dxgi::*},
     core::{Interface, PCWSTR},
@@ -20,9 +17,9 @@ pub(super) struct Shared {
 }
 
 impl Shared {
-    pub fn new(producer: &Gpu, consumer: &Gpu) -> Result<Self> {
+    pub fn new(producer: &Gpu, consumer: &Gpu, width: u32, height: u32) -> Result<Self> {
         let misc = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
-        let writer = producer.surface_with_flags(WIDTH, HEIGHT, misc.0 as u32)?;
+        let writer = producer.surface_with_flags(width, height, misc.0 as u32)?;
         let resource: IDXGIResource1 = writer.texture.cast()?;
         let device: ID3D11Device1 = consumer.device.cast()?;
         let reader: ID3D11Texture2D = unsafe {
@@ -38,6 +35,12 @@ impl Shared {
                 .OpenSharedResource1(handle)
                 .context("open on worker device")?
         };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { reader.GetDesc(&mut desc) };
+        ensure!(
+            (desc.Width, desc.Height) == (width, height),
+            "reopened shared texture size mismatch"
+        );
         Ok(Self {
             write_lock: writer.texture.cast()?,
             writer,

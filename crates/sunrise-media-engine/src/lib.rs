@@ -27,6 +27,7 @@ sunrise-media-engine [--source gpu|window|monitor|dxgi|compare] [--mode serial|p
     [--warmup 60] [--frames 600] [--depth 2] [--verify-ffmpeg PATH]
     [--window-ms 3000] [--present-fps 120] [--presenter flip|blt]
 sunrise-media-engine texture120|swapchain120|shared120|copy120 [--verify-ffmpeg PATH]
+sunrise-media-engine pipeline 1080p120|1440p165|4k120 serial|async1|async2 [--verify-ffmpeg PATH]
 sunrise-media-engine pipeline120 serial|async1|async2 [--verify-ffmpeg PATH]
 sunrise-media-engine iddcx120  (requires an active Sunrise VDD test device)
 sunrise-media-engine --replay FILE.h264 [--frames 600] [--warmup 60]
@@ -223,19 +224,32 @@ impl Options {
     }
 }
 
-pub struct Trial {
-    pub mode: &'static str,
-    pub depth: usize,
-    pub verify: Option<PathBuf>,
+struct Trial {
+    profile: &'static str,
+    mode: &'static str,
+    depth: usize,
+    opt: Options,
 }
 
 impl Trial {
-    pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Self> {
+    fn parse(mut args: impl Iterator<Item = String>) -> Result<Self> {
+        let profile = match args.next().as_deref() {
+            Some("pipeline120") => "1080p120".to_owned(),
+            Some("pipeline") => args.next().context("missing pipeline profile")?,
+            _ => bail!("expected pipeline or pipeline120"),
+        };
+        // Preserve approximately the same target bits/pixel as 1080p120.
+        let (profile, width, height, fps, mbps) = match profile.as_str() {
+            "1080p120" => ("1080p120", 1920, 1080, 120, 24),
+            "1440p165" => ("1440p165", 2560, 1440, 165, 59),
+            "4k120" => ("4k120", 3840, 2160, 120, 96),
+            _ => bail!("expected 1080p120, 1440p165 or 4k120"),
+        };
         let (mode, depth) = match args.next().as_deref() {
             Some("serial") => ("serial", 1),
             Some("async1") => ("async1", 1),
             Some("async2") => ("async2", 2),
-            _ => bail!("pipeline120 requires serial, async1 or async2"),
+            _ => bail!("pipeline requires serial, async1 or async2"),
         };
         let verify = match (args.next().as_deref(), args.next(), args.next()) {
             (None, None, None) => None,
@@ -244,12 +258,20 @@ impl Trial {
             {
                 Some(PathBuf::from(path))
             }
-            _ => bail!("pipeline120 accepts only --verify-ffmpeg absolute-path"),
+            _ => bail!("pipeline accepts only --verify-ffmpeg absolute-path"),
         };
         Ok(Self {
+            profile,
             mode,
             depth,
-            verify,
+            opt: Options {
+                width,
+                height,
+                fps,
+                mbps,
+                verify,
+                ..Options::parse(std::iter::empty())?
+            },
         })
     }
 }
@@ -268,15 +290,17 @@ pub fn run_cli() -> Result<()> {
         #[cfg(not(windows))]
         bail!("iddcx120 requires the Windows Sunrise VDD test device");
     }
-    if args.peek().is_some_and(|s| s == "pipeline120") {
-        args.next();
+    if matches!(
+        args.peek().map(String::as_str),
+        Some("pipeline" | "pipeline120")
+    ) {
         let trial = Trial::parse(args)?;
         #[cfg(windows)]
         return windows::pipeline_control(trial);
         #[cfg(not(windows))]
         {
-            let _ = (trial.mode, trial.depth, trial.verify);
-            bail!("pipeline120 needs Windows and an NVIDIA GPU");
+            let _ = (trial.mode, trial.depth, trial.opt);
+            bail!("pipeline {} needs Windows and an NVIDIA GPU", trial.profile);
         }
     }
     if matches!(

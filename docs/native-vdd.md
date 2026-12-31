@@ -1,6 +1,6 @@
 # Sunrise native virtual display experiment
 
-This branch targets a single 1920×1080 SDR display at 120 Hz. Only
+The lab driver targets a single 1920×1080 SDR display at 120 Hz. Only
 `iddcx120` exercises the Windows compositor and an IddCx swap chain.
 None of the commands starts a network service. These
 experiments leave the Web host and its Parsec display manager unchanged.
@@ -11,7 +11,7 @@ experiments leave the Web host and its Parsec display manager unchanged.
 | `swapchain120` | Three unattached DXGI composition chains on the worker's device | Borrowed back buffers, the driver-facing Rust ABI, release on reuse and optional decoded frame order |
 | `shared120` | A second D3D11 device on the worker's GPU | Direct registration of reopened shared textures, including keyed mutex handoff |
 | `copy120` | Same DXGI producer as `swapchain120`, with one explicit GPU copy | Whether a private texture on the worker device works when a back buffer fails registration |
-| `pipeline120` | Four keyed shared textures on two D3D11 devices | Producer occupancy, deadlines and full encode latency with inline or asynchronous output |
+| `pipeline` | Four keyed shared textures on two D3D11 devices | Producer occupancy, deadlines and encode latency at 1080p120, 1440p165 or 4K120 |
 | `iddcx120` | A dedicated Sunrise IddCx output on a supported NVIDIA render adapter | Delivery cadence and acquisition-to-encode times for actual indirect-display frames |
 
 ## Run the off-screen control
@@ -107,13 +107,28 @@ encoder and serializes JSON. Its sample count is `frames - 1`.
 ## Compare blocking and asynchronous NVENC output
 
 Use the same release executable and FFmpeg path as above. Each command
-runs one six-second 1080p120 test after warmup. For repeated measurements,
-rotate the starting mode each round.
+runs one six-second off-screen trial after warmup. For repeated measurements,
+rotate the starting mode each round. These profiles set texture dimensions,
+encoder settings and submission timing together. They leave the display
+mode and the driver descriptor unchanged.
+
+| Profile | Texture | Rate | Target bitrate | Frame budget | Slots |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `1080p120` | 1920×1080 | 120 fps | 24 Mbit/s | 8.333 ms | 720 |
+| `1440p165` | 2560×1440 | 165 fps | 59 Mbit/s | 6.061 ms | 990 |
+| `4k120` | 3840×2160 | 120 fps | 96 Mbit/s | 8.333 ms | 720 |
+
+Target bitrate scales with pixels per second, rounded to the nearest
+Mbit/s. Actual encoded bytes depend on the moving pattern. The original
+`pipeline120` command remains an alias for `pipeline 1080p120`.
 
 ```powershell
-& $bench pipeline120 serial --verify-ffmpeg $ffmpeg
-& $bench pipeline120 async1 --verify-ffmpeg $ffmpeg
-& $bench pipeline120 async2 --verify-ffmpeg $ffmpeg
+foreach ($profile in '1440p165', '4k120') {
+    foreach ($mode in 'serial', 'async1', 'async2') {
+        & $bench pipeline $profile $mode --verify-ffmpeg $ffmpeg
+        if ($LASTEXITCODE) { throw "Failed $profile $mode" }
+    }
+}
 ```
 
 All three use the same producer, four GPU textures, four NVENC output
@@ -132,13 +147,14 @@ The output thread processes submissions in order. Each slot retains the
 texture and keyed mutex until unlock, unmap and unregister complete.
 The ring drains before sampling and before encoder shutdown. A burst of
 96 warmup frames exercises overlap. With FFmpeg enabled, all 96 tags
-must decode in order. Only the warmup bitstream is retained for decoding.
+must decode in order at the requested resolution. Only the warmup
+bitstream is retained for decoding.
 
-The measured interval has 720 slots on an absolute QPC schedule.
+The measured interval uses an absolute QPC schedule.
 `timer_skips` counts elapsed periods missed before admission, including
 time spent blocked in serial mode. `busy_skips` counts due inputs
 rejected by the in-flight limit. These two counts and `frames` must add
-to 720. `window_fps` divides accepted and retired frames by six seconds
+to `slots`. `window_fps` divides accepted and retired frames by six seconds
 or the actual time through the last release, whichever is longer.
 
 * `producer_occupied` measures elapsed time in a producer iteration
@@ -146,9 +162,13 @@ or the actual time through the last release, whichever is longer.
 * `producer_to_bitstream` and `producer_to_return` start immediately
   before drawing. They end at bitstream lock and keyed mutex release,
   respectively, including time spent waiting on the output thread.
-* `service_over_budget` counts frames taking more than 1/120 s from
+* `service_over_budget` counts frames taking more than one frame period from
   drawing to release. `deadline_misses` includes late starts by measuring
   from the scheduled tick. Both counts apply only to completed frames.
+* `on_time_bitstreams` counts frames locked by the scheduled deadline.
+  `on_time_frames` also requires the keyed mutex to be released by that
+  deadline. Divide each by all scheduled slots to account for dropped
+  inputs. `scheduled_to_bitstream` measures time from the tick to lock.
 * `overlap_frames` counts measured frames started before their predecessor
   released its input. `warmup_overlap` reports the same for the burst.
   A shorter producer iteration alone does not imply lower video latency.
@@ -230,7 +250,7 @@ swap-chain resources across acquisitions.
 
 All cases sample about six seconds after warmup. The following fields
 describe the synchronous worker and texture controls. See above for
-the separate fixed-window measurements in `pipeline120`.
+the separate fixed-window measurements in `pipeline`.
 The 120 Hz budget is 8.333 ms per frame. The timer uses one local QPC clock.
 `acquire_to_bitstream` ends at successful NVENC bitstream lock.
 `acquire_to_retire` includes bitstream checks and resource cleanup, before

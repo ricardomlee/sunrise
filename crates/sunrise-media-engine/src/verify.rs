@@ -22,19 +22,29 @@ pub fn decode(path: &Path, annex_b: &[u8]) -> Result<()> {
     validate_crc(std::str::from_utf8(&rows)?)
 }
 
-pub fn decode_tags(path: &Path, annex_b: &[u8]) -> Result<()> {
+pub fn decode_tags(path: &Path, annex_b: &[u8], width: u32, height: u32) -> Result<()> {
+    // A zero-sized crop fails if FFmpeg decoded a different resolution.
+    // A smaller frame could otherwise pass on the top-left tag alone.
+    let filter = format!(
+        "crop='512*eq(iw,{width})':'32*eq(ih,{height})':0:0,scale=16:1:flags=area,format=gray"
+    );
     let cells = run_decoder(
         path,
         annex_b,
+        // Raw H.264 has no container time base. Keep the validation muxer
+        // from rounding distinct high-rate timestamps to the same tick.
         &[
             "-vf",
-            "crop=512:32:0:0,scale=16:1:flags=area,format=gray",
+            &filter,
+            "-enc_time_base",
+            "1:1000000",
             "-pix_fmt",
             "gray",
             "-f",
             "rawvideo",
         ],
-    )?;
+    )
+    .with_context(|| format!("verify {width}x{height} decoded warmup"))?;
     validate_tags(&cells)
 }
 
@@ -164,6 +174,8 @@ mod tests {
                 "gray",
                 "-s",
                 "16x1",
+                "-framerate",
+                "165",
                 "-i",
                 "pipe:0",
                 "-vf",
@@ -189,7 +201,9 @@ mod tests {
         drop(input);
         let stream = encoder.wait_with_output().unwrap();
         assert!(stream.status.success());
-        decode_tags(Path::new(&exe), &stream.stdout).unwrap();
+        decode_tags(Path::new(&exe), &stream.stdout, 512, 32).unwrap();
+        assert!(decode_tags(Path::new(&exe), &stream.stdout, 2560, 32).is_err());
+        assert!(decode_tags(Path::new(&exe), &stream.stdout, 512, 2160).is_err());
     }
 
     #[test]

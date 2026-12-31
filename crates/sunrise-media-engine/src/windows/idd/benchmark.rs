@@ -2,14 +2,14 @@
 //! buffer. The synchronous driver callback must return its surface at once.
 use super::{shared::Shared, swapchain::draw_tag};
 use crate::{
-    Options, Trial, bitstream,
+    Trial, bitstream,
     metrics::{Frame, allocations, distribution},
     retirement,
-    trials::{SLOTS, Schedule},
+    trials::Schedule,
     verify,
     windows::{
         clock::Clock,
-        direct::{HEIGHT, Timer, WIDTH},
+        direct::Timer,
         gpu::Gpu,
         nvenc::{Encoder, Lane},
     },
@@ -21,6 +21,7 @@ use serde_json::json;
 struct Job<'a> {
     lane: Lane<'a>,
     input: &'a mut Shared,
+    size: (u32, u32),
     id: u32,
     sample: Frame,
 }
@@ -30,7 +31,7 @@ impl Job<'_> {
         self.id = id;
         let start = clock.now();
         self.input.draw_and_acquire(|view| {
-            gpu.draw(view, WIDTH, HEIGHT, id);
+            gpu.draw(view, self.size.0, self.size.1, id);
             if tag {
                 draw_tag(gpu, view, id);
             }
@@ -73,11 +74,7 @@ impl Job<'_> {
 }
 
 pub(crate) fn pipeline_control(trial: Trial) -> Result<()> {
-    let opt = Options::parse(std::iter::empty())?;
-    ensure!(
-        (opt.width, opt.height, opt.fps, opt.mbps) == (WIDTH, HEIGHT, 120, 24),
-        "unexpected encoder settings"
-    );
+    let opt = trial.opt;
     let producer = Gpu::new(true)?;
     let dxgi: IDXGIDevice = producer.device.cast()?;
     let luid = unsafe { dxgi.GetAdapter()?.GetDesc()?.AdapterLuid };
@@ -88,7 +85,7 @@ pub(crate) fn pipeline_control(trial: Trial) -> Result<()> {
     // Declaration order matters on failure. Destroy the session and any
     // pending mappings before dropping shared textures and keyed mutexes.
     let mut inputs = (0..4)
-        .map(|_| Shared::new(&producer, &consumer))
+        .map(|_| Shared::new(&producer, &consumer, opt.width, opt.height))
         .collect::<Result<Vec<_>>>()?;
     let mut encoder = Encoder::shared(&consumer, &opt, asynchronous)?;
     let idle = encoder
@@ -98,22 +95,23 @@ pub(crate) fn pipeline_control(trial: Trial) -> Result<()> {
         .map(|(lane, input)| Job {
             lane,
             input,
+            size: (opt.width, opt.height),
             id: 0,
             sample: Frame::default(),
         })
         .collect();
 
     let warmup = verify::TAGGED_FRAMES;
-    let verify = trial.verify.is_some();
+    let verify = opt.verify.is_some();
     let mut prefix = Vec::new();
-    let mut frames = Vec::with_capacity(SLOTS as usize);
-    let mut occupied = Vec::with_capacity(SLOTS as usize);
+    let mut schedule = Schedule::new(opt.fps);
+    let mut frames = Vec::with_capacity(schedule.slots() as usize);
+    let mut occupied = Vec::with_capacity(schedule.slots() as usize);
     let mut completed = 0;
     let mut output_start = 0;
     let mut output_allocs = 0;
     let mut warmup_overlap = 0;
     let mut previous_release = 0;
-    let mut schedule = Schedule::default();
 
     let (epoch, owner_allocs) = retirement::run(
         idle,
@@ -173,16 +171,19 @@ pub(crate) fn pipeline_control(trial: Trial) -> Result<()> {
     report["ms"]["producer_occupied"] = distribution(occupied, 10_000.);
     report["mode"] = json!(trial.mode);
     report["source"] = json!("d3d11_shared_pipeline");
-    report["width"] = json!(WIDTH);
-    report["height"] = json!(HEIGHT);
+    report["profile"] = json!(trial.profile);
+    report["width"] = json!(opt.width);
+    report["height"] = json!(opt.height);
+    report["target_mbps"] = json!(opt.mbps);
     report["target_fps"] = json!(opt.fps);
     report["depth"] = json!(trial.depth);
     report["gpu_copies_per_frame"] = json!(0);
     report["warmup_overlap"] = json!(warmup_overlap);
     report["producer_allocations"] = json!(owner_allocs);
     report["output_allocations"] = json!(asynchronous.then_some(output_allocs));
-    if let Some(path) = trial.verify {
-        verify::decode_tags(&path, &prefix)?;
+    if let Some(path) = opt.verify {
+        verify::decode_tags(&path, &prefix, opt.width, opt.height)?;
+        report["verified_size"] = json!([opt.width, opt.height]);
         report["verified_frame_tags"] = json!(warmup);
     }
     println!("{report}");

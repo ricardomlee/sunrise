@@ -1,24 +1,40 @@
-//! A fixed number of 120 Hz opportunities, independent of encoder speed.
+//! A fixed number of submission opportunities, independent of encoder speed.
 //! A missed period never turns into a burst of stale frames.
 use crate::{
-    cadence::{HZ, SECOND, WINDOW, over_budget, tick},
+    cadence::{SECOND, WINDOW},
     metrics::{self, Frame, distribution},
 };
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 
-pub const SLOTS: u64 = WINDOW * HZ / SECOND;
-
-#[derive(Default)]
 pub struct Schedule {
+    hz: u64,
     next: u64,
     missed: u64,
     busy: u64,
 }
 
 impl Schedule {
+    pub fn new(fps: u32) -> Self {
+        assert!(fps > 0);
+        Self {
+            hz: u64::from(fps),
+            next: 0,
+            missed: 0,
+            busy: 0,
+        }
+    }
+
+    pub fn slots(&self) -> u64 {
+        WINDOW * self.hz / SECOND
+    }
+
+    fn tick(&self, slot: u64) -> u64 {
+        slot * SECOND / self.hz
+    }
+
     pub fn next(&self) -> Option<u64> {
-        (self.next < SLOTS).then(|| tick(self.next))
+        (self.next < self.slots()).then(|| self.tick(self.next))
     }
 
     // Return the newest due slot, or discard it if both lanes are busy.
@@ -26,12 +42,12 @@ impl Schedule {
         if elapsed < self.next()? {
             return None;
         }
-        // tick(n) rounds down, so floor(elapsed * HZ / SECOND) can be one
+        // tick(n) rounds down, so floor(elapsed * hz / SECOND) can be one
         // period behind exactly on a fractional boundary.
-        let slot = ((elapsed.min(WINDOW) + 1) * HZ - 1) / SECOND;
+        let slot = ((elapsed.min(WINDOW) + 1) * self.hz - 1) / SECOND;
         self.missed += slot - self.next;
         self.next = slot;
-        if slot == SLOTS {
+        if slot == self.slots() {
             return None;
         }
         self.next += 1;
@@ -39,13 +55,14 @@ impl Schedule {
             self.busy += 1;
             None
         } else {
-            Some(tick(slot))
+            Some(self.tick(slot))
         }
     }
 
     pub fn report(&self, frames: &[Frame], epoch: u64, depth: usize) -> Result<Value> {
         ensure!(
-            self.next == SLOTS && self.busy + self.missed + frames.len() as u64 == SLOTS,
+            self.next == self.slots()
+                && self.busy + self.missed + frames.len() as u64 == self.slots(),
             "incomplete pacing window"
         );
         let base = metrics::summary(frames)?;
@@ -69,20 +86,33 @@ impl Schedule {
             .count();
         let ms = |f: fn(&Frame) -> u64| distribution(frames.iter().map(f).collect(), 10_000.);
         let elapsed = WINDOW.max(frames.last().unwrap().released - epoch);
+        let budget = SECOND / self.hz;
+        let late = frames
+            .iter()
+            .filter(|f| f.released - f.source > budget)
+            .count();
+        let late_bits = frames
+            .iter()
+            .filter(|f| f.locked - f.source > budget)
+            .count();
         Ok(json!({
-            "slots": SLOTS, "frames": frames.len(), "bytes":base["bytes"],
+            "slots": self.slots(), "frames": frames.len(), "bytes":base["bytes"],
+            "budget_ms": 1000. / self.hz as f64,
             "window_fps":frames.len() as f64 * SECOND as f64 / elapsed as f64,
             "elapsed_ms":elapsed as f64 / 10_000.,
             "timer_skips": self.missed, "busy_skips": self.busy,
             "overlap_frames": overlap,
-            "service_over_budget": frames.iter().filter(|f|over_budget(f.released-f.acquired)).count(),
-            "deadline_misses": frames.iter().filter(|f|over_budget(f.released-f.source)).count(),
+            "service_over_budget": frames.iter().filter(|f|f.released-f.acquired > budget).count(),
+            "deadline_misses": late,
+            "on_time_frames": frames.len()-late,
+            "on_time_bitstreams": frames.len()-late_bits,
             "ms":{
                 "start_lag":base["ms"]["source_to_acquire"],
                 "producer_to_submit":ms(|f|f.submitted-f.acquired),
                 "submit_to_lock":base["ms"]["submit_to_lock"],
                 "producer_to_bitstream":base["ms"]["acquire_to_bitstream"],
                 "producer_to_return":ms(|f|f.released-f.acquired),
+                "scheduled_to_bitstream":base["ms"]["source_to_bitstream"],
                 "scheduled_to_return":ms(|f|f.released-f.source),
             }
         }))
@@ -97,16 +127,34 @@ mod tests {
     fn only_fixed_offscreen_modes_and_an_absolute_decoder() {
         let parse = |s: &str| crate::Trial::parse(s.split_whitespace().map(String::from));
         for (mode, depth) in [("serial", 1), ("async1", 1), ("async2", 2)] {
-            let t = parse(mode).unwrap();
-            assert_eq!((t.mode, t.depth, t.verify), (mode, depth, None));
+            let t = parse(&format!("pipeline120 {mode}")).unwrap();
+            assert_eq!(
+                (t.profile, t.mode, t.depth, t.opt.verify),
+                ("1080p120", mode, depth, None)
+            );
+            for (profile, width, height, rate, mbps) in [
+                ("1080p120", 1920, 1080, 120, 24),
+                ("1440p165", 2560, 1440, 165, 59),
+                ("4k120", 3840, 2160, 120, 96),
+            ] {
+                let t = parse(&format!("pipeline {profile} {mode}")).unwrap();
+                assert_eq!((t.profile, t.mode, t.depth), (profile, mode, depth));
+                assert_eq!(
+                    (t.opt.width, t.opt.height, t.opt.fps, t.opt.mbps),
+                    (width, height, rate, mbps)
+                );
+            }
         }
         for args in [
             "",
-            "async",
-            "async3",
-            "serial --source dxgi",
-            "async1 --verify-ffmpeg ffmpeg",
-            "async2 --depth 4",
+            "pipeline120 async",
+            "pipeline 4k120 async3",
+            "pipeline 4k120 serial --source dxgi",
+            "pipeline120 async1 --verify-ffmpeg ffmpeg",
+            "pipeline 1440p165 async2 --depth 4",
+            "pipeline 1440p120 serial",
+            "pipeline120 4k120 serial",
+            "pipeline",
         ] {
             assert!(parse(args).is_err());
         }
@@ -114,28 +162,64 @@ mod tests {
 
     #[test]
     fn fractional_boundaries_and_missing_intervals_do_not_replay_work() {
-        let mut s = Schedule::default();
-        for slot in 0..SLOTS {
-            assert_eq!(s.next(), Some(tick(slot)));
-            assert_eq!(s.take(tick(slot), false), Some(tick(slot)));
-            assert!(s.take(tick(slot), false).is_none());
+        for (fps, slots) in [(120, 720), (165, 990)] {
+            let mut s = Schedule::new(fps);
+            assert_eq!(s.slots(), slots);
+            assert_eq!(s.tick(slots), WINDOW);
+            for slot in 0..slots {
+                let due = slot * SECOND / u64::from(fps);
+                assert_eq!(s.next(), Some(due));
+                assert_eq!(s.take(due, false), Some(due));
+                assert!(s.take(due, false).is_none());
+            }
+            assert_eq!((s.next(), s.missed, s.busy), (None, 0, 0));
+            let mut s = Schedule::new(fps);
+            assert_eq!(s.take(s.tick(3), false), Some(s.tick(3)));
+            assert_eq!(s.take(s.tick(4), true), None);
+            assert_eq!(s.take(s.tick(5) - 1, false), None);
+            assert_eq!(s.take(u64::MAX, false), None);
+            assert_eq!((s.next(), s.missed, s.busy), (None, slots - 2, 1));
         }
-        assert_eq!((s.next(), s.missed, s.busy), (None, 0, 0));
-        let mut s = Schedule::default();
-        assert_eq!(s.take(tick(3), false), Some(tick(3)));
-        assert_eq!(s.take(tick(4), true), None);
-        assert_eq!(s.take(tick(5) - 1, false), None);
-        assert_eq!(s.take(u64::MAX, false), None);
-        assert_eq!((s.next(), s.missed, s.busy), (None, SLOTS - 2, 1));
+    }
+
+    #[test]
+    fn qhd_uses_the_165_hz_deadline_and_keeps_skips_out_of_the_success_count() {
+        let mut s = Schedule::new(165);
+        let epoch = 1_000_000;
+        let mut frames = Vec::new();
+        for i in 1..990 {
+            let Some(t) = s.take(s.tick(i), i == 2) else {
+                continue;
+            };
+            let source = epoch + t;
+            let late = u64::from(i == 3);
+            frames.push(Frame {
+                source,
+                acquired: source,
+                ready: source,
+                submitted: source + 100,
+                locked: source + 60_600,
+                released: source + 60_606 + late,
+                bytes: 1,
+                hw_status: 0,
+            });
+        }
+        let r = s.report(&frames, epoch, 2).unwrap();
+        assert_eq!(r["timer_skips"], 1);
+        assert_eq!(r["busy_skips"], 1);
+        assert_eq!(r["frames"], 988);
+        assert_eq!(r["deadline_misses"], 1);
+        assert_eq!(r["on_time_frames"], 987);
+        assert_eq!(r["on_time_bitstreams"], 988);
     }
 
     #[test]
     fn drain_counts_final_frame_and_separates_waiting_from_work() {
-        let mut s = Schedule::default();
+        let mut s = Schedule::new(120);
         let epoch = 1_000_000;
         let mut frames = Vec::new();
-        for i in 0..SLOTS {
-            let source = epoch + s.take(tick(i), false).unwrap();
+        for i in 0..s.slots() {
+            let source = epoch + s.take(s.tick(i), false).unwrap();
             let t = source + 1_000;
             frames.push(Frame {
                 source,

@@ -201,7 +201,7 @@ pub(crate) fn worker_control(origin: Origin, decoder: Option<&Path>) -> Result<(
         }
         Origin::Shared => {
             for _ in 0..3 {
-                shared.push(Shared::new(&producer, &gpu)?);
+                shared.push(Shared::new(&producer, &gpu, WIDTH, HEIGHT)?);
             }
         }
         _ => bail!("invalid worker control"),
@@ -301,7 +301,7 @@ pub(crate) fn worker_control(origin: Origin, decoder: Option<&Path>) -> Result<(
     report["ms"]["producer_to_return"] = distribution(roundtrip, 10_000.);
     report["rejections_checked"] = json!(["protected_flag", "foreign_device", "wrong_size"]);
     if let Some(path) = decoder {
-        verify::decode_tags(path, &cb.warmup()?)?;
+        verify::decode_tags(path, &cb.warmup()?, WIDTH, HEIGHT)?;
         report["verified_frame_tags"] = json!(warmup);
     }
     println!("{report}");
