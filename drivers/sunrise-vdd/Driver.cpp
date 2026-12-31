@@ -1,7 +1,11 @@
 // WDK-only glue. No video leaves this process. A single private monitor is
 // attached for the lifetime of this test device. Encoding requires an IOCTL.
 #define NOMINMAX
+// Use the WDK's NTSTATUS definitions exactly once.
+#define WIN32_NO_STATUS
 #include <windows.h>
+#undef WIN32_NO_STATUS
+#include <ntstatus.h>
 #include <bugcodes.h>
 #include <wudfwdm.h>
 #include <wdf.h>

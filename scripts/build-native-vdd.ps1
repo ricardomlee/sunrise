@@ -1,7 +1,7 @@
 # Run in a VS x64 Developer PowerShell with Windows SDK 10.0.26100.
 # Build only. No system-wide WDK, device setup, certificate or boot changes.
 [CmdletBinding()]
-param([string]$WdkPackage, [switch]$RestoreWdk)
+param([string]$WdkPackage, [switch]$RestoreWdk, [switch]$VerifyInf)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
@@ -37,6 +37,12 @@ $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $WdkPac
 try {
     foreach ($entry in $archive.Entries) {
         $name = $entry.FullName
+        if ($VerifyInf -and ($name.Replace('//','/') -eq "c/tools/$kit/x64/infverif.exe" -or
+                             $name -eq "c/build/$kit/bin/x64/infverif.dll")) {
+            [IO.Directory]::CreateDirectory($tmp) | Out-Null
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry,(Join-Path $tmp $entry.Name))
+            continue
+        }
         $selected = $false
         foreach ($prefix in $folders) {
             if ($name.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) { $selected = $true }
@@ -74,6 +80,12 @@ try {
     if ($LASTEXITCODE) { throw 'UMDF link failed' }
     $exports = dumpbin.exe /nologo /exports $dll
     if ($LASTEXITCODE -or -not ($exports -match '\bFxDriverEntryUm\b')) {throw 'Missing UMDF entry point'}
+    if ($VerifyInf) {
+        Copy-Item -LiteralPath "$src\SunriseVdd.inf" -Destination $tmp
+        & "$tmp\infverif.exe" /w "$tmp\SunriseVdd.inf"
+        if ($LASTEXITCODE) { throw 'InfVerif /w failed' }
+        Write-Output 'InfVerif /w passed'
+    }
     Copy-Item -LiteralPath $dll -Destination $out -Force
     Copy-Item -LiteralPath "$src\SunriseVdd.inf" -Destination $out -Force
     Write-Output "Unsigned x64 UMDF build passed. FxDriverEntryUm present. DLL bytes $((Get-Item -LiteralPath $dll).Length)"

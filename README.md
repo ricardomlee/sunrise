@@ -19,6 +19,8 @@ or [capture an existing virtual display](docs/web.md#viewing-an-existing-parsec-
 
 [Measure GPU capture and H.264 encoding](docs/media-engine.md) in isolation on Windows.
 The benchmark runs without a browser, a GameStream client or a listening socket.
+The [native VDD experiment](docs/native-vdd.md) covers the 1080p120 off-screen
+control and an unsigned Windows indirect display driver build.
 
 ## Agent Quickstart
 
