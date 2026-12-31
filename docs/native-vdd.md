@@ -11,7 +11,7 @@ experiments leave the Web host and its Parsec display manager unchanged.
 | `swapchain120` | Three unattached DXGI composition chains on the worker's device | Borrowed back buffers, the driver-facing Rust ABI, release on reuse and optional decoded frame order |
 | `shared120` | A second D3D11 device on the worker's GPU | Direct registration of reopened shared textures, including keyed mutex handoff |
 | `copy120` | Same DXGI producer as `swapchain120`, with one explicit GPU copy | Whether a private texture on the worker device works when a back buffer fails registration |
-| `pipeline` | Four keyed shared textures on two D3D11 devices | Producer occupancy, deadlines and encode latency at 1080p120, 1440p165 or 4K120 |
+| `pipeline` | Four keyed shared textures on two D3D11 devices | Producer occupancy, deadlines and encode latency up to 1440p240 and 4K144, with optional GPU contention |
 | `iddcx120` | A dedicated Sunrise IddCx output on a supported NVIDIA render adapter | Delivery cadence and acquisition-to-encode times for actual indirect-display frames |
 
 ## Run the off-screen control
@@ -116,7 +116,9 @@ mode and the driver descriptor unchanged.
 | --- | --- | ---: | ---: | ---: | ---: |
 | `1080p120` | 1920×1080 | 120 fps | 24 Mbit/s | 8.333 ms | 720 |
 | `1440p165` | 2560×1440 | 165 fps | 59 Mbit/s | 6.061 ms | 990 |
+| `1440p240` | 2560×1440 | 240 fps | 85 Mbit/s | 4.167 ms | 1440 |
 | `4k120` | 3840×2160 | 120 fps | 96 Mbit/s | 8.333 ms | 720 |
+| `4k144` | 3840×2160 | 144 fps | 115 Mbit/s | 6.944 ms | 864 |
 
 Target bitrate scales with pixels per second, rounded to the nearest
 Mbit/s. Actual encoded bytes depend on the moving pattern. The original
@@ -172,6 +174,49 @@ or the actual time through the last release, whichever is longer.
 * `overlap_frames` counts measured frames started before their predecessor
   released its input. `warmup_overlap` reports the same for the burst.
   A shorter producer iteration alone does not imply lower video latency.
+
+### Measure competing GPU work
+
+Use matched pairs on an otherwise idle machine. Run both with the same
+profile, mode and sampling flags. Reverse pair order on alternate trials.
+This example uses the two-frame limit. Repeat with `serial` and `async1` to
+separate the effect of the output thread from that of the extra credit.
+
+```powershell
+foreach ($preset in '1440p240', '4k144') {
+    & $bench pipeline $preset async2 --sample-gpu --verify-ffmpeg $ffmpeg
+    if ($LASTEXITCODE) { throw "Baseline failed for $preset" }
+    & $bench pipeline $preset async2 --sample-gpu --gpu-load compute --verify-ffmpeg $ffmpeg
+    if ($LASTEXITCODE) { throw "Compute trial failed for $preset" }
+}
+```
+
+`--gpu-load compute` adds a third D3D11 device on the producer's adapter
+after the 96 warmup frames. It runs a fixed arithmetic shader on a private
+512×512 texture, independently of the video source. A D3D11 fence limits
+the queue to two dispatches. A one-second fence timeout or a missing
+second of progress fails the trial. The worker exits after drain or at
+the seven-second cutoff, even if the video thread stalls. Compare the
+six CPU-observed fence counts in `background.dispatches_by_second` and
+their sum in `background.dispatches`. These counts show progress only.
+The workload does not emulate the rendering or bandwidth demands of a
+specific game. The FFmpeg check still covers only the unloaded warmup.
+
+`--sample-gpu` runs a separate read-only NVML sampler on hosts with one
+NVML device. Both monitored trials allow 250 ms for startup. Ten reads
+are scheduled 500 ms apart from 1.25 through 5.75 seconds inside the
+timed window. `background.nvml` holds GPU and video encoder activity
+samples and their arithmetic means (`gpu_pct` and `encoder_pct`). The
+counters cover the entire device. Underlying sampling windows may overlap.
+Unavailable counters have no mean. A missing NVML library or ambiguous
+device count leaves `available` false, without invalidating frame timing.
+
+Compare `ms.start_lag`, `draw_and_handoff`, `register_map_submit` and
+`submit_to_lock` to locate queueing. They measure elapsed host time and
+include waits. Percentiles from different stages do not add up to the
+end-to-end percentile. `completion_gap` measures the time between
+successive input releases. Count skipped submissions in the denominator
+when calculating the fraction of on-time bitstreams, even at full FPS.
 
 ## Build the unsigned lab driver
 
@@ -274,4 +319,6 @@ GPU draw can still be executing at hand-off.
 * [DXGI back-buffer lifetime](https://learn.microsoft.com/windows/win32/api/dxgi/nf-dxgi-idxgiswapchain-resizebuffers)
 * [Shared DXGI resources](https://learn.microsoft.com/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgiresource1-createsharedhandle)
 * [Keyed mutex acquisition results](https://learn.microsoft.com/windows/win32/api/dxgi/nf-dxgi-idxgikeyedmutex-acquiresync)
+* [D3D11 completion events](https://learn.microsoft.com/windows/win32/api/d3d11_3/nf-d3d11_3-id3d11fence-seteventoncompletion)
+* [NVML device counters](https://docs.nvidia.com/deploy/nvml-api/620/api/group__nvmlDeviceQueries.html)
 * [NVIDIA external input resources](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/index.html)

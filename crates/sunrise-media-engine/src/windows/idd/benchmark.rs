@@ -1,5 +1,8 @@
 //! Timed A/B on a ring owned by the benchmark, never on a borrowed IddCx
 //! buffer. The synchronous driver callback must return its surface at once.
+mod load;
+mod telemetry;
+
 use super::{shared::Shared, swapchain::draw_tag};
 use crate::{
     Trial, bitstream,
@@ -113,7 +116,7 @@ pub(crate) fn pipeline_control(trial: Trial) -> Result<()> {
     let mut warmup_overlap = 0;
     let mut previous_release = 0;
 
-    let (epoch, owner_allocs) = retirement::run(
+    let (epoch, owner_allocs, background) = retirement::run(
         idle,
         trial.depth,
         asynchronous,
@@ -144,22 +147,23 @@ pub(crate) fn pipeline_control(trial: Trial) -> Result<()> {
                 ring.submit(|job| job.submit(&producer, &clock, id, 0, verify))?;
             }
             ring.drain()?;
-            let epoch = clock.now() + 20_000;
-            let mut id = warmup;
-            let before = allocations();
-            while let Some(next) = schedule.next() {
-                timer.wait_until(&clock, epoch + next)?;
-                let busy = !ring.available()?;
-                let start = clock.now();
-                let Some(tick) = schedule.take(start - epoch, busy) else {
-                    continue;
-                };
-                ring.submit(|job| job.submit(&producer, &clock, id, epoch + tick, false))?;
-                occupied.push(clock.now() - start);
-                id += 1;
-            }
-            ring.drain()?;
-            Ok((epoch, allocations() - before))
+            load::measure(luid, &clock, trial.compute, trial.sample_gpu, |epoch| {
+                let mut id = warmup;
+                let before = allocations();
+                while let Some(next) = schedule.next() {
+                    timer.wait_until(&clock, epoch + next)?;
+                    let busy = !ring.available()?;
+                    let start = clock.now();
+                    let Some(tick) = schedule.take(start - epoch, busy) else {
+                        continue;
+                    };
+                    ring.submit(|job| job.submit(&producer, &clock, id, epoch + tick, false))?;
+                    occupied.push(clock.now() - start);
+                    id += 1;
+                }
+                ring.drain()?;
+                Ok(allocations() - before)
+            })
         },
     )?;
     ensure!(
@@ -168,6 +172,7 @@ pub(crate) fn pipeline_control(trial: Trial) -> Result<()> {
     );
     encoder.finish()?;
     let mut report = schedule.report(&frames, epoch, trial.depth)?;
+    report["background"] = background;
     report["ms"]["producer_occupied"] = distribution(occupied, 10_000.);
     report["mode"] = json!(trial.mode);
     report["source"] = json!("d3d11_shared_pipeline");

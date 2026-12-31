@@ -7,6 +7,30 @@ use crate::{
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 
+// A completion is counted when observed on the CPU, not when queued. Reject
+// a "loaded" measurement if any whole second had no fence progress.
+#[derive(Default)]
+pub struct Progress([u64; (WINDOW / SECOND) as usize]);
+
+impl Progress {
+    pub fn observe(&mut self, epoch: u64, now: u64) {
+        if let Some(delta) = now.checked_sub(epoch).filter(|dt| *dt < WINDOW) {
+            self.0[(delta / SECOND) as usize] += 1;
+        }
+    }
+
+    pub fn report(&self) -> Result<Value> {
+        ensure!(
+            !self.0.contains(&0),
+            "compute load missing in sample window"
+        );
+        Ok(json!({
+            "dispatches":self.0.iter().sum::<u64>(),
+            "dispatches_by_second":self.0,
+        }))
+    }
+}
+
 pub struct Schedule {
     hz: u64,
     next: u64,
@@ -108,6 +132,9 @@ impl Schedule {
             "on_time_bitstreams": frames.len()-late_bits,
             "ms":{
                 "start_lag":base["ms"]["source_to_acquire"],
+                "draw_and_handoff":base["ms"]["draw_or_copy_enqueue"],
+                "register_map_submit":base["ms"]["register_map_submit"],
+                "completion_gap":base["ms"]["completion_gap"],
                 "producer_to_submit":ms(|f|f.submitted-f.acquired),
                 "submit_to_lock":base["ms"]["submit_to_lock"],
                 "producer_to_bitstream":base["ms"]["acquire_to_bitstream"],
@@ -124,6 +151,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compute_progress_must_cover_the_exact_measurement_window() {
+        let epoch = 2 * SECOND;
+        let mut p = Progress::default();
+        p.observe(epoch, epoch - 1);
+        p.observe(epoch, epoch + WINDOW);
+        for i in 1..6 {
+            p.observe(epoch, epoch + i * SECOND);
+        }
+        assert!(p.report().is_err());
+        p.observe(epoch, epoch);
+        p.observe(epoch, epoch + WINDOW - 1);
+        let r = p.report().unwrap();
+        assert_eq!(r["dispatches"], 7);
+        assert_eq!(r["dispatches_by_second"], json!([1, 1, 1, 1, 1, 2]));
+    }
+
+    #[test]
     fn only_fixed_offscreen_modes_and_an_absolute_decoder() {
         let parse = |s: &str| crate::Trial::parse(s.split_whitespace().map(String::from));
         for (mode, depth) in [("serial", 1), ("async1", 1), ("async2", 2)] {
@@ -135,9 +179,21 @@ mod tests {
             for (profile, width, height, rate, mbps) in [
                 ("1080p120", 1920, 1080, 120, 24),
                 ("1440p165", 2560, 1440, 165, 59),
+                ("1440p240", 2560, 1440, 240, 85),
                 ("4k120", 3840, 2160, 120, 96),
+                ("4k144", 3840, 2160, 144, 115),
             ] {
                 let t = parse(&format!("pipeline {profile} {mode}")).unwrap();
+                assert!(!t.compute && !t.sample_gpu);
+                let loaded = parse(&format!(
+                    "pipeline {profile} {mode} --sample-gpu --gpu-load compute"
+                ))
+                .unwrap();
+                assert!(loaded.compute && loaded.sample_gpu);
+                assert_eq!(
+                    (loaded.profile, loaded.mode, loaded.depth),
+                    (profile, mode, depth)
+                );
                 assert_eq!((t.profile, t.mode, t.depth), (profile, mode, depth));
                 assert_eq!(
                     (t.opt.width, t.opt.height, t.opt.fps, t.opt.mbps),
@@ -154,6 +210,11 @@ mod tests {
             "pipeline 1440p165 async2 --depth 4",
             "pipeline 1440p120 serial",
             "pipeline120 4k120 serial",
+            "pipeline120 async2 --gpu-load compute",
+            "pipeline 4k144 async2 --gpu-load",
+            "pipeline 4k144 async2 --gpu-load unknown",
+            "pipeline 4k144 async2 --gpu-load compute --gpu-load compute",
+            "pipeline 1440p240 async2 --sample-gpu --sample-gpu",
             "pipeline",
         ] {
             assert!(parse(args).is_err());
@@ -162,7 +223,7 @@ mod tests {
 
     #[test]
     fn fractional_boundaries_and_missing_intervals_do_not_replay_work() {
-        for (fps, slots) in [(120, 720), (165, 990)] {
+        for (fps, slots) in [(120, 720), (165, 990), (240, 1440), (144, 864)] {
             let mut s = Schedule::new(fps);
             assert_eq!(s.slots(), slots);
             assert_eq!(s.tick(slots), WINDOW);
@@ -179,6 +240,37 @@ mod tests {
             assert_eq!(s.take(s.tick(5) - 1, false), None);
             assert_eq!(s.take(u64::MAX, false), None);
             assert_eq!((s.next(), s.missed, s.busy), (None, slots - 2, 1));
+        }
+    }
+
+    #[test]
+    fn full_throughput_need_not_meet_the_240_or_144_hz_deadline() {
+        for fps in [240, 144] {
+            let mut s = Schedule::new(fps);
+            let epoch = 1_000_000;
+            let budget = SECOND / u64::from(fps);
+            let mut frames = Vec::new();
+            for i in 0..s.slots() {
+                let source = epoch + s.take(s.tick(i), false).unwrap();
+                let acquired = source + 1500;
+                let locked = source + budget + u64::from(i % 2 == 0);
+                frames.push(Frame {
+                    source,
+                    acquired,
+                    ready: acquired + 100,
+                    submitted: acquired + 800,
+                    locked,
+                    released: locked + 1,
+                    bytes: 1,
+                    hw_status: 0,
+                });
+            }
+            let r = s.report(&frames, epoch, 2).unwrap();
+            assert_eq!(r["frames"], s.slots());
+            assert_eq!(r["on_time_bitstreams"], s.slots() / 2);
+            assert_eq!(r["on_time_frames"], 0);
+            assert_eq!(r["ms"]["draw_and_handoff"]["p50"], 0.01);
+            assert_eq!(r["ms"]["register_map_submit"]["p50"], 0.07);
         }
     }
 

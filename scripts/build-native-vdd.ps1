@@ -75,7 +75,7 @@ try {
     if ($LASTEXITCODE) { throw 'WDK callback compilation failed' }
     $libs = @("$c\Lib\wdf\umdf\x64\2.33\WdfDriverStubUm.lib","$c\Lib\$kit\um\x64\iddcx\1.2\IddCxStub.lib",
               'ntdll.lib','kernel32.lib','userenv.lib','ws2_32.lib','dbghelp.lib','advapi32.lib','ole32.lib',
-              'user32.lib','gdi32.lib','d3d11.lib','dxgi.lib','cfgmgr32.lib','runtimeobject.lib','powrprof.lib','dwmapi.lib')
+              'user32.lib','gdi32.lib','d3d11.lib','d3dcompiler.lib','dxgi.lib','cfgmgr32.lib','runtimeobject.lib','powrprof.lib','dwmapi.lib')
     link.exe /NOLOGO /DLL /MACHINE:X64 /SUBSYSTEM:WINDOWS /INCLUDE:FxDriverEntryUm /OPT:REF /OPT:ICF /GUARD:CF /DYNAMICBASE /NXCOMPAT "/OUT:$dll" $obj $rust @libs
     if ($LASTEXITCODE) { throw 'UMDF link failed' }
     $exports = dumpbin.exe /nologo /exports $dll

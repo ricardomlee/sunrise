@@ -17,7 +17,7 @@ nvidia-video-codec-sdk = { version = "=0.4.0", features = ["ci-check"] }
 libloading = "0.8"
 windows = { version = "0.62", features = [
   "Foundation", "Graphics_Capture", "Graphics_DirectX_Direct3D11",
-  "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11",
+  "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11",
   "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Display",
   "Win32_Storage_FileSystem", "Win32_System_IO",
   "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security",
