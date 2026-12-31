@@ -50,12 +50,14 @@
         const offered = negotiated(pc.currentLocalDescription.sdp);
         const hint = receiver.jitterBufferTarget ?? null;
         const a = await read();
+        const rendering = window.beginRender?.(summary);
         const spans = {all: [], total: [], to_submit: [], decode: [], other: [], display: [], gap: []};
         const excluded = {missing: 0, ordering: 0, processing: 0};
         let last, presented, skipped = 0, callbacks = 0, id;
         function frame(_, m) {
             id = video.requestVideoFrameCallback(frame);
             callbacks++;
+            rendering?.match(m);
             const t = m.expectedDisplayTime;
             if (finite(presented) && m.presentedFrames > presented + 1)
                 skipped += m.presentedFrames - presented - 1;
@@ -96,7 +98,7 @@
             return {offered, negotiated: hasExt, receiver_target_ms: hint,
                 callbacks, skipped_callbacks: skipped, incomplete: callbacks - spans.total.length, excluded,
                 ms: Object.fromEntries(Object.entries(spans).map(([k, v]) => [k, summary(v)])),
-                inbound: counters(a, b)};
+                inbound: counters(a, b), ...(rendering ? {render: await rendering.finish()} : {})};
         };
     };
     window.endRtcSample = () => finish();

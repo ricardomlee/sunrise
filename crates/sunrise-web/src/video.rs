@@ -20,6 +20,7 @@ static CAPTURE: Semaphore = Semaphore::const_new(1);
 #[derive(Debug, Clone, Copy)]
 pub enum Source {
     File,
+    BenchReplay,
     #[cfg(all(windows, feature = "native-nvenc"))]
     Desktop,
     #[cfg(all(windows, feature = "native-nvenc"))]
@@ -64,7 +65,6 @@ impl Quality {
         matches!(self, Self::Game60 | Self::Game120)
     }
 
-    #[cfg(any(test, all(windows, feature = "capture-windows")))]
     fn settings(self) -> Option<(u32, u32)> {
         Some(match self {
             Self::Host => return None,
@@ -177,9 +177,22 @@ fn desktop_label() -> &'static str {
 }
 
 impl Source {
+    pub fn is_file(self) -> bool {
+        matches!(self, Self::File | Self::BenchReplay)
+    }
+
+    fn replay_interval(self, quality: Quality) -> Result<Duration> {
+        let fps = match self {
+            Self::File => 30,
+            Self::BenchReplay if quality.game() => quality.settings().context("game rate")?.0,
+            _ => anyhow::bail!("expected a replay rate"),
+        };
+        Ok(Duration::from_secs_f64(1.0 / f64::from(fps)))
+    }
+
     pub fn disconnected(self) -> bool {
         #[cfg(all(windows, feature = "capture-windows"))]
-        if !matches!(self, Self::File) {
+        if !self.is_file() {
             #[cfg(feature = "native-nvenc")]
             if matches!(self, Self::Benchmark { window: false }) {
                 return false;
@@ -202,6 +215,15 @@ impl Source {
     }
 
     pub fn configured(mode: super::Mode) -> Result<Self> {
+        if mode == super::Mode::BenchReplay {
+            ensure!(
+                env::var_os("SUNRISE_VIDEO_SOURCE").is_none(),
+                "do not combine a replay test with a capture source"
+            );
+            let path = env::var("SUNRISE_H264_PATH").context("missing replay file")?;
+            check_file(Path::new(&path))?;
+            return Ok(Self::BenchReplay);
+        }
         if mode.benchmark() {
             #[cfg(all(windows, feature = "native-nvenc"))]
             {
@@ -258,7 +280,7 @@ impl Source {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::File => "replay",
+            Self::File | Self::BenchReplay => "replay",
             #[cfg(all(windows, feature = "native-nvenc"))]
             Self::Desktop => desktop_label(),
             #[cfg(all(windows, feature = "native-nvenc"))]
@@ -295,11 +317,11 @@ impl Source {
                 Self::Desktop if session::rdp() => return crate::game::open(q, None),
                 Self::Desktop => return crate::game::desktop(q),
                 Self::Benchmark { window } => return crate::game::benchmark(q, window),
-                Self::File | Self::Managed => {}
+                Self::File | Self::BenchReplay | Self::Managed => {}
             }
         }
         match self {
-            Self::File => {
+            Self::File | Self::BenchReplay => {
                 let source = media::AnnexBVideoSource::from_env();
                 ensure!(
                     source.description().starts_with("Annex B"),
@@ -410,7 +432,7 @@ fn capture(
     ensure!(!source.disconnected(), "Windows session disconnected");
     let mut camera = match source.open(stream.quality) {
         Ok(video) => video,
-        Err(e) if !matches!(source, Source::File) && !tx.is_closed() => {
+        Err(e) if !source.is_file() && !tx.is_closed() => {
             tracing::warn!("capture startup failed, retrying once: {e:#}");
             thread::sleep(Duration::from_millis(300));
             if tx.is_closed() {
@@ -438,8 +460,8 @@ fn capture(
         );
     }
     tracing::info!(source = camera.description(), quality=?stream.quality, "capture opened");
-    let interval = if matches!(source, Source::File) {
-        Duration::from_secs_f64(1.0 / 30.0)
+    let interval = if source.is_file() {
+        source.replay_interval(stream.quality)?
     } else {
         camera.frame_interval().max(Duration::from_millis(4))
     };
@@ -474,7 +496,7 @@ fn capture(
         let frame = camera.next_frame()?;
         let ready = Instant::now();
         let mut timing = camera.timing();
-        if matches!(source, Source::File) {
+        if source.is_file() {
             timing.backend = "file";
             timing.sampled = Some(begin);
         } else if timing.backend.is_empty() {
@@ -582,6 +604,18 @@ mod tests {
     #[test]
     fn replay_is_independent_of_the_desktop() {
         assert!(!Source::File.disconnected());
+        assert!(!Source::BenchReplay.disconnected());
+        for (q, rate) in [(Quality::Game60, 60.), (Quality::Game120, 120.)] {
+            assert_eq!(
+                Source::File.replay_interval(q).unwrap(),
+                Duration::from_secs_f64(1. / 30.)
+            );
+            assert_eq!(
+                Source::BenchReplay.replay_interval(q).unwrap(),
+                Duration::from_secs_f64(1. / rate)
+            );
+        }
+        assert!(Source::BenchReplay.replay_interval(Quality::Host).is_err());
     }
     #[test]
     fn no_placeholder_or_partial_file() {

@@ -99,6 +99,7 @@ enum Mode {
     Normal,
     BenchGpu,
     BenchWindow,
+    BenchReplay,
     Parsec,
     CheckParsec,
     ProbeParsec,
@@ -109,7 +110,7 @@ enum Mode {
 
 impl Mode {
     fn benchmark(self) -> bool {
-        matches!(self, Self::BenchGpu | Self::BenchWindow)
+        matches!(self, Self::BenchGpu | Self::BenchWindow | Self::BenchReplay)
     }
 
     fn diagnostic(self) -> bool {
@@ -140,6 +141,7 @@ impl Options {
                 "--rtc-immediate" => opts.rtc_immediate = true,
                 "--bench-gpu"
                 | "--bench-window"
+                | "--bench-replay"
                 | "--parsec"
                 | "--check-parsec"
                 | "--probe-parsec"
@@ -150,6 +152,7 @@ impl Options {
                     opts.mode = match arg.as_str() {
                         "--bench-gpu" => Mode::BenchGpu,
                         "--bench-window" => Mode::BenchWindow,
+                        "--bench-replay" => Mode::BenchReplay,
                         "--parsec" => Mode::Parsec,
                         "--probe-parsec" => Mode::ProbeParsec,
                         "--manage-parsec" => Mode::ManageParsec,
@@ -159,7 +162,7 @@ impl Options {
                     };
                 }
                 _ => anyhow::bail!(
-                    "usage: sunrise-web [--rtc-immediate] [--tailscale] [--audio] [--allow-input] [--parsec | --manage-parsec] | --check-parsec | --probe-parsec | --check-managed-parsec | --probe-managed-parsec | --bench-gpu | --bench-window"
+                    "usage: sunrise-web [--rtc-immediate] [--tailscale] [--audio] [--allow-input] [--parsec | --manage-parsec] | --check-parsec | --probe-parsec | --check-managed-parsec | --probe-managed-parsec | --bench-gpu | --bench-window | --bench-replay"
                 ),
             }
         }
@@ -208,7 +211,7 @@ async fn main() -> Result<()> {
         None
     };
     ensure!(
-        !matches!(source, video::Source::File) || !(options.input || options.audio),
+        !source.is_file() || !(options.input || options.audio),
         "file replay cannot access input or system audio"
     );
     let listener = if options.mode.benchmark() {
@@ -392,7 +395,7 @@ impl Host {
         )
         .ok_or(StatusCode::BAD_REQUEST)?;
         #[cfg(all(windows, not(feature = "native-nvenc")))]
-        if quality.game() && !matches!(self.source, video::Source::File) {
+        if quality.game() && !self.source.is_file() {
             return Err(StatusCode::NOT_IMPLEMENTED);
         }
         if self.options.mode.benchmark() && !quality.game() {
@@ -508,7 +511,7 @@ mod tests {
     }
     #[test]
     fn benchmarks_cannot_share_a_session_or_grant_access() {
-        for flag in ["--bench-gpu", "--bench-window"] {
+        for flag in ["--bench-gpu", "--bench-window", "--bench-replay"] {
             let mode = Options::parse([flag.into()].into_iter()).unwrap().mode;
             assert!(mode.benchmark() && !mode.diagnostic());
             let opts = Options::parse([flag.into(), "--rtc-immediate".into()].into_iter()).unwrap();
@@ -522,13 +525,16 @@ mod tests {
                 "--manage-parsec",
                 "--bench-window",
                 "--bench-gpu",
+                "--bench-replay",
             ] {
                 for flags in [[flag, other], [other, flag]] {
                     assert!(Options::parse(flags.into_iter().map(String::from)).is_err());
                 }
             }
             #[cfg(not(all(windows, feature = "native-nvenc")))]
-            assert!(video::Source::configured(mode).is_err());
+            if mode != Mode::BenchReplay {
+                assert!(video::Source::configured(mode).is_err());
+            }
         }
     }
     #[test]

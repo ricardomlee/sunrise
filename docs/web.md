@@ -264,6 +264,49 @@ matched probes. In that case no probe round trip is available.
 See [video callback metadata](https://developer.mozilla.org/en-US/docs/Web/API/HTMLVideoElement/requestVideoFrameCallback)
 and [inbound WebRTC statistics](https://www.w3.org/TR/webrtc-stats/).
 
+#### Comparing native video and canvas
+
+Use an isolated headless Chromium browser and FFmpeg with libx264. These
+commands generate numbered 1080p test patterns, with no external media.
+
+```powershell
+foreach ($fps in 60, 120) {
+    foreach ($mode in 'video', 'pair', 'swap') {
+        python scripts/web-latency.py $hostExe --chrome $browser --ffmpeg $ffmpeg --fps $fps --seconds 12 --rtc-render $mode
+        if ($LASTEXITCODE) { throw 'Render comparison failed' }
+    }
+}
+```
+
+The script uses `--bench-replay --rtc-immediate` on ephemeral loopback
+ports. This mode requires an inspected Annex B file, refuses desktop
+capture, audio, input and Tailscale, and paces the same 256 pictures at
+the selected game rate. Normal file replay remains at 30 fps. On a
+CPU-limited machine, add `--render-height 360` to every command.
+
+- `video` measures the native element alone. Compare `rtc.render.decoded_fps`,
+  `raf_fps` and `rtc.ms.all` across rates. A 120 fps source does not establish
+  a 120 Hz display. Use the measured rates to assess overload.
+- `pair` adds a MediaStreamTrackProcessor on a clone of the same received
+  track. It draws decoded frames immediately on a 2D canvas with a one-frame
+  queue. `swap` exchanges the left and right sides. These modes sample the
+  composite of just the isolated test tab in memory via Chromium's
+  [screencast API](https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast).
+  Each side has a frame number and an inverted check row. No samples
+  are saved. The script rejects a run with fewer than 60 valid pairs or
+  less than 90% valid markers.
+- `rtc.render.composite` counts newer, tied and older canvas pictures.
+  Positive `mean_frames` favors canvas. Deltas wrap at 256 and exclude
+  jumps over 12 pictures. These are **relative frame indices** in sampled
+  composites. Sampling adds load, and consecutive samples can repeat.
+  Do not multiply by a nominal frame period to claim a display latency.
+- `start_minus_submit_ms` compares draw start with native submission for
+  frames matched by [RTP timestamp](https://developer.mozilla.org/en-US/docs/Web/API/VideoFrame/metadata).
+  `draw_ms` measures synchronous API duration. Neither measures scanout.
+  A browser can omit RTP metadata or ignore the desynchronized hint.
+
+Run `python scripts/test_rtc_render.py` for marker and rollover checks.
+
 #### Route sampling
 
 With `--tailscale`, a visible panel samples local `tailscale status --json` at

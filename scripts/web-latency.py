@@ -68,7 +68,7 @@ def host_link(process, counts):
     return item
 
 
-def trial(browser, link, source, fps, route, seconds, playout):
+def trial(browser, link, source, fps, route, seconds, playout, render=None, ffmpeg=None):
     # The normal signed-in browser is never used. Record only numeric probe
     # ids and counters, never credentials, video payloads or input events.
     page = browser.new_page(viewport={"width": 1920, "height": 1080})
@@ -103,6 +103,8 @@ def trial(browser, link, source, fps, route, seconds, playout):
     try:
         if playout:
             page.add_init_script(path=Path(__file__).with_name("rtc-playout.js"))
+        if render:
+            page.add_init_script(path=Path(__file__).with_name("rtc-render.js"))
         page.goto(origin)
         page.locator("#settings").click()
         page.locator("#quality").select_option(f"game{fps}")
@@ -155,6 +157,17 @@ def trial(browser, link, source, fps, route, seconds, playout):
         if not page.evaluate(check):
             raise RuntimeError("static output")
         page.wait_for_timeout(900)
+        composite = None
+        if render:
+            if source != "replay" or route != "WebRTC" or playout != "immediate":
+                raise RuntimeError("expected isolated WebRTC replay")
+            stage = "prepare synthetic comparison"
+            page.set_viewport_size({"width": 1280, "height": 360})
+            page.evaluate("mode => prepareRender(mode)", render)
+            page.wait_for_timeout(1200)
+            if render != "video":
+                from rtc_render import Composite
+                composite = Composite(page)
         page.evaluate("""() => {
           window.plays = [];
           const el = document.querySelector("#perf-play");
@@ -169,7 +182,11 @@ def trial(browser, link, source, fps, route, seconds, playout):
         stage = "measure"
         page.wait_for_timeout(seconds * 1000)
         recording = False
+        if composite:
+            composite.stop()
         rtc = page.evaluate("endRtcSample()") if playout else None
+        if render:
+            page.set_viewport_size({"width": 1920, "height": 1080})
         plays = page.evaluate("plays.slice()")
         page.wait_for_timeout(1800)
         rows = [row for key, row in page.evaluate("Array.from(samples)") if key in probes]
@@ -201,6 +218,22 @@ def trial(browser, link, source, fps, route, seconds, playout):
         with page.expect_response(lambda r: r.url == origin+"/stop" and r.status == 204):
             page.locator("#stop").click()
         page.wait_for_timeout(500)
+        if render:
+            stats = rtc["render"]
+            elapsed = stats["elapsed_ms"] / 1000
+            if (elapsed <= 0 or not stats["raf_ms"] or
+                    not rtc["inbound"]["framesDecoded"]):
+                raise RuntimeError("incomplete render counters")
+            stats.update(decoded_fps=round(rtc["inbound"]["framesDecoded"] / elapsed, 2),
+                         raf_fps=round(stats["raf_count"] / elapsed, 2))
+            if composite:
+                comparison = composite.results(ffmpeg, render == "swap")
+                stats["composite"] = comparison
+                stats["draw_fps"] = round(stats["draws"] / elapsed, 2)
+                if comparison["valid"] < max(60, comparison["samples"] * .9):
+                    result["failure"] = "insufficient valid marker pairs"
+                if stats["fault"] or not stats["draws"]:
+                    result["failure"] = "canvas processor failed"
         return result
     except PlaywrightTimeout:
         # Never print request URLs, credentials, page text or desktop data.
@@ -223,12 +256,22 @@ def main():
     mode.add_argument("--gpu", type=Path, help="60 frames of 1080p raw I420, offscreen")
     mode.add_argument("--window", type=Path, help="same input, show and capture our own popup")
     mode.add_argument("--replay", type=Path, help="Annex B transport sanity check only")
+    mode.add_argument("--rtc-render", choices=("video", "pair", "swap"),
+                      help="synthetic WebRTC replay only, with optional side-by-side canvas")
+    parser.add_argument("--render-height", type=int, choices=(360, 1080),
+                        help="numbered synthetic replay height, default 1080")
     parser.add_argument("--ffmpeg", type=Path)
     args = parser.parse_args()
     if not 6 <= args.seconds <= 60:
         parser.error("expected 6..60 seconds")
     if args.replay and args.fps == 120:
         parser.error("replay sanity test uses the 60 fps profile")
+    if args.render_height and not args.rtc_render:
+        parser.error("--render-height requires --rtc-render")
+    if args.rtc_render:
+        if not args.ffmpeg or not args.fps or args.seconds > 30 or args.rtc_playout == "baseline":
+            parser.error("--rtc-render requires --ffmpeg, --fps, 6..30 seconds and immediate playout")
+        args.rtc_playout = "immediate"
     if args.rtc_playout:
         if args.route == "WebCodecs":
             parser.error("--rtc-playout requires WebRTC")
@@ -239,7 +282,15 @@ def main():
         command.append("--rtc-immediate")
     browser_path = str(args.chrome.resolve(strict=True))
     with tempfile.TemporaryDirectory(dir="target") as tmp:
-        if args.replay:
+        if args.rtc_render:
+            from rtc_render import generate
+            fixture = (Path(tmp) / "numbered.h264").resolve()
+            args.ffmpeg = args.ffmpeg.resolve(strict=True)
+            generate(args.ffmpeg, fixture, args.fps, args.render_height or 1080)
+            env["SUNRISE_H264_PATH"] = str(fixture)
+            command.append("--bench-replay")
+            source = "replay"
+        elif args.replay:
             env.update(SUNRISE_VIDEO_SOURCE="file", SUNRISE_H264_PATH=str(args.replay.resolve(strict=True)))
             source = "replay"
         else:
@@ -276,7 +327,11 @@ def main():
                                 continue
                             try:
                                 report = trial(browser, link, source, fps, route, args.seconds,
-                                               args.rtc_playout)
+                                               args.rtc_playout, args.rtc_render, args.ffmpeg)
+                                if args.rtc_render:
+                                    sampled = report["rtc"]["render"]
+                                    if sampled["height"] != (args.render_height or 1080):
+                                        report["failure"] = "unexpected synthetic replay dimensions"
                             except Exception as exc:
                                 # No Playwright stack traces containing private URLs or key values.
                                 reason = str(exc) if type(exc) in (RuntimeError, ValueError) else type(exc).__name__
