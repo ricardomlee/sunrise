@@ -4,6 +4,7 @@ mod display;
 mod dxgi;
 mod gpu;
 mod nvenc;
+mod power;
 mod wgc;
 mod window;
 
@@ -47,6 +48,31 @@ struct Samples {
 }
 
 impl Run<'_> {
+    // Keep this diagnostic off the hot path. Failed phases never emit FPS.
+    fn phase(&mut self, first: usize, count: usize, window_ms: Option<u32>) -> Result<Samples> {
+        let Some(cap) = &self.capture else {
+            return self.measure(first, count, window_ms);
+        };
+        let before = cap.counts();
+        let composition = Composition::read();
+        let start = self.clock.now();
+        self.measure(first, count, window_ms).with_context(|| {
+            let cap = self.capture.as_ref().unwrap();
+            let end = cap.counts();
+            let progress = self.watchdog.map_or(0, window::Watchdog::completed);
+            json!({
+                "warmup_phase":window_ms.is_none() && first == 0 && self.opt.warmup > 0,
+                "phase_completed":progress.saturating_sub(first),
+                "phase_ms":(self.clock.now()-start) as f64/10_000.,
+                "width":self.opt.width,"height":self.opt.height,
+                "presenter":format!("{:?}",self.opt.presenter).to_lowercase(),
+                "presents":end.presents-before.presents,"present_busy":end.busy-before.busy,
+                "occluded":end.occluded-before.occluded,"notifications":end.notifications-before.notifications,
+                "session_display":power::state(),"dwm":Composition::delta(composition),
+                "dxgi":cap.report().1,
+            })
+        })
+    }
     // Consume exactly one signal. Always prefer an already-complete output
     // over more work, including when no new WGC frames arrive.
     fn retire_next(&self, q: &Pipeline, wait_for_pending: bool) -> Result<bool> {
@@ -224,12 +250,12 @@ fn benchmark(
     if watchdog.is_some() {
         eprintln!("window: warmup");
     }
-    run.measure(0, opt.warmup, None)?;
+    run.phase(0, opt.warmup, None)?;
     if watchdog.is_some() {
         eprintln!("window: measure");
     }
     let composition = if live { Composition::read() } else { None };
-    let sample = run.measure(opt.warmup, opt.frames, opt.window_ms)?;
+    let sample = run.phase(opt.warmup, opt.frames, opt.window_ms)?;
     let dwm = Composition::delta(composition);
     let (short_interval, dxgi) = run
         .capture
@@ -279,6 +305,7 @@ fn benchmark(
             "benchmark":"d3d11_nvenc","adapter":gpu.name,"source":format!("{source:?}").to_lowercase(),
             "primary_display":display.is_some(),"display_hz":display.and_then(|d|d.refresh_hz),
             "remote_session":display.map(|d|d.remote),"dwm":dwm,"dxgi":dxgi,
+            "session_display":power::state(),"presenter":live.then(||format!("{:?}",opt.presenter).to_lowercase()),
             "mode":format!("{mode:?}").to_lowercase(),"width":opt.width,"height":opt.height,"fps_timebase":opt.fps,
             "mbps_target":opt.mbps,"warmup":opt.warmup,"depth":depth,"in_flight_peak":sample.peak,
             "registered_at_setup":setup_registrations,"registrations_in_run":sample.registrations,
@@ -296,6 +323,9 @@ fn benchmark(
 
 pub fn run(opt: &Options) -> Result<()> {
     let mut opt = opt.clone();
+    let _observer = (opt.source != Source::Gpu)
+        .then(power::Observer::start)
+        .flatten();
     let display = opt
         .source
         .needs_display()

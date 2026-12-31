@@ -36,6 +36,7 @@ impl Capture {
             width: opt.width,
             height: opt.height,
             present_fps: opt.present_fps,
+            presenter: opt.presenter,
             cover: display.is_some(),
             source,
         })?;
@@ -113,6 +114,7 @@ impl Capture {
                     None,
                     Some(json!({"acquired":c.acquired,"pointer_only":c.pointer_only,
                     "stale":c.stale,"accumulated_extra":c.accumulated_extra,"timeouts":c.timeouts,
+                    "without_stamp":c.without_stamp,"boundary_image":d.boundary_image,
                     "desktop_in_system_memory":d.system_memory})),
                 )
             }

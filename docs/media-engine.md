@@ -105,6 +105,11 @@ the requested encoder time base. Supplying width and height together
 asserts that they match the display. The stand-alone `window` source
 still captures only its own window at the requested dimensions.
 
+The default `--presenter flip` uses FLIP_DISCARD. For a separate control,
+`--presenter blt` uses the older windowed DISCARD swap effect, which
+copies into a redirection surface. This affects the test producer only.
+Keep the same presenter across the three sources in any one comparison.
+
 DXGI requires an unrotated output available on the encoder adapter.
 The benchmark keeps the acquired desktop frame until immediately before
 the next acquisition and releases the final frame at teardown. Only
@@ -114,6 +119,19 @@ desktop updates combined by Windows, and `timeouts` counts waits or polls
 with no image. None of these counts are additional encoded frames.
 `desktop_in_system_memory` is reported by DXGI. No CPU pixel mapping or
 cross-adapter transfer is added by the benchmark.
+
+An acquisition at the boundary of a phase is discarded and released
+before sampling. `boundary_image` indicates whether that acquisition had
+a desktop timestamp. `without_stamp` counts untimed updates with a positive
+accumulated frame count. They are excluded from FPS and pointer counts.
+On a failed phase stderr includes its elapsed time, completion count,
+producer activity and available capture counters. An acquisition timeout
+with no valid sample does not yield a frame rate.
+
+`session_display` is the latest Windows session display notification
+(0 off, 1 on, 2 dimmed, null if unavailable). It applies to the session,
+not a particular connector. The benchmark does not change power policy
+or request that the display wake up.
 
 `display_hz` and `remote_session` describe the test environment.
 `dwm.frames` and `dwm.refreshes` are changes in session-wide DWM counters

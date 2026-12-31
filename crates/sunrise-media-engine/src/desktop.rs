@@ -11,6 +11,7 @@ pub fn ticks_100ns(ticks: u64, hz: u64) -> u64 {
 pub struct DesktopUpdates {
     pub acquired: u64,
     pub pointer_only: u64,
+    pub without_stamp: u64,
     pub stale: u64,
     pub accumulated_extra: u64,
     pub timeouts: u64,
@@ -22,7 +23,11 @@ impl DesktopUpdates {
     pub fn picture(&mut self, stamp: u64, previous: u64, accumulated: u32) -> bool {
         self.acquired += 1;
         if stamp == 0 {
-            self.pointer_only += 1;
+            if accumulated == 0 {
+                self.pointer_only += 1;
+            } else {
+                self.without_stamp += 1;
+            }
             return false;
         }
         if stamp <= previous {
@@ -45,6 +50,12 @@ mod tests {
             10_000_000_000_000_000
         );
         assert_eq!(ticks_100ns(12_345, 1_000_000), 123_450);
+    }
+    #[test]
+    fn unclocked_updates_do_not_count_as_cursor_or_picture() {
+        let mut c = DesktopUpdates::default();
+        assert!(!c.picture(0, 100, 1));
+        assert_eq!((c.acquired, c.pointer_only, c.without_stamp), (1, 0, 1));
     }
     #[test]
     fn dxgi_rejects_cursor_only_duplicate_and_reordered_updates() {

@@ -17,7 +17,7 @@ const USAGE: &str = "\
 sunrise-media-engine [--source gpu|window|monitor|dxgi|compare] [--mode serial|pooled|async|all]
     [--width 1920] [--height 1080] [--fps 120] [--mbps 24]
     [--warmup 60] [--frames 600] [--depth 2] [--verify-ffmpeg PATH]
-    [--window-ms 3000] [--present-fps 120]
+    [--window-ms 3000] [--present-fps 120] [--presenter flip|blt]
 sunrise-media-engine --replay FILE.h264 [--frames 600] [--warmup 60]
 
 gpu renders into encoder surfaces as fast as possible. window captures only
@@ -50,6 +50,11 @@ impl Source {
     }
 }
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Presentation {
+    Flip,
+    Blt,
+}
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Mode {
     Serial,
     Pooled,
@@ -71,6 +76,7 @@ struct Options {
     window_ms: Option<u32>,
     explicit_size: bool,
     present_fps: Option<u32>,
+    presenter: Presentation,
 }
 
 impl Options {
@@ -90,8 +96,10 @@ impl Options {
             window_ms: None,
             explicit_size: false,
             present_fps: None,
+            presenter: Presentation::Flip,
         };
         let mut hardware = false;
+        let mut explicit_presenter = false;
         let (mut width, mut height, mut explicit_mode, mut warmup) = (false, false, false, false);
         while let Some(flag) = args.next() {
             let v = args
@@ -129,6 +137,14 @@ impl Options {
                 "--fps" => opt.fps = v.parse()?,
                 "--mbps" => opt.mbps = v.parse()?,
                 "--present-fps" => opt.present_fps = Some(v.parse()?),
+                "--presenter" => {
+                    explicit_presenter = true;
+                    opt.presenter = match v.as_str() {
+                        "flip" => Presentation::Flip,
+                        "blt" => Presentation::Blt,
+                        _ => bail!("unknown presenter"),
+                    };
+                }
                 "--window-ms" => opt.window_ms = Some(v.parse()?),
                 "--frames" => opt.frames = v.parse()?,
                 "--warmup" => opt.warmup = v.parse()?,
@@ -139,6 +155,10 @@ impl Options {
         ensure!(
             !hardware || opt.replay.is_none(),
             "replay cannot measure hardware"
+        );
+        ensure!(
+            !explicit_presenter || opt.source != Source::Gpu,
+            "--presenter requires a live source"
         );
         if opt.source.needs_display() {
             ensure!(
@@ -217,6 +237,8 @@ mod tests {
             "--height 721",
             "--window-ms 2000",
             "--present-fps 120",
+            "--presenter blt",
+            "--source compare --presenter fallback",
             "--source window --present-fps 0",
             "--source window --window-ms 0",
             "--depth 0",
@@ -252,6 +274,16 @@ mod tests {
     #[test]
     fn compare_pins_live_workload_and_does_not_change_safe_defaults() {
         let opt = Options::parse(["--source", "compare"].into_iter().map(String::from)).unwrap();
+        assert_eq!(opt.presenter, Presentation::Flip);
+        let blt = Options::parse(
+            "--source compare --presenter blt"
+                .split_whitespace()
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(blt.presenter, Presentation::Blt);
+        assert_eq!(opt.source.runs(), blt.source.runs());
+        assert_eq!(opt.present_fps, blt.present_fps);
         assert_eq!(
             opt.source.runs(),
             [Source::Window, Source::Monitor, Source::Dxgi]

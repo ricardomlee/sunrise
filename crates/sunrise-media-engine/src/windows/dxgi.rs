@@ -20,6 +20,7 @@ pub struct Duplication {
     held: bool,
     pub counters: DesktopUpdates,
     pub system_memory: bool,
+    pub boundary_image: bool,
 }
 
 impl Duplication {
@@ -46,6 +47,7 @@ impl Duplication {
             held: false,
             counters: DesktopUpdates::default(),
             system_memory: desc.DesktopImageInSystemMemory.as_bool(),
+            boundary_image: false,
         })
     }
 
@@ -80,8 +82,11 @@ impl Duplication {
 
     pub fn clear_pending(&mut self, clock: &Clock, after: u64) -> Result<u64> {
         let mut latest = after;
+        self.boundary_image = false;
         if let Some((info, _)) = self.next(0)? {
+            self.boundary_image = info.LastPresentTime != 0;
             latest = latest.max(clock.timestamp(u64::try_from(info.LastPresentTime)?));
+            self.release()?;
         }
         self.counters = DesktopUpdates::default();
         Ok(latest)

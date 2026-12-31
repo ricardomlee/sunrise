@@ -1,6 +1,6 @@
 //! Test pattern producer for every live source.
 use super::gpu::Gpu;
-use crate::Source;
+use crate::{Presentation, Source};
 use ::windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use ::windows::{
     Graphics::Capture::GraphicsCaptureItem,
@@ -60,6 +60,7 @@ fn animate(
         width,
         height,
         present_fps,
+        presenter,
         cover,
         source,
     } = pattern;
@@ -100,7 +101,10 @@ fn animate(
         },
         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
         BufferCount: 2,
-        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        SwapEffect: match presenter {
+            Presentation::Flip => DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            Presentation::Blt => DXGI_SWAP_EFFECT_DISCARD,
+        },
         ..Default::default()
     };
     eprintln!("window: create swap chain");
@@ -200,6 +204,7 @@ pub struct Pattern {
     pub width: u32,
     pub height: u32,
     pub present_fps: Option<u32>,
+    pub presenter: Presentation,
     pub cover: bool,
     pub source: Source,
 }
@@ -292,5 +297,8 @@ impl Watchdog {
     }
     pub fn progress(&self, n: usize) {
         self.completed.store(n as u64, Ordering::Relaxed);
+    }
+    pub fn completed(&self) -> usize {
+        self.completed.load(Ordering::Relaxed) as usize
     }
 }
