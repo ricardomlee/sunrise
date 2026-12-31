@@ -1,4 +1,6 @@
 //! Browser host. Input and speaker loopback require separate, explicit host grants.
+#[cfg(any(test, all(windows, feature = "native-nvenc")))]
+mod arrival;
 #[cfg(windows)]
 #[allow(dead_code)]
 #[path = "../../sunrise-daemon/src/capture.rs"]

@@ -148,7 +148,7 @@ means a measurement is unavailable or still warming up.
 | Readout | Interpretation |
 | --- | --- |
 | 新画面 / 主机输出 / 播放 | Fresh desktop samples, encoded frames reaching the transport and browser playback per second. A static desktop may legitimately reuse textures. |
-| WGC 新帧等待 / DXGI 新帧等待 | In game mode this spans the WGC SystemRelativeTime or DXGI LastPresentTime to encode start. It includes compositor delivery and pacing. Repeated textures and missing timestamps do not qualify. Ordinary DXGI shows acquisition and staging time. |
+| WGC 新帧等待 / DXGI 新帧等待 | In game mode this spans WGC acquisition or DXGI LastPresentTime to encode start, including pacing. WGC uses the earlier of SystemRelativeTime and observed callback entry. With a missing or unusable timestamp only callback delivery can be timed. A texture reused without a new callback never qualifies. Ordinary DXGI shows acquisition and staging time. |
 | 编码均值 / 峰值 | Mean and maximum native encoder call time over the interval. FFmpeg exposes only the combined source call time because it can prefeed several inputs. |
 | 主机排队 / 主机跳采 | Time from encoder return to dequeue by the video transport, and game ticks skipped while its one-frame channel was full. |
 | 控制 / ICE 往返 | Round trip over the authenticated companion WebSocket and the selected WebRTC candidate pair when available. The two can take different paths. |
@@ -200,6 +200,18 @@ capture if the test source fails. The headless browser tries each transport
 at 60 and 120 fps. A fallback fails the trial rather than changing labels.
 For a single case, append e.g. `--fps 120 --route WebRTC`. Each invocation
 starts a fresh host and browser, so incomplete cases can be tested separately.
+
+The window fixture returns a local `wgc` summary for its entire lifetime,
+including warmup and shutdown. Compare successful presents, busy or occluded
+presents, delivered callbacks, and callbacks taken by the encoder. A newer
+callback can replace one pending sample. Among taken frames, `after_callback`
+counts timestamps between callback entry and the encoder poll,
+`invalid_at_poll` counts nonzero timestamps that still cannot be converted
+at the poll (including future values), and `missing_stamp` counts absent or
+zero values. These three categories use callback time and are disjoint.
+Here freshness means delivery of a texture, not evidence of changed pixels.
+The first sampled frame can precede a visible response to a game action.
+When no probe matches, keep the frame rates and report the trial as failed.
 
 Each duration array reports [count, median, nearest-rank p95] in ms for
 exactly matched probes after warmup. Separate percentiles do not add up.

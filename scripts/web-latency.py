@@ -39,7 +39,17 @@ def aggregate(traces):
     return result
 
 
-def host_link(process):
+WGC_FIELDS = ["presents", "busy", "occluded", "callbacks", "taken",
+              "after_callback", "invalid_at_poll", "missing_stamp"]
+
+
+def wgc_counts(line):
+    if not re.fullmatch(r"bench-wgc(?: [0-9]{1,20}){8}", line):
+        return None
+    return dict(zip(WGC_FIELDS, map(int, line.split()[1:]), strict=True))
+
+
+def host_link(process, counts):
     q = queue.Queue()
 
     def consume():
@@ -47,6 +57,8 @@ def host_link(process):
             match = re.fullmatch(r"(http://127\.0\.0\.1:[0-9]+)/#([0-9a-f]{48})", line.strip())
             if match:
                 q.put(match.groups())
+            elif report := wgc_counts(line.strip()):
+                counts.put(report)
         q.put(None)
 
     threading.Thread(target=consume, daemon=True).start()
@@ -156,8 +168,9 @@ def trial(browser, link, source, fps, route, seconds):
         plays = page.evaluate("plays.slice()")
         page.wait_for_timeout(1800)
         rows = [row for key, row in page.evaluate("Array.from(samples)") if key in probes]
-        if faults or sessions != [expected] or not intervals or not rows:
-            raise RuntimeError("session changed or no matching samples")
+        if faults or sessions != [expected] or not intervals:
+            raise RuntimeError(f"session or telemetry error (sessions={len(sessions)}, "
+                               f"errors={len(faults)}, intervals={len(intervals)})")
         backend = {"bench-window": "wgc", "bench-gpu": "gpu", "replay": "file"}[source]
         if any(row[0] != backend for row in intervals):
             raise RuntimeError("unexpected backend")
@@ -171,6 +184,8 @@ def trial(browser, link, source, fps, route, seconds):
                       play_fps=round(statistics.mean(plays), 2),
                       skipped=sum(int(x[-1]) for x in intervals),
                       latency_ms=summary)
+        if not rows:
+            result["failure"] = "no matching samples"
         stage = "stop host session"
         with page.expect_response(lambda r: r.url == origin+"/stop" and r.status == 204):
             page.locator("#stop").click()
@@ -224,7 +239,8 @@ def main():
         host = subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
                                 encoding="utf-8", errors="replace")
         try:
-            link = host_link(host)
+            counts = queue.Queue()
+            link = host_link(host, counts)
             with sync_playwright() as pw:
                 browser = pw.chromium.launch(executable_path=browser_path,
                     args=["--allow-loopback-in-peer-connection",
@@ -241,12 +257,18 @@ def main():
                                 continue
                             try:
                                 report = trial(browser, link, source, fps, route, args.seconds)
-                                print(json.dumps(report, allow_nan=False), flush=True)
                             except Exception as exc:
                                 # No Playwright stack traces containing private URLs or key values.
                                 reason = str(exc) if type(exc) in (RuntimeError, ValueError) else type(exc).__name__
-                                print(json.dumps(dict(source=source, fps=fps, route=route, failure=reason)), flush=True)
-                                raise
+                                report = dict(source=source, fps=fps, route=route, failure=reason)
+                            if args.window:
+                                try:
+                                    report["wgc"] = counts.get(timeout=3)
+                                except queue.Empty:
+                                    report.setdefault("failure", "no WGC session summary")
+                            print(json.dumps(report, allow_nan=False), flush=True)
+                            if "failure" in report:
+                                raise RuntimeError("incomplete trial")
                 finally:
                     browser.close()
         finally:

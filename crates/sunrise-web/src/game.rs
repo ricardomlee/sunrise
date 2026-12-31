@@ -1,6 +1,7 @@
 //! Web game profiles share the persistent D3D11 encoder tested on reference clips.
 //! Only the current raw texture is replaceable. Never skip an encoded P frame.
 use crate::{
+    arrival::{Arrival, Observations},
     encoder::{GameDesktop, GameTexture, WebQuality},
     media::{EncodedVideoFrame, FrameTiming, VideoSource},
 };
@@ -25,7 +26,9 @@ struct Latest {
     first: Option<mpsc::SyncSender<()>>,
     texture: Option<GameTexture>,
     error: Option<String>,
-    stamp: Option<u64>,
+    pending: Option<Arrival>,
+    callbacks: u64,
+    observations: Observations,
 }
 
 impl Latest {
@@ -54,7 +57,9 @@ impl GraphicsCaptureApiHandler for Latest {
             first: Some(ctx.flags),
             texture: None,
             error: None,
-            stamp: None,
+            pending: None,
+            callbacks: 0,
+            observations: Observations::default(),
         })
     }
 
@@ -63,6 +68,7 @@ impl GraphicsCaptureApiHandler for Latest {
         frame: &mut Frame,
         control: InternalCaptureControl,
     ) -> Result<(), String> {
+        let delivered = Instant::now();
         let stamp = frame
             .timestamp()
             .ok()
@@ -71,7 +77,8 @@ impl GraphicsCaptureApiHandler for Latest {
             self.error = Some(format!("{e:#}"));
             control.stop();
         } else {
-            self.stamp = stamp;
+            self.callbacks += 1;
+            self.pending = Some(Arrival { delivered, stamp });
         }
         self.signal();
         Ok(())
@@ -109,12 +116,37 @@ struct Game {
     clock: CaptureClock,
     input: Input,
     // Stop the WGC session before destroying its test window.
-    _presenter: Option<ReplayWindow>,
+    presenter: Option<ReplayWindow>,
     monitor: Option<usize>,
     fps: u32,
     index: u32,
     timing: FrameTiming,
     log: Log,
+}
+
+// A single local summary for the private fixture. No window title,
+// absolute clock value or pixels are written to stdout.
+impl Drop for Game {
+    fn drop(&mut self) {
+        let (Some(presenter), Input::Wgc(Capture(Some(control)))) = (&self.presenter, &self.input)
+        else {
+            return;
+        };
+        let [presents, busy, occluded] = presenter.present_counts();
+        let shared = control.callback();
+        let latest = shared.lock();
+        let obs = &latest.observations;
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stdout().lock(),
+            "bench-wgc {presents} {busy} {occluded} {} {} {} {} {}",
+            latest.callbacks,
+            obs.taken,
+            obs.ahead_delivery,
+            obs.ahead_poll,
+            obs.unavailable,
+        );
+    }
 }
 
 #[derive(Default)]
@@ -175,7 +207,7 @@ pub fn desktop(q: WebQuality) -> Result<Box<dyn VideoSource>> {
         encoder,
         clock: CaptureClock::new()?,
         input: Input::Dxgi(Box::new(dxgi)),
-        _presenter: None,
+        presenter: None,
         monitor: Some(target.index()?),
         fps: q.fps,
         index: 0,
@@ -216,7 +248,7 @@ pub fn benchmark(q: WebQuality, window: bool) -> Result<Box<dyn VideoSource>> {
         encoder,
         clock: CaptureClock::new()?,
         input: Input::Replay(clip),
-        _presenter: None,
+        presenter: None,
         monitor: None,
         fps: q.fps,
         index: 0,
@@ -276,7 +308,7 @@ fn wgc<T: TryInto<GraphicsCaptureItemType> + Send + 'static>(
         encoder,
         clock: CaptureClock::new()?,
         input: Input::Wgc(capture),
-        _presenter: presenter,
+        presenter,
         monitor: number,
         fps: profile.fps,
         index: 0,
@@ -318,10 +350,10 @@ impl VideoSource for Game {
                 let shared = control.callback();
                 let mut latest = shared.lock();
                 latest.texture()?;
-                let sampled = latest
-                    .stamp
-                    .take()
-                    .and_then(|stamp| self.clock.captured(stamp));
+                let sampled = latest.pending.take().map(|arrival| {
+                    let source = arrival.stamp.and_then(|stamp| self.clock.captured(stamp));
+                    latest.observations.take(arrival, source)
+                });
                 let start = Instant::now();
                 let data = self.encoder.encode()?;
                 drop(latest);

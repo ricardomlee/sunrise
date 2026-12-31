@@ -412,4 +412,9 @@ impl ReplayWindow {
     pub fn handle(&self) -> isize {
         self.0.activity.handle.load(Ordering::Acquire)
     }
+    /// Successful, busy and occluded presents from this test window only.
+    pub fn present_counts(&self) -> [u64; 3] {
+        let c = self.0.counts();
+        [c.presents, c.busy, c.occluded]
+    }
 }
