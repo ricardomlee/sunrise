@@ -14,6 +14,34 @@ fn canvas() -> HtmlCanvasElement {
     element("rtc-canvas").unchecked_into()
 }
 
+// Manual, local-only probe. Read a single tiny sample from the original
+// video track, independent of the canvas overlay. Neither the result nor
+// any pixel data goes on the companion socket or into a log.
+pub(super) fn near_black() -> JsResult<bool> {
+    let v = video();
+    if v.ready_state() < 2 || v.video_width() == 0 {
+        return Err(JsValue::NULL);
+    }
+    let sample = doc()
+        .create_element("canvas")?
+        .dyn_into::<HtmlCanvasElement>()?;
+    sample.set_width(32);
+    sample.set_height(18);
+    let ctx = sample
+        .get_context("2d")?
+        .ok_or(JsValue::NULL)?
+        .dyn_into::<CanvasRenderingContext2d>()?;
+    ctx.draw_image_with_html_video_element_and_dw_and_dh(&v, 0., 0., 32., 18.)?;
+    let rgba = ctx.get_image_data(0., 0., 32., 18.)?.data();
+    // Tolerate compression noise and a few bright cursor pixels. A very
+    // dark scene can also match, so never act on this hint automatically.
+    Ok(rgba
+        .chunks_exact(4)
+        .filter(|p| p[..3].iter().any(|&v| v > 16))
+        .count()
+        <= 5)
+}
+
 struct Track(MediaStreamTrack);
 impl Drop for Track {
     fn drop(&mut self) {
@@ -167,11 +195,12 @@ impl App {
     pub(super) fn clear_surface(&self) {
         self.surface.take();
         show("rtc-choice", false);
+        show("refresh-frame", false);
     }
 
     pub(super) fn select_surface(&self) {
         self.clear_surface();
-        if selected_quality() != "game120" {
+        if !game_mode() {
             return;
         }
         show("rtc-choice", true);
@@ -210,6 +239,14 @@ impl App {
     }
 }
 
+pub(super) fn profile_changed() {
+    // Preserve native playback for the 60 fps comparison. The user can
+    // switch sinks on either game profile without changing the encoder.
+    toggle().set_checked(
+        quality().value() == "game120" && element("app").has_attribute("data-trial-ms"),
+    );
+}
+
 pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
     let a = app.clone();
     event(&toggle(), "change", move || {
@@ -226,7 +263,7 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
         .and_then(|s| s.parse::<u32>().ok())
     {
         quality().set_value("game120");
-        toggle().set_checked(true);
+        profile_changed();
         show("trial", true);
         let deadline = now() + ms as f64;
         let a = app.clone();

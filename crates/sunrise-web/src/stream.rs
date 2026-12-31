@@ -75,6 +75,15 @@ pub async fn run(mut rtc: Rtc, socket: UdpSocket, source: Stream) -> Result<()> 
                         identified = true;
                     }
                     socket.send_to(&pkt.contents, pkt.destination).await?;
+                    // Count actual sends, including retransmissions. Exclude
+                    // STUN, DTLS and multiplexed RTCP (RFC 5761).
+                    if let Some(log) = &source.stats.trial
+                        && pkt.contents.len() >= 12
+                        && pkt.contents[0] >> 6 == 2
+                        && !(192..=223).contains(&pkt.contents[1])
+                    {
+                        log.sent_rtp();
+                    }
                 }
                 continue;
             }
@@ -105,9 +114,7 @@ pub async fn run(mut rtc: Rtc, socket: UdpSocket, source: Stream) -> Result<()> 
                         tracing::info!("WebRTC connected");
                     }
                     Event::KeyframeRequest(_) => {
-                        if let Some(f) = feed.as_ref() {
-                            f.request_idr.store(true, Ordering::Relaxed);
-                        }
+                        source.stats.request_idr.store(true, Ordering::Relaxed);
                     }
                     Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
                         source.stats.event("ice_disconnected");

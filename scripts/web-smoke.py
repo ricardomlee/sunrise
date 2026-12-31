@@ -817,6 +817,30 @@ def test_trial_diagnostics(browser, host_path, env, strict):
             page.goto(link)
             page.locator("#metrics", has_text="WebRTC · Canvas").wait_for()
             page.wait_for_timeout(1900)  # leave the performance panel off
+            if strict:
+                # Exercise a renderer-only freeze with the actual H.264
+                # receiver still decoding. Do not negotiate a new session.
+                page.locator("#settings").click()
+                page.locator("#rtc-fast").uncheck()
+                page.locator("#dismiss").click()
+                page.wait_for_function("""() => !document.querySelector('#metrics')
+                    .textContent.includes('Canvas')""")
+                video = page.locator("#video")
+                paused = video.evaluate("v => { v.pause(); return v.currentTime; }")
+                page.wait_for_function("""at => {
+                    const v = document.querySelector('#video');
+                    return !v.paused && v.currentTime > at + 0.15;
+                }""", arg=paused, timeout=6000)
+                page.wait_for_timeout(2500)
+                assert len(ids) == 1 and not frames
+                assert page.evaluate("testPeer.connectionState === 'connected'")
+                page.locator("#performance").click()
+                page.wait_for_function("""() => document.querySelector('#perf-rx').textContent
+                    .split(' / ').filter(n => +n > 0).length === 3""")
+                page.locator("#settings").click()
+                page.locator("#refresh-frame").click()
+                page.locator("#notice", has_text="有颜色").wait_for()
+                assert len(ids) == 1 and not frames
             page.evaluate("window.testPeer.close()")
             if strict:
                 page.locator("#hint", has_text="仅限 WebRTC").wait_for()
@@ -859,6 +883,13 @@ def test_trial_diagnostics(browser, host_path, env, strict):
         assert any(r.get("reason") == "connection_closed" for r in rows)
         if strict:
             assert not any(r.get("transport") == "webcodecs" for r in rows)
+            assert sum(r["event"] == "refresh_requested" for r in rows) == 2
+            assert any(r.get("rtp_packets_sent", 0) > 0 for r in rows)
+            rx = [r["rx"] for r in rows if r.get("rx")]
+            assert len(rx) >= 3 and rx[-1]["decoded"] > rx[0]["decoded"] > 0
+            assert set(rx[0]) == {"packets", "lost", "frames", "decoded", "dropped", "keyframes", "pli", "nack"}
+            assert all(x not in raw for x in ["画面", "有颜色", "ssrc", "candidate"])
+            print("PASS same-peer playback recovery, local picture check and bounded receiver counters")
         else:
             assert any(r.get("reason") == "offer_422" for r in rows)
             assert any(r.get("renderer") == "webcodecs" for r in rows)
@@ -866,6 +897,59 @@ def test_trial_diagnostics(browser, host_path, env, strict):
         assert any((r.get("submitted_fps") or 0) > 0 for r in samples)
         assert all(r["encoded_fps"] is None and r["fresh_fps"] is None for r in samples)
         print("PASS durable trial report, renderer, rejection and", "RTC-only" if strict else "fallback")
+
+
+def test_trial_black(browser, host_path, env):
+    """A black picture that keeps decoding must not masquerade as a lost peer."""
+    origin = "http://127.0.0.1:18092"
+    with tempfile.TemporaryDirectory(dir=OUT) as work:
+        black = Path(work).resolve() / "black.h264"
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+                        "color=black:size=640x360:rate=30", "-t", "1", "-c:v", "libx264",
+                        "-preset", "ultrafast", "-tune", "zerolatency", "-profile:v", "baseline",
+                        "-x264-params", "keyint=30:repeat-headers=1:aud=1", str(black)], check=True)
+        host = subprocess.Popen([str(host_path), "--trial", "--rtc-only"], cwd=work,
+                                env=dict(env, SUNRISE_H264_PATH=str(black)),
+                                stdout=subprocess.PIPE, encoding="utf-8", errors="replace")
+        try:
+            link = next(line.strip() for line in host.stdout if line.startswith(origin + "/#"))
+            threading.Thread(target=lambda: list(host.stdout), daemon=True).start()
+            page = browser.new_page()
+            page.set_default_timeout(10000)
+            errors, offers = [], []
+            page.on("pageerror", lambda e: errors.append(e))
+            page.on("request", lambda r: offers.append(1) if r.url.endswith("/offer") else None)
+            page.goto(origin)
+            page.locator("#settings").click()
+            page.locator("#quality").select_option("game60")
+            page.locator("#recover").uncheck()
+            page.locator("#dismiss").click()
+            page.locator("#key").fill(link)
+            page.locator("#connect").click()
+            page.locator("body[data-state=live]").wait_for()
+            page.locator("#settings").click()
+            assert not page.locator("#rtc-fast").is_checked()
+            page.locator("#refresh-frame").click()
+            page.locator("#notice", has_text="接近全黑").wait_for()
+            page.locator("#settings").click()
+            page.locator("#rtc-fast").check()
+            page.locator("#rtc-canvas").wait_for()
+            page.locator("#rtc-fast").uncheck()
+            page.locator("#dismiss").click()
+            page.wait_for_timeout(1600)
+            # With recovery disabled, a genuine stall must still terminate.
+            page.locator("#video").evaluate("v => v.pause()")
+            page.locator("#hint", has_text="画面停止更新").wait_for()
+            assert len(offers) == 1 and not errors
+            page.close()
+        finally:
+            host.terminate()
+            host.wait(timeout=8)
+        report, = (Path(work) / "target/sunrise-trials").glob("*.jsonl")
+        raw = report.read_text(encoding="utf-8")
+        assert raw.count('"refresh_requested"') == 1
+        assert "全黑" not in raw and link.split("#")[1] not in raw
+        print("PASS black frame probe, game60 renderer switch and opt-out of in-place recovery")
 
 
 def main():
@@ -912,6 +996,7 @@ def main():
                 test_trial(browser, args.host.resolve(), env)
                 for strict in (True, False):
                     test_trial_diagnostics(browser, args.host.resolve(), env, strict)
+                test_trial_black(browser, args.host.resolve(), env)
             browser.close()
     finally:
         host.terminate()

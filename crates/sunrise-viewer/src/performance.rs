@@ -60,7 +60,6 @@ struct Session {
     last_host: Cell<f64>,
     host_skips: Cell<Option<u32>>,
     inbound: RefCell<Option<Inbound>>,
-    fetching: Cell<bool>,
     callback: RefCell<Option<Callback>>,
     callback_id: Cell<Option<JsValue>>,
     submitted: RefCell<VecDeque<(u64, f64, f64)>>,
@@ -113,6 +112,9 @@ impl Session {
             },
         );
         text("perf-rtt", "—");
+        show("perf-rx-label", !http);
+        show("perf-rx", !http);
+        text("perf-rx", "—");
         show("perf-ice", !http);
         text("perf-ice", " / —");
         text(
@@ -213,33 +215,36 @@ impl Session {
         }
     }
 
-    fn collect(self: &Rc<Self>, peer: &Peer) {
-        if self.fetching.replace(true) {
-            return;
-        }
-        let weak = Rc::downgrade(self);
-        let request = peer.get_stats();
-        spawn_local(async move {
-            let report = JsFuture::from(request).await;
-            let Some(s) = weak.upgrade() else { return };
-            s.fetching.set(false);
-            let (current, ice) = report
-                .ok()
-                .and_then(|report| inbound(&report))
-                .map_or((None, None), |(c, rtt)| (Some(c), rtt));
-            text(
-                "perf-ice",
-                &ice.map_or_else(|| " / —".into(), |v| format!(" / {v:.1} ms")),
-            );
-            let interval = match (&current, &*s.inbound.borrow()) {
-                (Some(new), Some(old)) => new.since(old),
-                _ => Interval::default(),
-            };
-            s.inbound.replace(current);
-            ms("perf-decode", interval.decode);
-            ms("perf-buffer", interval.buffer);
-            s.skips(interval.dropped.map(|n| n as u32));
-        });
+    fn collected(&self, report: &JsValue, item: &JsValue) {
+        let ice = ice_rtt(report, item);
+        text(
+            "perf-ice",
+            &ice.map_or_else(|| " / —".into(), |v| format!(" / {v:.1} ms")),
+        );
+        text(
+            "perf-rx",
+            &["packetsReceived", "framesReceived", "framesDecoded"]
+                .map(|field| number(item, field).map_or_else(|| "—".into(), |n| format!("{n:.0}")))
+                .join(" / "),
+        );
+        let current = Inbound {
+            ssrc: number(item, "ssrc"),
+            decoded: number(item, "framesDecoded"),
+            decode_seconds: number(item, "totalDecodeTime"),
+            emitted: number(item, "jitterBufferEmittedCount"),
+            buffer_seconds: number(item, "jitterBufferDelay"),
+            dropped: number(item, "framesDropped"),
+        };
+        let interval = self
+            .inbound
+            .borrow()
+            .as_ref()
+            .map(|old| current.since(old))
+            .unwrap_or_default();
+        self.inbound.replace(Some(current));
+        ms("perf-decode", interval.decode);
+        ms("perf-buffer", interval.buffer);
+        self.skips(interval.dropped.map(|n| n as u32));
     }
 
     fn skips(&self, client: Option<u32>) {
@@ -362,25 +367,86 @@ fn ice_rtt(report: &JsValue, receiver: &JsValue) -> Option<f64> {
     Some(1000. * number(&pair, "currentRoundTripTime")?)
 }
 
-fn inbound(report: &JsValue) -> Option<(Inbound, Option<f64>)> {
+fn inbound(report: &JsValue) -> Option<JsValue> {
     for pair in js_sys::try_iter(report).ok()??.flatten() {
         let item = js_sys::Array::from(&pair).get(1);
-        if get(&item, "type")? != "inbound-rtp" || get(&item, "kind")? != "video" {
-            continue;
+        if get(&item, "type")? == "inbound-rtp" && get(&item, "kind")? == "video" {
+            return Some(item);
         }
-        return Some((
-            Inbound {
-                ssrc: number(&item, "ssrc"),
-                decoded: number(&item, "framesDecoded"),
-                decode_seconds: number(&item, "totalDecodeTime"),
-                emitted: number(&item, "jitterBufferEmittedCount"),
-                buffer_seconds: number(&item, "jitterBufferDelay"),
-                dropped: number(&item, "framesDropped"),
-            },
-            ice_rtt(report, &item),
-        ));
     }
     None
+}
+
+// Only these numeric counters leave the viewer. In particular, no raw report,
+// candidate, SSRC, wall clock or decoder details go to the trial journal.
+fn feedback(item: &JsValue) -> String {
+    let mut line = String::from("rx");
+    for field in [
+        "packetsReceived",
+        "packetsLost",
+        "framesReceived",
+        "framesDecoded",
+        "framesDropped",
+        "keyFramesDecoded",
+        "pliCount",
+        "nackCount",
+    ] {
+        let value = get(item, field)
+            .and_then(|n| n.as_f64())
+            .filter(|n| n.is_finite());
+        line.push(' ');
+        if let Some(value) = value {
+            line.push_str(&format!("{value:.0}"));
+        } else {
+            line.push('-');
+        }
+    }
+    line
+}
+
+impl App {
+    // One getStats call serves both the optional panel and the trial. A late
+    // promise must never feed the next peer, HTTP leg or a new panel session.
+    pub(super) fn sample_receiver(self: &Rc<Self>, link: &mut Link) {
+        let trial = self.remote.ready.get() && element("app").has_attribute("data-trial-ms");
+        let panel = self
+            .remote
+            .monitor
+            .epoch
+            .borrow()
+            .as_ref()
+            .map(Rc::downgrade);
+        if link.stats_pending || (!trial && panel.is_none()) {
+            return;
+        }
+        link.stats_pending = true;
+        let app = Rc::downgrade(self);
+        let epoch = self.generation.get();
+        let request = link.peer.get_stats();
+        spawn_local(async move {
+            let result = JsFuture::from(request).await;
+            let Some(app) = app.upgrade().filter(|a| a.generation.get() == epoch) else {
+                return;
+            };
+            let mut current = app.link.borrow_mut();
+            let Some(link) = current.as_mut().filter(|l| l.http.is_none()) else {
+                return;
+            };
+            link.stats_pending = false;
+            drop(current);
+            if doc().hidden() {
+                return;
+            }
+            let Ok(report) = result else { return };
+            let Some(item) = inbound(&report) else { return };
+            if trial && app.remote.ready.get() {
+                app.remote.send(&feedback(&item));
+            }
+            if let Some(s) = panel.and_then(|p| p.upgrade()) {
+                s.collected(&report, &item);
+            }
+        });
+    }
 }
 
 #[derive(Default)]
@@ -559,7 +625,6 @@ impl Remote {
             s.skips(Some(playback.skipped));
         } else {
             ms("perf-submit", playback.before_composition.value());
-            s.collect(&link.peer);
         }
     }
 }

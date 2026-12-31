@@ -111,9 +111,10 @@ reach the host with the full link can control the desktop. Keep it private.
 Select **启用控制** to play and press **Esc** to release input.
 
 The trial preselects **游戏 · 120 fps** and enables the WebRTC immediate
-playout hint. While receiving this profile over WebRTC, toggle **串流设置 →
+playout hint. While receiving either game profile over WebRTC, toggle **串流设置 →
 Canvas 自绘** to compare renderers without reconnecting. The trial starts
-with canvas enabled. Ordinary launches still use native video by default.
+with canvas enabled at 120 fps. Selecting 60 fps starts with native video.
+Ordinary launches still use native video by default.
 The viewer keeps the native video playing, draws from a clone of the same
 track with a one-frame queue, and falls back to video if the drawing path is
 unavailable, stalls or overloads the main thread. In canvas mode **性能**
@@ -130,6 +131,16 @@ is still available on the same WebRTC track. Without this option, automatic
 recovery stays enabled by default. **性能** shows the current ICE state or
 the reason for switching to WebCodecs. A manual WebCodecs choice is labeled
 separately.
+
+If the screen looks black, press **Esc** to release control. During a live
+WebRTC game trial, open **串流设置 → 检查黑屏并请求关键帧**. The button
+releases held input and checks a single 32 × 18 sample of the decoded video
+locally in the browser. A very dark scene may also look black to this test.
+Neither the sample nor the result is saved or transmitted. If the sample
+contains colour, compare with **Canvas 自绘** on the same connection. If it
+looks black even with a bright desktop, check capture, encode and decode.
+An advancing frame counter alone cannot distinguish black pixels from a
+visible desktop.
 
 Every trial creates a new `target/sunrise-trials/trial-*.jsonl` under the
 host's working directory before opening a private endpoint. The directory
@@ -152,6 +163,15 @@ which includes the private link.
   null for capture and encoding. Counts survive intervals too short to show
   a rate. For a session average, divide total counts by total measured time
   using `duration_us`, including the final interval.
+- For WebRTC, `rtp_packets_sent` counts successful RTP datagram sends per
+  interval, including retransmissions. `rx` holds the latest **cumulative**
+  video receiver counters reported during the interval (packets, packets lost,
+  frames received, frames decoded, frames dropped, decoded keyframes, PLI and
+  NACK counts). Compare successive reports for the same receiver. Do not sum
+  them. Missing feedback is null. The counters travel over the authenticated
+  companion socket during a visible trial after playback starts, even with
+  the panel closed. A request logged as `refresh_requested` is not proof that
+  a new keyframe reached the decoder.
 - Rows are written about once a second and when a session ends. Force-killing
   the host can lose the last interval. The report contains no URLs, IP
   addresses, session keys, SDP, input events or media.
@@ -389,8 +409,16 @@ The settings panel can disable automatic recovery after a picture has appeared.
 Initial connection can still try the fallback. **更换链接** clears the current
 code from the disconnected viewer so you can paste a newly generated link.
 
-A live WebRTC stream switches to the same-origin WebCodecs path if the peer closes
-or fails, or if the visible tab stops presenting new frames for 4.5 seconds.
+When automatic recovery is on, after 1.5 seconds without a new displayed frame
+on a connected WebRTC peer the viewer releases input and resumes a paused video
+element. In a game trial it also requests a keyframe over the companion socket.
+The automatic attempt runs once per stall. The host accepts at most one extra
+request per two seconds per stream. This does not extend the trial or reset
+the watchdog. Enable input again only after the picture recovers.
+
+In normal mode a live WebRTC stream switches to the same-origin WebCodecs path
+if the peer closes or fails, or if the visible tab stops presenting new frames
+for 4.5 seconds. A WebRTC-only trial stops instead.
 The viewer samples playback every 750 ms. A hidden tab gets a fresh observation
 window when it returns to the foreground.
 

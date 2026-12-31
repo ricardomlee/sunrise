@@ -95,6 +95,13 @@ impl Reason {
 fn video() -> HtmlVideoElement {
     element("video").unchecked_into()
 }
+fn play(v: &HtmlVideoElement) {
+    if let Ok(playing) = v.play() {
+        spawn_local(async move {
+            let _ = JsFuture::from(playing).await;
+        });
+    }
+}
 fn text(id: &str, value: &str) {
     element(id).set_text_content(Some(value))
 }
@@ -194,6 +201,9 @@ struct Link {
     last_frame: f64,
     sampled: f64,
     frames: u32,
+    native_frames: u32,
+    stats_pending: bool,
+    refresh_sent: bool,
     drawing: bool,
     rdp: bool,
     live: bool,
@@ -327,6 +337,9 @@ impl App {
             self.close("浏览器无法启动 WebRTC，请使用新版 Chrome 或 Edge。");
             return;
         };
+        if selected_quality() != quality().value() {
+            render::profile_changed();
+        }
         let _ = element("quality").set_attribute("data-current", &quality().value());
         self.recoveries.set(0);
         text("attempts", "0");
@@ -347,11 +360,7 @@ impl App {
                 let v = video();
                 v.set_muted(true);
                 v.set_src_object(Some(&stream));
-                if let Ok(playing) = v.play() {
-                    spawn_local(async move {
-                        let _ = JsFuture::from(playing).await;
-                    });
-                }
+                play(&v);
             }
         }) as Box<dyn FnMut(RtcTrackEvent)>);
         peer.set_ontrack(Some(on_track.as_ref().unchecked_ref()));
@@ -367,6 +376,9 @@ impl App {
             retries: 0,
             retry_at: None,
             frames: 0,
+            native_frames: 0,
+            stats_pending: false,
+            refresh_sent: false,
             drawing: false,
             last_frame: now(),
             sampled: now(),
@@ -538,6 +550,32 @@ impl App {
         text("attempts", &n.to_string());
     }
 
+    // A connected ICE pair does not mean that the video element is playing.
+    // Try once on the existing track. Never restart the stall clock or restore
+    // input merely because play() resolved or the keyframe request was sent.
+    fn refresh_rtc(&self, link: &mut Link, manual: bool) {
+        self.remote.release();
+        link.refresh_sent = true;
+        let v = video();
+        if manual {
+            self.remote.notify(match render::near_black() {
+                Ok(true) => "解码画面取样接近全黑。若桌面明亮，请检查主机采集和编码。",
+                Ok(false) => "解码画面中有颜色。若仍黑屏，可切换「Canvas 自绘」对照。",
+                Err(_) => "浏览器暂时无法读取视频帧。",
+            });
+        }
+        if v.paused() {
+            play(&v);
+        }
+        if game_mode() && self.remote.ready.get() && element("app").has_attribute("data-trial-ms") {
+            self.remote.send("refresh");
+            if !manual {
+                self.remote
+                    .notify("已请求关键帧，画面正常后可重新启用控制。");
+            }
+        }
+    }
+
     fn tick(self: &Rc<Self>) {
         let mut current = self.link.borrow_mut();
         let Some(link) = current.as_mut() else {
@@ -565,12 +603,20 @@ impl App {
             return;
         }
         let drawing = self.canvas_sample(t);
+        let previous_native = link.native_frames;
+        if link.http.is_none() {
+            let q = v.get_video_playback_quality();
+            link.native_frames = q
+                .total_video_frames()
+                .saturating_sub(q.dropped_video_frames());
+        }
         if link.drawing != drawing.is_some() {
             link.drawing = drawing.is_some();
             self.remote.monitor.reset();
-            link.frames = 0;
+            // The video element was already playing behind the canvas. Its
+            // lifetime frame count is not evidence the stalled track resumed.
+            link.frames = if link.drawing { 0 } else { previous_native };
             link.sampled = t;
-            link.last_frame = t;
         }
         let (frames, width, height, transport) = if let Some(sample) = drawing {
             sample
@@ -578,18 +624,21 @@ impl App {
             let c = http::canvas();
             (rendered.get(), c.width(), c.height(), "WebCodecs")
         } else {
-            let q = v.get_video_playback_quality();
             (
-                q.total_video_frames()
-                    .saturating_sub(q.dropped_video_frames()),
+                link.native_frames,
                 v.video_width(),
                 v.video_height(),
                 "WebRTC",
             )
         };
+        if frames < link.frames {
+            link.frames = frames;
+            link.sampled = t;
+        }
         let advanced = frames > link.frames && width > 0 && height > 0;
         if advanced {
             link.last_frame = t;
+            link.refresh_sent = false;
             let rate = if t > link.sampled {
                 let measured = (frames - link.frames) as f64 * 1000.0 / (t - link.sampled).max(1.);
                 format!("{measured:.0} fps")
@@ -640,6 +689,22 @@ impl App {
                 text("perf-connection", &format!("{mode}ICE {}", ice(&link.peer)));
             }
             self.remote.measure(link, frames, t);
+            if link.http.is_none() {
+                self.sample_receiver(link);
+                show(
+                    "refresh-frame",
+                    game_mode()
+                        && self.remote.ready.get()
+                        && element("app").has_attribute("data-trial-ms"),
+                );
+                if state == State::Connected
+                    && (1500.0..4500.0).contains(&gap)
+                    && !link.refresh_sent
+                    && recover()
+                {
+                    self.refresh_rtc(link, false);
+                }
+            }
         }
         if gap > 2500. && link.live {
             self.remote.release();
@@ -712,6 +777,18 @@ pub fn start() -> JsResult<()> {
         panel(element("panel").has_attribute("hidden"))
     })?;
     event(&element("dismiss"), "click", || panel(false))?;
+    let a = app.clone();
+    event(&element("refresh-frame"), "click", move || {
+        if let Some(link) = a
+            .link
+            .borrow_mut()
+            .as_mut()
+            .filter(|l| l.live && l.http.is_none())
+        {
+            panel(false);
+            a.refresh_rtc(link, true);
+        }
+    })?;
     event(&element("exit-full"), "click", || doc().exit_fullscreen())?;
     let a = app.clone();
     event(&element("change"), "click", move || {

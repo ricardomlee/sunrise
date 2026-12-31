@@ -26,5 +26,5 @@ web-sys = { version = "=0.3.82", features = [
   "RtcIceGatheringState", "Performance", "VideoPlaybackQuality",
   "AbortController", "AbortSignal", "ReadableStream", "ReadableStreamDefaultReader", "VideoDecoder",
   "VideoDecoderConfig", "VideoDecoderInit", "EncodedVideoChunk", "EncodedVideoChunkInit",
-  "EncodedVideoChunkType", "VideoFrame", "CanvasRenderingContext2d", "HtmlCanvasElement",
+  "EncodedVideoChunkType", "VideoFrame", "CanvasRenderingContext2d", "HtmlCanvasElement", "ImageData",
 ] }

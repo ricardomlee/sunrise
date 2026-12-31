@@ -85,6 +85,7 @@ pub struct Stats {
     pub meter: crate::performance::Meter,
     pub route: crate::route::Route,
     pub game: bool,
+    pub request_idr: AtomicBool,
     #[cfg(all(windows, feature = "capture-windows"))]
     pub display: std::sync::OnceLock<crate::controls::Target>,
     pub finish: AtomicBool,
@@ -378,7 +379,6 @@ pub struct Frame {
 
 pub struct Feed {
     pub frames: mpsc::Receiver<Result<Frame>>,
-    pub request_idr: Arc<AtomicBool>,
 }
 
 impl Feed {
@@ -387,24 +387,19 @@ impl Feed {
             .await
             .context("previous capture worker still exiting")??;
         let (tx, frames) = mpsc::channel(1);
-        let request_idr = Arc::new(AtomicBool::new(false));
-        let flag = request_idr.clone();
         thread::Builder::new()
             .name("sunrise-capture".into())
             .spawn(move || {
                 let _lease = lease;
-                if let Err(err) = produce(stream, &tx, &flag) {
+                if let Err(err) = produce(stream, &tx) {
                     let _ = tx.blocking_send(Err(err));
                 }
             })?;
-        Ok(Self {
-            frames,
-            request_idr,
-        })
+        Ok(Self { frames })
     }
 }
 
-fn produce(stream: Stream, tx: &mpsc::Sender<Result<Frame>>, idr: &AtomicBool) -> Result<()> {
+fn produce(stream: Stream, tx: &mpsc::Sender<Result<Frame>>) -> Result<()> {
     if tx.is_closed() {
         return Ok(());
     }
@@ -418,7 +413,7 @@ fn produce(stream: Stream, tx: &mpsc::Sender<Result<Frame>>, idr: &AtomicBool) -
             .inspect_err(|_| stream.stats.display_error.store(true, Ordering::Release))?;
         let source = Source::Parsec(lease.binding);
         // capture() drops WGC and the encoder before the lease is released.
-        let result = capture(&stream, source, tx, idr);
+        let result = capture(&stream, source, tx);
         if result.is_err()
             && (stream.source.verify_display().is_err() || source.verify_display().is_err())
         {
@@ -427,15 +422,10 @@ fn produce(stream: Stream, tx: &mpsc::Sender<Result<Frame>>, idr: &AtomicBool) -
         lease.allow_reconnect = result.is_ok() && !stream.stats.finish.load(Ordering::Acquire);
         return result;
     }
-    capture(&stream, stream.source, tx, idr)
+    capture(&stream, stream.source, tx)
 }
 
-fn capture(
-    stream: &Stream,
-    source: Source,
-    tx: &mpsc::Sender<Result<Frame>>,
-    idr: &AtomicBool,
-) -> Result<()> {
+fn capture(stream: &Stream, source: Source, tx: &mpsc::Sender<Result<Frame>>) -> Result<()> {
     if tx.is_closed() {
         return Ok(());
     }
@@ -502,7 +492,7 @@ fn capture(
             next = (next + interval).max(Instant::now());
             continue;
         }
-        if idr.swap(false, Ordering::Relaxed) {
+        if stream.stats.request_idr.swap(false, Ordering::Relaxed) {
             camera.request_idr()?;
         }
         let begin = Instant::now();

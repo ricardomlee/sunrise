@@ -114,6 +114,16 @@ async fn run(host: Arc<Host>, mut ws: WebSocket) {
                         if held.is_some(){"input on"}else{"input error"}
                     }
                     "input on"|"audio on"=>"denied",
+                    "refresh"=>{
+                        if stats.game && stats.trial.as_ref().is_some_and(|log| log.refresh()) {
+                            stats.request_idr.store(true, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
+                    _ if msg.starts_with("rx ")=>{
+                        if let Some(log)=&stats.trial { log.received(&msg[3..]); }
+                        continue;
+                    }
                     _ if msg.starts_with("paint ")=>{
                         if let Some(log)=&stats.trial { log.painted(&msg[6..]); }
                         continue;

@@ -9,7 +9,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -52,6 +52,8 @@ impl Journal {
             number: self.next.fetch_add(1, Ordering::Relaxed),
             transport,
             counters: Mutex::default(),
+            last_refresh: Mutex::default(),
+            rtp_packets: AtomicU64::new(0),
         };
         c.write("requested", json!({"profile":format!("{quality:?}")}));
         c
@@ -71,6 +73,34 @@ struct Counters {
     submitted: u64,
     skipped: u64,
     renderer: Option<&'static str>,
+    receiver: Option<Value>,
+}
+
+// Cumulative counters from one video receiver, sampled independently of the
+// host interval. Accept no free-form fields, addresses or track identifiers.
+fn receiver(fields: &str) -> Option<Value> {
+    let mut words = fields.split(' ');
+    let mut row = json!({});
+    for key in [
+        "packets",
+        "lost",
+        "frames",
+        "decoded",
+        "dropped",
+        "keyframes",
+        "pli",
+        "nack",
+    ] {
+        let word = words.next()?;
+        row[key] = if word == "-" {
+            Value::Null
+        } else if key == "lost" {
+            json!(word.parse::<i32>().ok()?)
+        } else {
+            json!(word.parse::<u32>().ok()?)
+        };
+    }
+    words.next().is_none().then_some(row)
 }
 
 impl Counters {
@@ -102,6 +132,8 @@ pub struct Connection {
     number: u32,
     transport: &'static str,
     counters: Mutex<Counters>,
+    last_refresh: Mutex<Option<Instant>>,
+    rtp_packets: AtomicU64,
 }
 
 impl Journal {
@@ -195,6 +227,33 @@ impl Connection {
         self.counters.lock().unwrap().submitted += 1;
     }
 
+    pub fn sent_rtp(&self) {
+        self.rtp_packets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn received(&self, fields: &str) {
+        if self.transport == "webrtc"
+            && let Some(row) = receiver(fields)
+        {
+            self.counters.lock().unwrap().receiver = Some(row);
+        }
+    }
+
+    // Limit extra IDRs even if the companion is detached and reattached.
+    // RTCP feedback from the peer remains independent.
+    pub fn refresh(&self) -> bool {
+        let mut last = self.last_refresh.lock().unwrap();
+        if self.transport != "webrtc"
+            || last.is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+        {
+            return false;
+        }
+        *last = Some(Instant::now());
+        drop(last);
+        self.event("refresh_requested");
+        true
+    }
+
     // Browser feedback uses the authenticated companion and a closed vocabulary.
     pub fn painted(&self, source: &str) {
         let renderer = match (self.transport, source) {
@@ -217,7 +276,12 @@ impl Connection {
             };
             (std::mem::replace(&mut *c, next), now)
         };
-        self.write(event, window.row(now));
+        let mut row = window.row(now);
+        if self.transport == "webrtc" {
+            row["rtp_packets_sent"] = json!(self.rtp_packets.swap(0, Ordering::Relaxed));
+            row["rx"] = window.receiver.unwrap_or(Value::Null);
+        }
+        self.write(event, row);
     }
 }
 
@@ -225,6 +289,37 @@ impl Connection {
 mod tests {
     use super::*;
     use axum::http::HeaderMap;
+
+    #[test]
+    fn receiver_fields_are_bounded_optional_and_video_only() {
+        let fields = "340 -1 45 42 3 2 - 4";
+        let row = receiver(fields).unwrap();
+        assert_eq!(row["lost"], -1);
+        assert_eq!(row["decoded"], 42);
+        assert!(row["pli"].is_null());
+        for bad in [
+            "1 2 3 4",
+            "1 2 3 4 5 6 7 8 9",
+            "secret 0 0 0 0 0 0 0",
+            "1 2 -3 4 5 6 7 8",
+            "4294967296 2 3 4 5 6 7 8",
+        ] {
+            assert!(receiver(bad).is_none());
+        }
+        let root = tempfile::tempdir().unwrap();
+        let j = Journal::create(root.path(), false).unwrap();
+        let rtc = j.connection(Quality::Game60, "webrtc");
+        let http = j.connection(Quality::Game60, "webcodecs");
+        assert!(rtc.refresh());
+        assert!(!rtc.refresh() && !http.refresh());
+        rtc.received(fields);
+        rtc.received("bad");
+        http.received(fields);
+        assert!(http.counters.lock().unwrap().receiver.is_none());
+        assert_eq!(rtc.counters.lock().unwrap().receiver.as_ref(), Some(&row));
+        rtc.sample("sample");
+        assert!(rtc.counters.lock().unwrap().receiver.is_none());
+    }
 
     #[test]
     fn repeated_texture_is_encoded_but_not_fresh() {

@@ -32,6 +32,7 @@
       <div><b id="perf-play">—</b><span id="perf-play-label">播放 fps</span></div>
     </div>
     <dl>
+      <dt id="perf-rx-label" hidden>累计收包 / 收帧 / 解码</dt><dd id="perf-rx" hidden>—</dd>
       <dt id="perf-capture-label">采集</dt><dd id="perf-capture">—</dd>
       <dt>编码均值 / 峰值</dt><dd id="perf-encode">—</dd>
       <dt>主机排队</dt><dd id="perf-queue">—</dd>
@@ -92,6 +93,7 @@
     </select>
   </label>
   <label id="rtc-choice" class="row" hidden for="rtc-fast">Canvas 自绘 · 即时切换<input id="rtc-fast" type="checkbox"></label>
+  <button id="refresh-frame" hidden title="仅在浏览器内检查当前视频帧并释放控制，画面和检查结果不会上传">检查黑屏并请求关键帧</button>
   <label id="level" class="row" hidden for="volume">音量
     <input id="volume" type="range" min="0" max="100" value="70"><output id="gain">70%</output>
   </label>
