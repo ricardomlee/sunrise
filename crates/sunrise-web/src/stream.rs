@@ -100,13 +100,19 @@ pub async fn run(mut rtc: Rtc, socket: UdpSocket, source: Stream) -> Result<()> 
                                 .is_some();
                         track = Some((m.mid, pt, immediate));
                     }
-                    Event::Connected => tracing::info!("WebRTC connected"),
+                    Event::Connected => {
+                        source.stats.event("rtc_connected");
+                        tracing::info!("WebRTC connected");
+                    }
                     Event::KeyframeRequest(_) => {
                         if let Some(f) = feed.as_ref() {
                             f.request_idr.store(true, Ordering::Relaxed);
                         }
                     }
-                    Event::IceConnectionStateChange(IceConnectionState::Disconnected) => break,
+                    Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
+                        source.stats.event("ice_disconnected");
+                        break;
+                    }
                     _ => {}
                 }
                 continue;
@@ -118,6 +124,11 @@ pub async fn run(mut rtc: Rtc, socket: UdpSocket, source: Stream) -> Result<()> 
             deadline = Instant::now() + Duration::from_secs(15);
         }
         if Instant::now() >= deadline {
+            source.stats.event(if feed.is_some() {
+                "video_timeout"
+            } else {
+                "rtc_setup_timeout"
+            });
             bail!("timeout waiting for ICE, DTLS or video");
         }
         tokio::select! {
@@ -144,6 +155,9 @@ pub async fn run(mut rtc: Rtc, socket: UdpSocket, source: Stream) -> Result<()> 
                     writer = writer.playout_delay(zero, zero);
                 }
                 writer.write(pt,now,MediaTime::from_90khz(ticks),frame.data)?;
+                if let Some(log) = &source.stats.trial {
+                    log.submitted();
+                }
                 deadline=now+Duration::from_secs(10);
             }
             _=tokio::time::sleep_until(timeout.min(deadline).into())=>{
@@ -233,7 +247,7 @@ mod rtc_smoke {
         peer.sdp_api()
             .accept_answer(pending, SdpAnswer::from_sdp_string(&answer)?)?;
         tokio::select! {
-            result=run(rtc,host,Stream::new(crate::video::Source::File,crate::video::Quality::Game60))=>{result?;bail!("host exited before 30 frames");}
+            result=run(rtc,host,Stream::new(crate::video::Source::File,crate::video::Quality::Game60,None))=>{result?;bail!("host exited before 30 frames");}
             result=read_frames(peer,viewer,negotiated)=>result,
             _=tokio::time::sleep(Duration::from_secs(8))=>bail!("loopback timeout"),
         }

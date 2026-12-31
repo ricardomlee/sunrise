@@ -80,6 +80,7 @@ impl Quality {
 
 #[derive(Default)]
 pub struct Stats {
+    pub trial: Option<crate::trial::Connection>,
     pub bytes: AtomicU64,
     pub meter: crate::performance::Meter,
     pub route: crate::route::Route,
@@ -88,6 +89,14 @@ pub struct Stats {
     pub display: std::sync::OnceLock<crate::controls::Target>,
     pub finish: AtomicBool,
     pub display_error: AtomicBool,
+}
+
+impl Stats {
+    pub fn event(&self, category: &'static str) {
+        if let Some(log) = &self.trial {
+            log.event(category);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -99,11 +108,12 @@ pub struct Stream {
     pub displays: Option<crate::parsec::managed::Client>,
 }
 impl Stream {
-    pub fn new(source: Source, quality: Quality) -> Self {
+    pub fn new(source: Source, quality: Quality, trial: Option<crate::trial::Connection>) -> Self {
         Self {
             source,
             quality,
             stats: Arc::new(Stats {
+                trial,
                 game: quality.game(),
                 ..Stats::default()
             }),
@@ -486,6 +496,9 @@ fn capture(
         // request. Dropping already encoded P frames would break the GOP.
         if stream.stats.game && tx.capacity() == 0 {
             stream.stats.meter.skip();
+            if let Some(log) = &stream.stats.trial {
+                log.skipped();
+            }
             next = (next + interval).max(Instant::now());
             continue;
         }
@@ -510,6 +523,9 @@ fn capture(
             ensure!(binding.on_console(), "Parsec console no longer active");
         }
         ensure!(!frame.data.is_empty(), "empty H.264 access unit");
+        if let Some(log) = &stream.stats.trial {
+            log.produced(timing, begin);
+        }
         let size = frame.data.len() as u64;
         if tx
             .blocking_send(Ok(Frame {
@@ -551,10 +567,10 @@ mod tests {
             Quality::Balanced,
             Quality::Saver,
         ] {
-            assert!(!Stream::new(Source::File, quality).stats.game);
+            assert!(!Stream::new(Source::File, quality, None).stats.game);
         }
         for quality in [Quality::Game60, Quality::Game120] {
-            assert!(Stream::new(Source::File, quality).stats.game);
+            assert!(Stream::new(Source::File, quality, None).stats.game);
         }
     }
 
@@ -582,7 +598,7 @@ mod tests {
     #[tokio::test]
     async fn capture_must_wait_for_previous_worker() {
         let finishing = CAPTURE.acquire().await.unwrap();
-        let waiting = Feed::start(Stream::new(Source::File, Quality::Host));
+        let waiting = Feed::start(Stream::new(Source::File, Quality::Host, None));
         tokio::pin!(waiting);
         assert!(
             tokio::time::timeout(Duration::from_millis(30), &mut waiting)

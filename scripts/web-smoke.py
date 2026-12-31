@@ -4,8 +4,10 @@ Run from the repository root after building the host with embedded assets.
 Does not capture a desktop, access Tailscale, or print the private URL.
 """
 import argparse
+import json
 import os
 import subprocess
+import tempfile
 import threading
 from pathlib import Path
 from urllib.request import build_opener, ProxyHandler, Request
@@ -791,6 +793,81 @@ def test_trial(browser, host_path, env):
         host.wait(timeout=8)
 
 
+def test_trial_diagnostics(browser, host_path, env, strict):
+    """Real local RTC, an interrupted peer and a rejected offer. No desktop."""
+    origin = "http://127.0.0.1:18092"
+    cmd = [str(host_path), "--trial"] + (["--rtc-only"] if strict else [])
+    with tempfile.TemporaryDirectory(dir=OUT) as work:
+        env = dict(env, SUNRISE_H264_PATH=str(Path(env["SUNRISE_H264_PATH"]).resolve()))
+        host = subprocess.Popen(cmd, cwd=work, env=env, stdout=subprocess.PIPE,
+                                encoding="utf-8", errors="replace")
+        try:
+            link = next(line.strip() for line in host.stdout if line.startswith(origin + "/#"))
+            threading.Thread(target=lambda: list(host.stdout), daemon=True).start()
+            frames, errors, ids = [], [], []
+            page = browser.new_page(viewport={"width": 720, "height": 500})
+            page.set_default_timeout(12500)
+            page.on("pageerror", lambda e: errors.append(e))
+            page.on("request", lambda r: frames.append(1) if r.url.endswith("/frames") else None)
+            page.on("response", lambda r: ids.append(r.headers["x-sunrise-session"])
+                    if "x-sunrise-session" in r.headers else None)
+            page.add_init_script("""window.RTCPeerConnection = class extends window.RTCPeerConnection {
+                constructor(...args) { super(...args); window.testPeer = this; }
+            }""")
+            page.goto(link)
+            page.locator("#metrics", has_text="WebRTC · Canvas").wait_for()
+            page.wait_for_timeout(1900)  # leave the performance panel off
+            page.evaluate("window.testPeer.close()")
+            if strict:
+                page.locator("#hint", has_text="仅限 WebRTC").wait_for()
+                assert page.locator("#mode-choice").is_hidden() and not frames
+                res = page.request.post(origin + "/frames", headers={
+                    "Origin": origin, "Authorization": "Bearer " + link.split("#")[1]})
+                assert res.status == 403
+            else:
+                page.locator("#metrics", has_text="WebCodecs").wait_for()
+                page.locator("#performance").click()
+                page.locator("#perf-connection", has_text="连接已关闭").wait_for()
+                page.wait_for_timeout(1700)
+                with page.expect_response(lambda r: r.url.endswith("/stop") and r.status == 204):
+                    page.locator("#stop").click()
+            # Pass an invalid offer to the actual host. Keep the real headers.
+            page.route("**/offer", lambda route: route.continue_(post_data="invalid"))
+            page.locator("#connect").click()
+            if strict:
+                page.locator("#hint", has_text="拒绝了视频协商").wait_for()
+                assert not frames
+            else:
+                page.locator("#metrics", has_text="WebCodecs").wait_for()
+                assert len(frames) == 2
+                with page.expect_response(lambda r: r.url.endswith("/stop") and r.status == 204):
+                    page.locator("#stop").click()
+            page.close()
+            assert not errors
+        finally:
+            host.terminate()
+            host.wait(timeout=8)
+        report, = (Path(work) / "target/sunrise-trials").glob("*.jsonl")
+        raw = report.read_text(encoding="utf-8")
+        assert ids and not any(v in raw for v in [*ids, link.split("#")[1], "127.0.0.1", "Bearer", "v=0"])
+        rows = [json.loads(line) for line in raw.splitlines()]
+        assert rows[0]["rtc_only"] == strict
+        assert {"requested", "rtc_connected", "offer_rejected"} <= {r["event"] for r in rows}
+        # A peer close may reach the media task before the viewer's /stop.
+        assert any(r.get("stream") == 1 and r["event"] in ("stopped", "ended", "error") for r in rows)
+        assert any(r.get("renderer") == "canvas" for r in rows)
+        assert any(r.get("reason") == "connection_closed" for r in rows)
+        if strict:
+            assert not any(r.get("transport") == "webcodecs" for r in rows)
+        else:
+            assert any(r.get("reason") == "offer_422" for r in rows)
+            assert any(r.get("renderer") == "webcodecs" for r in rows)
+        samples = [r for r in rows if r.get("backend") == "file"]
+        assert any((r.get("submitted_fps") or 0) > 0 for r in samples)
+        assert all(r["encoded_fps"] is None and r["fresh_fps"] is None for r in samples)
+        print("PASS durable trial report, renderer, rejection and", "RTC-only" if strict else "fallback")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("host", type=Path)
@@ -833,6 +910,8 @@ def main():
             if args.recovery:
                 test_recovery(browser, link)
                 test_trial(browser, args.host.resolve(), env)
+                for strict in (True, False):
+                    test_trial_diagnostics(browser, args.host.resolve(), env, strict)
             browser.close()
     finally:
         host.terminate()

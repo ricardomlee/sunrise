@@ -116,6 +116,7 @@ select{font:inherit;background:#101118;color:#fff;border:1px solid #ffffff25;bor
 #perf-probe{font-size:16px}
 #perf-chain{display:block;color:#a7e6d4;font-size:11px;margin-top:3px}
 #perf-note{display:block;color:#b4b5c3;font-size:11px}
+#perf-connection{display:block;color:#ffba89;font-size:12px;margin-top:4px}
 @media(max-width:480px){
  #performance{margin-right:2px;padding:0 7px;font-size:12px;height:28px}
  #performance svg{display:none}

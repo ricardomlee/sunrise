@@ -114,6 +114,10 @@ async fn run(host: Arc<Host>, mut ws: WebSocket) {
                         if held.is_some(){"input on"}else{"input error"}
                     }
                     "input on"|"audio on"=>"denied",
+                    _ if msg.starts_with("paint ")=>{
+                        if let Some(log)=&stats.trial { log.painted(&msg[6..]); }
+                        continue;
+                    }
                     "meter"=>{
                         let route=stats.route.label(host.options.remote);
                         let Some(report)=stats.meter.report(route) else {continue};
@@ -169,6 +173,7 @@ mod tests {
     fn correct_secret_and_live_session_required_and_revocable() {
         let (stop, _) = oneshot::channel();
         let host = Host {
+            journal: None,
             options: Options::default(),
             origin: String::new(),
             bearer: "Bearer test".into(),

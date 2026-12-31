@@ -24,6 +24,7 @@ mod route;
 mod serve;
 mod sound;
 mod stream;
+mod trial;
 mod video;
 
 use anyhow::{Context, Result, ensure};
@@ -56,6 +57,7 @@ struct Session {
     stats: Arc<video::Stats>,
 }
 struct Host {
+    journal: Option<Arc<trial::Journal>>,
     origin: String,
     bearer: String,
     media_ip: Ipv4Addr,
@@ -124,6 +126,7 @@ impl Mode {
 
 #[derive(Clone, Copy, Default, Debug)]
 struct Options {
+    rtc_only: bool,
     remote: bool,
     audio: bool,
     input: bool,
@@ -140,6 +143,7 @@ impl Options {
                 "--audio" => opts.audio = true,
                 "--allow-input" => opts.input = true,
                 "--rtc-immediate" => opts.rtc_immediate = true,
+                "--rtc-only" => opts.rtc_only = true,
                 "--trial"
                 | "--bench-gpu"
                 | "--bench-window"
@@ -165,10 +169,14 @@ impl Options {
                     };
                 }
                 _ => anyhow::bail!(
-                    "usage: sunrise-web [--trial] [--rtc-immediate] [--tailscale] [--audio] [--allow-input] [--parsec | --manage-parsec] | --check-parsec | --probe-parsec | --check-managed-parsec | --probe-managed-parsec | --bench-gpu | --bench-window | --bench-replay"
+                    "usage: sunrise-web [--trial [--rtc-only]] [--rtc-immediate] [--tailscale] [--audio] [--allow-input] [--parsec | --manage-parsec] | --check-parsec | --probe-parsec | --check-managed-parsec | --probe-managed-parsec | --bench-gpu | --bench-window | --bench-replay"
                 ),
             }
         }
+        ensure!(
+            !opts.rtc_only || opts.mode == Mode::Trial,
+            "--rtc-only requires --trial"
+        );
         if opts.mode == Mode::Trial {
             ensure!(!opts.audio, "trial mode is silent");
             opts.rtc_immediate = true;
@@ -230,6 +238,15 @@ async fn main() -> Result<()> {
             .await
             .with_context(|| format!("{} unavailable", ports.local))?
     };
+    let journal = trial
+        .then(|| {
+            trial::Journal::create(
+                std::path::Path::new("target/sunrise-trials"),
+                options.rtc_only,
+            )
+        })
+        .transpose()
+        .context("cannot create the local trial report")?;
     // Absolute deadline for this host, shared by every viewer and reconnect.
     let expires = tokio::time::Instant::now() + TRIAL_TIME;
     let endpoint = serve::Endpoint::new(options.remote, ports)?;
@@ -246,6 +263,7 @@ async fn main() -> Result<()> {
     };
     let secret = hex::encode(rand::random::<[u8; 24]>());
     let host = Arc::new(Host {
+        journal,
         origin: origin.clone(),
         media_ip,
         bearer: format!("Bearer {secret}"),
@@ -262,7 +280,8 @@ async fn main() -> Result<()> {
             let page=include_str!("../public/index.html");
             if trial {
                 let remaining = expires.saturating_duration_since(tokio::time::Instant::now()).as_millis();
-                Html(page.replacen("id=\"app\"", &format!("id=\"app\" data-trial-ms=\"{remaining}\""),1)).into_response()
+                let strict = if options.rtc_only { " data-rtc-only" } else { "" };
+                Html(page.replacen("id=\"app\"", &format!("id=\"app\" data-trial-ms=\"{remaining}\"{strict}"),1)).into_response()
             } else { Html(page).into_response() }
         }))
         .route("/app.css",get(async || ([(header::CONTENT_TYPE,"text/css")],include_str!("../public/app.css"))))
@@ -305,6 +324,10 @@ async fn main() -> Result<()> {
     }
     // Revoke the session before removing the virtual output on Ctrl+C.
     drop(host.active.lock().unwrap().take());
+    if trial {
+        // The listener is gone. Give the media task a chance to flush the last interval.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), host.slot.acquire()).await;
+    }
     #[cfg(all(windows, feature = "capture-windows"))]
     if let Some(owner) = &mut manager {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), host.slot.acquire()).await;
@@ -346,7 +369,7 @@ async fn offer(
     sdp: String,
 ) -> Result<Response, StatusCode> {
     let guard = host.reserve(&h)?;
-    let stream = host.stream(&h)?;
+    let stream = host.stream(&h, "webrtc")?;
     let port = if host.options.mode.benchmark() {
         0
     } else if host.options.mode == Mode::Trial {
@@ -355,6 +378,7 @@ async fn offer(
         serve::NORMAL.udp
     };
     let socket = media_socket(host.media_ip, port).await.map_err(|e| {
+        stream.stats.event("udp_bind_failed");
         warn!("cannot bind media socket: {e}");
         StatusCode::SERVICE_UNAVAILABLE
     })?;
@@ -365,7 +389,10 @@ async fn offer(
         &sdp,
         host.options.rtc_immediate && stream.stats.game,
     )
-    .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    .map_err(|_| {
+        stream.stats.event("offer_rejected");
+        StatusCode::UNPROCESSABLE_ENTITY
+    })?;
     let id = host.start(
         guard,
         stream.stats.clone(),
@@ -384,7 +411,13 @@ async fn offer(
 
 async fn http_frames(State(host): State<Arc<Host>>, h: HeaderMap) -> Result<Response, StatusCode> {
     let guard = host.reserve(&h)?;
-    let stream = host.stream(&h)?;
+    if host.options.rtc_only {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let stream = host.stream(&h, "webcodecs")?;
+    if let Some(log) = &stream.stats.trial {
+        log.viewer_reason(&h);
+    }
     // Serve sets one source IP on the loopback proxy request. No lookup
     // for ambiguous headers. WebRTC uses the actual outgoing media path.
     if host.options.remote && h.get_all("x-forwarded-for").iter().count() == 1 {
@@ -410,7 +443,11 @@ async fn http_frames(State(host): State<Arc<Host>>, h: HeaderMap) -> Result<Resp
 }
 
 impl Host {
-    fn stream(&self, headers: &HeaderMap) -> Result<video::Stream, StatusCode> {
+    fn stream(
+        &self,
+        headers: &HeaderMap,
+        transport: &'static str,
+    ) -> Result<video::Stream, StatusCode> {
         let quality = video::Quality::parse(
             headers
                 .get("x-sunrise-quality")
@@ -424,7 +461,11 @@ impl Host {
         if self.options.mode.benchmark() && !quality.game() {
             return Err(StatusCode::BAD_REQUEST);
         }
-        let stream = video::Stream::new(self.source, quality);
+        let report = self
+            .journal
+            .as_ref()
+            .map(|log| log.connection(quality, transport));
+        let stream = video::Stream::new(self.source, quality, report);
         #[cfg(all(windows, feature = "capture-windows"))]
         let stream = {
             let mut stream = stream;
@@ -457,19 +498,35 @@ impl Host {
         task: impl Future<Output = Result<()>> + Send + 'static,
     ) -> String {
         let id = hex::encode(rand::random::<[u8; 16]>());
+        if let Some(log) = &stats.trial {
+            log.bind(&id);
+        }
         let (tx, rx) = oneshot::channel();
         *self.active.lock().unwrap() = Some(Session {
             id: id.clone(),
             stop: tx,
-            stats,
+            stats: stats.clone(),
             companion: None,
         });
         let host = self.clone();
         tokio::spawn(async move {
             let _guard = guard;
-            tokio::select! {
-                _=rx=>info!("viewer stopped"),
-                res=task=>if let Err(e)=res{warn!("stream ended: {e:#}")}
+            let periodic = async {
+                if let Some(log) = &stats.trial {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        log.sample("sample");
+                    }
+                }
+                std::future::pending::<()>().await
+            };
+            let end = tokio::select! {
+                _=rx=>{info!("viewer stopped"); "stopped"},
+                res=task=>if let Err(e)=res{warn!("stream ended: {e:#}"); "error"}else{"ended"},
+                _=periodic=>unreachable!(),
+            };
+            if let Some(log) = &stats.trial {
+                log.sample(end);
             }
             host.active.lock().unwrap().take();
         });
@@ -484,6 +541,9 @@ async fn stop(
 ) -> Result<StatusCode, StatusCode> {
     authorized(&host, &h)?;
     let session = host.active.lock().unwrap().take_if(|s| s.id == id);
+    if let Some(journal) = &host.journal {
+        journal.stop_reason(&id, &h);
+    }
     if let Some(session) = session {
         // A media handoff releases the old capture, but keeps its display warm.
         if h.get("x-sunrise-reconnect").is_none_or(|v| v != "1") {
@@ -536,6 +596,10 @@ mod tests {
     fn trial_has_an_independent_endpoint_and_explicit_input() {
         let trial = Options::parse(["--trial".into()].into_iter()).unwrap();
         assert!(trial.mode == Mode::Trial && trial.rtc_immediate);
+        assert!(!trial.rtc_only);
+        assert!(Options::parse(["--rtc-only".into()].into_iter()).is_err());
+        let strict = Options::parse(["--trial".into(), "--rtc-only".into()].into_iter()).unwrap();
+        assert!(strict.rtc_only && !strict.input && !strict.audio && !strict.remote);
         assert!(!trial.audio && !trial.input && !trial.remote);
         let remote = Options::parse(
             ["--trial", "--tailscale", "--allow-input"]
@@ -627,6 +691,7 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         let host = Arc::new(Host {
+            journal: None,
             origin: "http://localhost".into(),
             bearer: "Bearer test".into(),
             media_ip: Ipv4Addr::LOCALHOST,

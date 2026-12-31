@@ -241,7 +241,7 @@ impl App {
         rendered: Rc<Cell<u32>>,
     ) -> Result<(), Failure> {
         if !old.is_empty() {
-            let stopped = JsFuture::from(self.stop_session(key, old, true)?).await;
+            let stopped = JsFuture::from(self.stop_session(key, old, true, None)?).await;
             if stopped.is_err() && self.generation.get() == epoch {
                 // A failed stop must be retried with the same id. Never ask the
                 // server to stop an unknown viewer.
@@ -260,6 +260,9 @@ impl App {
         options.set_method("POST");
         options.set_signal(Some(&abort.signal()));
         let request = Request::new_with_str_and_init("/frames", &options)?;
+        if let Some(reason) = self.link.borrow().as_ref().and_then(|l| l.reason) {
+            reason.attach(&request)?;
+        }
         request
             .headers()
             .set("Authorization", &format!("Bearer {key}"))?;

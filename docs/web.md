@@ -121,6 +121,41 @@ counts draws and measures the synchronous draw call. Actual display time
 remains unknown. For lower bandwidth, choose **游戏 · 60 fps** and
 **应用并重连**. Neither profile changes the desktop refresh rate.
 
+### Confirming a WebRTC trial
+
+Add `--rtc-only` to a `--trial` command when measuring WebRTC. This option
+keeps the same access permissions. The host denies HTTP video requests and
+the viewer stops with the reason if WebRTC fails. The native video renderer
+is still available on the same WebRTC track. Without this option, automatic
+recovery stays enabled by default. **性能** shows the current ICE state or
+the reason for switching to WebCodecs. A manual WebCodecs choice is labeled
+separately.
+
+Every trial creates a new `target/sunrise-trials/trial-*.jsonl` under the
+host's working directory before opening a private endpoint. The directory
+must be writable. Normal launches do not create a report. Keep the report
+until you have checked the run. Do not save or forward the host console,
+which includes the private link.
+
+- Group records by `stream` within one file. `requested` identifies the selected
+  profile and transport. `rtc_connected` records a handshake. Only a non-null
+  `renderer` confirms that the connected browser reported frames advancing
+  on `canvas`, native `video` or `webcodecs`. The viewer sends this label on
+  its authenticated companion channel even with the panel closed.
+- Check `viewer_reason` for the browser's decision and the ICE state it saw
+  before closing the peer. If a connection never reaches the host or the
+  browser cannot report back, this information may only appear in the viewer.
+- For each interval, `fresh_fps` counts newly sampled textures, `encoded_fps`
+  includes repeats, and `submitted_fps` counts frames handed to the WebRTC
+  writer or HTTP response queue. Browser display rate is measured separately.
+  `mean_encode_us` only uses frames with encoder timing. File replay reports
+  null for capture and encoding. Counts survive intervals too short to show
+  a rate. For a session average, divide total counts by total measured time
+  using `duration_us`, including the final interval.
+- Rows are written about once a second and when a session ends. Force-killing
+  the host can lose the last interval. The report contains no URLs, IP
+  addresses, session keys, SDP, input events or media.
+
 ## Game mode
 
 Build with `scripts/build-web.ps1` and use the same host flags as above.

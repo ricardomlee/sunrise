@@ -41,6 +41,57 @@ fn input() -> HtmlInputElement {
 fn input_mode() -> HtmlInputElement {
     element("web-only").unchecked_into()
 }
+fn rtc_only() -> bool {
+    element("app").has_attribute("data-rtc-only")
+}
+
+// Read ICE before closing the peer. No candidates, addresses or raw JS errors
+// are included in diagnostics.
+fn ice(peer: &Peer) -> &'static str {
+    let state = js_sys::Reflect::get(peer, &"iceConnectionState".into())
+        .ok()
+        .and_then(|s| s.as_string());
+    [
+        "new",
+        "checking",
+        "connected",
+        "completed",
+        "disconnected",
+        "failed",
+        "closed",
+    ]
+    .into_iter()
+    .find(|s| Some(*s) == state.as_deref())
+    .unwrap_or("unknown")
+}
+
+#[derive(Clone, Copy)]
+struct Reason {
+    code: &'static str,
+    ice: &'static str,
+}
+
+impl Reason {
+    fn attach(self, request: &Request) -> JsResult<()> {
+        request.headers().set("x-sunrise-reason", self.code)?;
+        request.headers().set("x-sunrise-ice", self.ice)
+    }
+    fn label(self) -> String {
+        let why = match self.code {
+            "manual" => return "已选择直接使用 WebCodecs".into(),
+            "no_h264" => "浏览器未提供 H.264",
+            "offer_422" => "主机拒绝了视频协商",
+            "offer_503" => "主机无法绑定 UDP 端口",
+            "answer" => "浏览器未接受主机应答",
+            "connection_failed" => "WebRTC 连接失败",
+            "connection_closed" => "WebRTC 连接已关闭",
+            "connect_timeout" => "WebRTC 建连超时",
+            "first_frame_timeout" => "WebRTC 已连接，等待首帧超时",
+            _ => "WebRTC 画面停止更新",
+        };
+        format!("{why} · ICE {}", self.ice)
+    }
+}
 fn video() -> HtmlVideoElement {
     element("video").unchecked_into()
 }
@@ -85,7 +136,7 @@ fn display(state: &str, label: &str, hint: &str) {
     text("status", label);
     text("hint", hint);
     show("connect", state == "idle");
-    show("mode-choice", state == "idle");
+    show("mode-choice", state == "idle" && !rtc_only());
     show("stop", state != "idle");
     show("full", state == "live");
     show("performance", state == "live");
@@ -103,7 +154,13 @@ fn display(state: &str, label: &str, hint: &str) {
     }
 }
 
-fn post(url: &str, key: &str, body: &str, reconnect: bool) -> JsResult<js_sys::Promise> {
+fn post(
+    url: &str,
+    key: &str,
+    body: &str,
+    reconnect: bool,
+    reason: Option<Reason>,
+) -> JsResult<js_sys::Promise> {
     let options = RequestInit::new();
     options.set_method("POST");
     options.set_body(&body.into());
@@ -111,6 +168,9 @@ fn post(url: &str, key: &str, body: &str, reconnect: bool) -> JsResult<js_sys::P
         js_sys::Reflect::set(&options, &"keepalive".into(), &JsValue::TRUE)?;
     }
     let request = Request::new_with_str_and_init(url, &options)?;
+    if let Some(reason) = reason {
+        reason.attach(&request)?;
+    }
     request
         .headers()
         .set("Authorization", &format!("Bearer {key}"))?;
@@ -127,6 +187,7 @@ fn post(url: &str, key: &str, body: &str, reconnect: bool) -> JsResult<js_sys::P
 
 // Detach the callback before dropping its Rust closure, even during a retry.
 struct Link {
+    reason: Option<Reason>,
     peer: Peer,
     id: String,
     _on_track: Closure<dyn FnMut(RtcTrackEvent)>,
@@ -162,8 +223,14 @@ struct App {
 }
 
 impl App {
-    fn stop_session(&self, key: &str, id: &str, reconnect: bool) -> JsResult<js_sys::Promise> {
-        let stop = post("/stop", key, id, reconnect)?;
+    fn stop_session(
+        &self,
+        key: &str,
+        id: &str,
+        reconnect: bool,
+        reason: Option<Reason>,
+    ) -> JsResult<js_sys::Promise> {
+        let stop = post("/stop", key, id, reconnect, reason)?;
         self.pending.replace(Some(stop.clone()));
         Ok(stop)
     }
@@ -182,7 +249,7 @@ impl App {
             let response: Response = JsFuture::from(request).await?.dyn_into()?;
             if app.generation.get() != epoch {
                 if let Some(id) = response.headers().get("x-sunrise-session")? {
-                    let _ = JsFuture::from(post("/stop", &key, &id, false)?).await;
+                    let _ = JsFuture::from(post("/stop", &key, &id, false, None)?).await;
                 }
             }
             Ok(response.into())
@@ -205,7 +272,14 @@ impl App {
         self.generation.set(self.generation.get().wrapping_add(1));
         if let Some(link) = self.link.take() {
             if !link.id.is_empty() {
-                if let Ok(promise) = self.stop_session(&self.key.borrow(), &link.id, reconnect) {
+                let reason = if link.http.is_none() {
+                    link.reason
+                } else {
+                    None
+                };
+                if let Ok(promise) =
+                    self.stop_session(&self.key.borrow(), &link.id, reconnect, reason)
+                {
                     spawn_local(async move {
                         let _ = JsFuture::from(promise).await;
                     });
@@ -282,6 +356,7 @@ impl App {
         }) as Box<dyn FnMut(RtcTrackEvent)>);
         peer.set_ontrack(Some(on_track.as_ref().unchecked_ref()));
         self.link.replace(Some(Link {
+            reason: None,
             peer: peer.clone(),
             id: String::new(),
             _on_track: on_track,
@@ -321,26 +396,52 @@ impl App {
             if app.generation.get() != epoch {
                 return;
             }
-            if input_mode().checked() {
-                app.fallback();
+            if input_mode().checked() && !rtc_only() {
+                app.switch_or_stop("manual");
                 return;
             }
-            if let Err(e) = app.negotiate(peer, epoch, &key).await {
-                if epoch == app.generation.get() {
-                    if e.as_string().as_deref() == Some("fallback") {
-                        app.fallback();
-                        return;
-                    }
-                    app.close(
-                        &e.as_string()
-                            .unwrap_or_else(|| "协商失败，请检查主机窗口并重试。".into()),
-                    );
-                }
+            let result = app.negotiate(peer, epoch, &key).await;
+            if app.generation.get() != epoch {
+                return;
+            }
+            match result {
+                Ok(Some(code)) => app.switch_or_stop(code),
+                Ok(None) => (),
+                Err(e) => app.close(
+                    &e.as_string()
+                        .unwrap_or_else(|| "协商失败，请检查主机窗口并重试。".into()),
+                ),
             }
         });
     }
 
-    async fn negotiate(self: &Rc<Self>, peer: Peer, epoch: u32, key: &str) -> JsResult<()> {
+    fn switch_or_stop(self: &Rc<Self>, code: &'static str) {
+        let reason = {
+            let mut link = self.link.borrow_mut();
+            let Some(link) = link.as_mut().filter(|l| l.http.is_none()) else {
+                return;
+            };
+            let reason = Reason {
+                code,
+                ice: ice(&link.peer),
+            };
+            link.reason = Some(reason);
+            reason
+        };
+        if rtc_only() {
+            self.close(&format!("{}。仅限 WebRTC，已停止连接。", reason.label()));
+        } else {
+            text("perf-connection", &reason.label());
+            self.fallback();
+        }
+    }
+
+    async fn negotiate(
+        self: &Rc<Self>,
+        peer: Peer,
+        epoch: u32,
+        key: &str,
+    ) -> JsResult<Option<&'static str>> {
         let init = RtcRtpTransceiverInit::new();
         init.set_direction(RtcRtpTransceiverDirection::Recvonly);
         peer.add_transceiver_with_str_and_init("video", &init);
@@ -348,21 +449,23 @@ impl App {
             JsFuture::from(peer.create_offer()).await?.unchecked_into();
         let sdp = offer.get_sdp().ok_or("浏览器没有返回 SDP。")?;
         if !sdp.contains("H264/90000") {
-            return Err("fallback".into());
+            return Ok(Some("no_h264"));
         }
         JsFuture::from(peer.set_local_description(&offer)).await?;
         if self.generation.get() != epoch {
-            return Ok(());
+            return Ok(None);
         }
         // The browser initiates connectivity checks to the single ICE-lite host.
         let response = self
-            .open_session(epoch, key, post("/offer", key, &sdp, false)?)
+            .open_session(epoch, key, post("/offer", key, &sdp, false, None)?)
             .await?;
         if self.generation.get() != epoch {
-            return Ok(());
+            return Ok(None);
         }
-        if matches!(response.status(), 422 | 503) {
-            return Err("fallback".into());
+        match response.status() {
+            422 => return Ok(Some("offer_422")),
+            503 => return Ok(Some("offer_503")),
+            _ => {}
         }
         self.record_response(&response)?;
         let sdp = JsFuture::from(response.text()?)
@@ -370,14 +473,17 @@ impl App {
             .as_string()
             .ok_or("主机应答为空。")?;
         if self.generation.get() != epoch {
-            return Ok(());
+            return Ok(None);
         }
         let answer = RtcSessionDescriptionInit::new(RtcSdpType::Answer);
         answer.set_sdp(&sdp);
-        JsFuture::from(peer.set_remote_description(&answer))
+        if JsFuture::from(peer.set_remote_description(&answer))
             .await
-            .map_err(|_| JsValue::from_str("fallback"))?;
-        Ok(())
+            .is_err()
+        {
+            return Ok(Some("answer"));
+        }
+        Ok(None)
     }
 
     fn record_response(&self, response: &Response) -> JsResult<()> {
@@ -481,7 +587,8 @@ impl App {
                 "WebRTC",
             )
         };
-        if frames > link.frames && width > 0 && height > 0 {
+        let advanced = frames > link.frames && width > 0 && height > 0;
+        if advanced {
             link.last_frame = t;
             let rate = if t > link.sampled {
                 let measured = (frames - link.frames) as f64 * 1000.0 / (t - link.sampled).max(1.);
@@ -501,6 +608,9 @@ impl App {
                 display("live", "已连接", "");
                 if link.http.is_none() {
                     self.select_surface();
+                } else if let Some(reason) = link.reason.filter(|r| r.code != "manual") {
+                    self.remote
+                        .notify(&format!("{}，已切换到 WebCodecs。", reason.label()));
                 }
                 if link.rdp {
                     self.remote
@@ -515,6 +625,20 @@ impl App {
         let gap = t - link.last_frame;
         if link.live && !link.id.is_empty() {
             self.pulse(&link.id, t);
+            if advanced && self.remote.ready.get() && element("app").has_attribute("data-trial-ms")
+            {
+                self.remote.send(if link.http.is_some() {
+                    "paint webcodecs"
+                } else if link.drawing {
+                    "paint canvas"
+                } else {
+                    "paint video"
+                });
+            }
+            if link.http.is_none() && self.remote.monitor.active() {
+                let mode = if rtc_only() { "仅 WebRTC · " } else { "" };
+                text("perf-connection", &format!("{mode}ICE {}", ice(&link.peer)));
+            }
             self.remote.measure(link, frames, t);
         }
         if gap > 2500. && link.live {
@@ -531,16 +655,23 @@ impl App {
             // A working HTTP signaling path can survive a failed UDP route.
             // Sample the latest frame first so a late tick cannot trigger a switch.
             if matches!(state, State::Closed | State::Failed) || gap > limit {
-                if link.played && !recover() {
+                if link.played && !recover() && !rtc_only() {
                     drop(current);
                     self.close("视频已中断。自动恢复已关闭，请手动重连。");
                     return;
                 }
-                if link.played {
+                if link.played && !rtc_only() {
                     self.note_recovery();
                 }
+                let code = match state {
+                    State::Closed => "connection_closed",
+                    State::Failed => "connection_failed",
+                    _ if link.live => "stalled",
+                    State::Connected => "first_frame_timeout",
+                    _ => "connect_timeout",
+                };
                 drop(current);
-                self.fallback();
+                self.switch_or_stop(code);
                 return;
             }
         }

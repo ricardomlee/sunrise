@@ -120,7 +120,11 @@ async fn send_frames(source: Stream, tx: &mpsc::Sender<Bytes>, stage: &mut Stage
         }
         *stage = Stage::Backpressure;
         match tx.send_timeout(packet, Duration::from_secs(5)).await {
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some(log) = &source.stats.trial {
+                    log.submitted();
+                }
+            }
             Err(mpsc::error::SendTimeoutError::Closed(_)) => break,
             Err(mpsc::error::SendTimeoutError::Timeout(_)) => {
                 anyhow::bail!("viewer did not drain video data")
