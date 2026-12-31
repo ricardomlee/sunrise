@@ -3,6 +3,8 @@ use anyhow::{Context, Result, bail, ensure};
 use std::path::PathBuf;
 
 mod bitstream;
+#[cfg(any(windows, test))]
+mod desktop;
 mod metrics;
 #[cfg(any(windows, test))]
 mod pipeline;
@@ -12,20 +14,40 @@ mod verify;
 mod windows;
 
 const USAGE: &str = "\
-sunrise-media-engine [--source gpu|window] [--mode serial|pooled|async|all]
+sunrise-media-engine [--source gpu|window|monitor|dxgi|compare] [--mode serial|pooled|async|all]
     [--width 1920] [--height 1080] [--fps 120] [--mbps 24]
     [--warmup 60] [--frames 600] [--depth 2] [--verify-ffmpeg PATH]
     [--window-ms 3000] [--present-fps 120]
 sunrise-media-engine --replay FILE.h264 [--frames 600] [--warmup 60]
 
 gpu renders into encoder surfaces as fast as possible. window captures only
-a moving test window created by this process. fps is the encoder time base,
-not a claim about the display rate. replay measures CPU packet handling only.";
+a moving test window created by this process. monitor (WGC), dxgi and compare
+include full primary display capture. They cover it with the test pattern
+and use native dimensions. compare runs window, monitor and dxgi in order.
+fps sets the encoder time base. replay measures CPU packet handling only.";
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Source {
     Gpu,
     Window,
+    Monitor,
+    Dxgi,
+    Compare,
+}
+impl Source {
+    fn needs_display(self) -> bool {
+        matches!(self, Self::Monitor | Self::Dxgi | Self::Compare)
+    }
+    #[cfg(any(windows, test))]
+    fn runs(self) -> &'static [Self] {
+        match self {
+            Self::Gpu => &[Self::Gpu],
+            Self::Window => &[Self::Window],
+            Self::Monitor => &[Self::Monitor],
+            Self::Dxgi => &[Self::Dxgi],
+            Self::Compare => &[Self::Window, Self::Monitor, Self::Dxgi],
+        }
+    }
 }
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Mode {
@@ -33,7 +55,7 @@ enum Mode {
     Pooled,
     Async,
 }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Options {
     source: Source,
     modes: &'static [Mode],
@@ -47,6 +69,7 @@ struct Options {
     replay: Option<PathBuf>,
     verify: Option<PathBuf>,
     window_ms: Option<u32>,
+    explicit_size: bool,
     present_fps: Option<u32>,
 }
 
@@ -65,14 +88,20 @@ impl Options {
             replay: None,
             verify: None,
             window_ms: None,
+            explicit_size: false,
             present_fps: None,
         };
         let mut hardware = false;
+        let (mut width, mut height, mut explicit_mode, mut warmup) = (false, false, false, false);
         while let Some(flag) = args.next() {
             let v = args
                 .next()
                 .with_context(|| format!("missing value for {flag}"))?;
             hardware |= !matches!(flag.as_str(), "--frames" | "--warmup" | "--replay");
+            width |= flag == "--width";
+            height |= flag == "--height";
+            explicit_mode |= flag == "--mode";
+            warmup |= flag == "--warmup";
             match flag.as_str() {
                 "--verify-ffmpeg" => opt.verify = Some(v.into()),
                 "--replay" => opt.replay = Some(v.into()),
@@ -80,7 +109,10 @@ impl Options {
                     opt.source = match v.as_str() {
                         "gpu" => Source::Gpu,
                         "window" => Source::Window,
-                        _ => bail!("source must be gpu or window"),
+                        "monitor" => Source::Monitor,
+                        "dxgi" => Source::Dxgi,
+                        "compare" => Source::Compare,
+                        _ => bail!("unknown capture source"),
                     }
                 }
                 "--mode" => {
@@ -108,6 +140,21 @@ impl Options {
             !hardware || opt.replay.is_none(),
             "replay cannot measure hardware"
         );
+        if opt.source.needs_display() {
+            ensure!(
+                width == height,
+                "set both dimensions or use the display's native size"
+            );
+            opt.explicit_size = width;
+            if !explicit_mode {
+                opt.modes = &[Mode::Pooled];
+            }
+            if !warmup {
+                opt.warmup = 8;
+            }
+            opt.window_ms.get_or_insert(3000);
+            opt.present_fps.get_or_insert(opt.fps);
+        }
         for n in [opt.width, opt.height] {
             ensure!(
                 (128..=4096).contains(&n) && n % 2 == 0,
@@ -125,14 +172,14 @@ impl Options {
         ensure!((1..=4).contains(&opt.depth), "depth must be 1..4");
         if let Some(rate) = opt.present_fps {
             ensure!(
-                opt.source == Source::Window && (1..=480).contains(&rate),
-                "--present-fps requires window source and 1..480 Hz"
+                opt.source != Source::Gpu && (1..=480).contains(&rate),
+                "--present-fps requires a live source and 1..480 Hz"
             );
         }
         if let Some(limit) = opt.window_ms {
             ensure!(
-                opt.source == Source::Window && (100..=300_000).contains(&limit),
-                "--window-ms requires window source and 100..300000 ms"
+                opt.source != Source::Gpu && (100..=300_000).contains(&limit),
+                "--window-ms requires a live source and 100..300000 ms"
             );
         }
         if let Some(path) = &opt.verify {
@@ -176,6 +223,9 @@ mod tests {
             "--depth 5",
             "--frames 1",
             "--source desktop",
+            "--source dxgi --height 1080",
+            "--source compare --width 1920",
+            "--source monitor --replay abc",
             "--mode unknown",
             "--verify-ffmpeg ffmpeg",
             "--fps 0",
@@ -198,6 +248,27 @@ mod tests {
         .unwrap();
         assert_eq!(opt.present_fps, Some(144));
         assert_eq!(opt.fps, 120);
+    }
+    #[test]
+    fn compare_pins_live_workload_and_does_not_change_safe_defaults() {
+        let opt = Options::parse(["--source", "compare"].into_iter().map(String::from)).unwrap();
+        assert_eq!(
+            opt.source.runs(),
+            [Source::Window, Source::Monitor, Source::Dxgi]
+        );
+        assert_eq!(opt.modes, [Mode::Pooled]);
+        assert_eq!(
+            (opt.present_fps, opt.window_ms, opt.warmup),
+            (Some(120), Some(3000), 8)
+        );
+        assert!(!opt.explicit_size);
+        let old = Options::parse(["--source", "window"].into_iter().map(String::from)).unwrap();
+        assert!(!old.source.needs_display());
+        assert_eq!(old.source.runs(), [Source::Window]);
+        assert_eq!(
+            Options::parse(std::iter::empty()).unwrap().source,
+            Source::Gpu
+        );
     }
     #[test]
     fn compares_all_modes_by_default() {

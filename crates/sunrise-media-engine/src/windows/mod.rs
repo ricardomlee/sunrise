@@ -1,6 +1,10 @@
+mod capture;
 mod clock;
+mod display;
+mod dxgi;
 mod gpu;
 mod nvenc;
+mod wgc;
 mod window;
 
 use crate::{
@@ -10,11 +14,13 @@ use crate::{
     verify,
 };
 use anyhow::{Context, Result, ensure};
+use capture::Capture;
 use clock::{Clock, wait_any};
+use display::{Composition, Display};
 use gpu::Gpu;
 use nvenc::Encoder;
 use serde_json::json;
-use window::{Apartment, Capture};
+use window::Apartment;
 
 struct Run<'a> {
     opt: &'a Options,
@@ -43,9 +49,14 @@ struct Samples {
 impl Run<'_> {
     // Consume exactly one signal. Always prefer an already-complete output
     // over more work, including when no new WGC frames arrive.
-    fn retire_next(&self, q: &Pipeline) -> Result<bool> {
+    fn retire_next(&self, q: &Pipeline, wait_for_pending: bool) -> Result<bool> {
         let event = self.encoder.event(q.received % self.encoder.len());
-        match q.step() {
+        let step = if wait_for_pending {
+            Step::Retire
+        } else {
+            q.step()
+        };
+        match step {
             Step::Done => unreachable!(),
             Step::Retire => {
                 if let Some(e) = event {
@@ -54,15 +65,15 @@ impl Run<'_> {
                 Ok(true)
             }
             Step::Submit => {
-                if let Some(cap) = &self.capture {
-                    cap.event().wait()?;
+                if let Some(ready) = self.capture.as_ref().and_then(Capture::event) {
+                    ready.wait()?;
                 }
                 Ok(false)
             }
             Step::Either => {
                 let done = event.context("overlap needs async encoder")?;
-                if let Some(cap) = &self.capture {
-                    Ok(wait_any(&[done.handle(), cap.event().handle()])? == 0)
+                if let Some(ready) = self.capture.as_ref().and_then(Capture::event) {
+                    Ok(wait_any(&[done.handle(), ready.handle()])? == 0)
                 } else {
                     done.poll()
                 }
@@ -71,8 +82,8 @@ impl Run<'_> {
     }
 
     fn measure(&mut self, first: usize, count: usize, window_ms: Option<u32>) -> Result<Samples> {
-        if let Some(cap) = &self.capture {
-            self.last_source = cap.clear_pending(self.last_source)?;
+        if let Some(cap) = &mut self.capture {
+            self.last_source = cap.clear_pending(&self.clock, self.last_source)?;
         }
         let mut q = Pipeline::new(count, self.depth);
         let mut frames = Vec::with_capacity(count);
@@ -88,8 +99,10 @@ impl Run<'_> {
         let start = self.clock.now();
         let deadline = window_ms.map(|ms| start + u64::from(ms) * 10_000);
         let mut progress = start;
+        let mut wait_for_pending = false;
         while q.step() != Step::Done {
-            if self.retire_next(&q)? {
+            if self.retire_next(&q, wait_for_pending)? {
+                wait_for_pending = false;
                 let i = q.received % self.encoder.len();
                 let id = first + q.received;
                 let (locked, bytes, hw_status) =
@@ -119,12 +132,19 @@ impl Run<'_> {
             let i = q.sent % self.encoder.len();
             let id = (first + q.sent) as u32;
             let dst = self.encoder.input(i)?;
-            let mut frame = if let Some(cap) = &self.capture {
-                let Some(f) = cap.acquire(self.gpu, dst, &self.clock, self.last_source)? else {
-                    skipped += 1;
+            let mut frame = if let Some(cap) = &mut self.capture {
+                let pending = q.sent > q.received;
+                let Some(f) = cap.acquire(self.gpu, dst, &self.clock, self.last_source, pending)?
+                else {
+                    // With no new desktop image, wait for submitted work rather
+                    // than repeatedly polling duplication and delaying output.
+                    wait_for_pending = pending;
+                    if cap.event().is_some() {
+                        skipped += 1;
+                    }
                     ensure!(
                         self.clock.now() - progress < 50_000_000,
-                        "no fresh WGC frame for 5 seconds"
+                        "no fresh capture frame for 5 seconds"
                     );
                     continue;
                 };
@@ -169,17 +189,23 @@ impl Run<'_> {
     }
 }
 
-fn benchmark(opt: &Options, gpu: &Gpu, mode: Mode) -> Result<()> {
-    let watchdog = (opt.source == Source::Window).then(window::Watchdog::start);
-    if watchdog.is_some() {
-        eprintln!("window: initialize {mode:?} encoder");
+fn benchmark(
+    opt: &Options,
+    gpu: &Gpu,
+    source: Source,
+    display: Option<Display>,
+    mode: Mode,
+) -> Result<()> {
+    let live = source != Source::Gpu;
+    let watchdog = live.then(window::Watchdog::start);
+    if live {
+        eprintln!("{source:?}: initialize {mode:?} encoder");
     }
     let encoder = Encoder::new(gpu, opt, mode)?;
     let setup_registrations = encoder.registrations;
-    let capture = match opt.source {
-        Source::Gpu => None,
-        Source::Window => Some(Capture::start(gpu, opt.width, opt.height, opt.present_fps)?),
-    };
+    let capture = live
+        .then(|| Capture::start(gpu, opt, source, display))
+        .transpose()?;
     let depth = if mode == Mode::Async { opt.depth } else { 1 };
     let mut run = Run {
         opt,
@@ -202,8 +228,17 @@ fn benchmark(opt: &Options, gpu: &Gpu, mode: Mode) -> Result<()> {
     if watchdog.is_some() {
         eprintln!("window: measure");
     }
+    let composition = if live { Composition::read() } else { None };
     let sample = run.measure(opt.warmup, opt.frames, opt.window_ms)?;
-    let short_interval = run.capture.take().map(|cap| cap.requested_short_interval);
+    let dwm = Composition::delta(composition);
+    let (short_interval, dxgi) = run
+        .capture
+        .take()
+        .map(|cap| cap.report())
+        .unwrap_or_default();
+    if let Some(screen) = display {
+        screen.confirm()?;
+    }
     if watchdog.is_some() {
         eprintln!("window: flush encoder");
     }
@@ -232,6 +267,7 @@ fn benchmark(opt: &Options, gpu: &Gpu, mode: Mode) -> Result<()> {
         .iter()
         .filter(|f| f.locked - f.acquired > budget)
         .count();
+    let wgc = matches!(source, Source::Window | Source::Monitor);
     let copied = if mode == Mode::Serial {
         sample.frames.iter().map(|f| f.bytes as u64).sum()
     } else {
@@ -240,15 +276,17 @@ fn benchmark(opt: &Options, gpu: &Gpu, mode: Mode) -> Result<()> {
     println!(
         "{}",
         json!({
-            "benchmark":"d3d11_nvenc","adapter":gpu.name,"source":format!("{:?}",opt.source).to_lowercase(),
+            "benchmark":"d3d11_nvenc","adapter":gpu.name,"source":format!("{source:?}").to_lowercase(),
+            "primary_display":display.is_some(),"display_hz":display.and_then(|d|d.refresh_hz),
+            "remote_session":display.map(|d|d.remote),"dwm":dwm,"dxgi":dxgi,
             "mode":format!("{mode:?}").to_lowercase(),"width":opt.width,"height":opt.height,"fps_timebase":opt.fps,
             "mbps_target":opt.mbps,"warmup":opt.warmup,"depth":depth,"in_flight_peak":sample.peak,
             "registered_at_setup":setup_registrations,"registrations_in_run":sample.registrations,
             "owner_rust_allocations":sample.allocations,"bitstream_copy_bytes":copied,
             "elapsed_ms":sample.elapsed_ticks as f64/10_000.,"frame_cap":opt.frames,"window_ms":opt.window_ms,
             "present_fps":opt.present_fps,"present_busy":sample.counts.busy,
-            "presents":sample.counts.presents,"occluded":sample.counts.occluded,"wgc_notifications":sample.counts.notifications,
-            "wgc_replaced":sample.replaced,"wgc_skipped":sample.skipped,"wgc_short_interval":short_interval,
+            "presents":sample.counts.presents,"occluded":sample.counts.occluded,"wgc_notifications":wgc.then_some(sample.counts.notifications),
+            "wgc_replaced":wgc.then_some(sample.replaced),"wgc_skipped":wgc.then_some(sample.skipped),"wgc_short_interval":short_interval,
             "acquire_over_frame_budget":acquire_over,
             "warmup_decoded":opt.verify.as_ref().map(|_|verify::COUNT),"over_frame_budget":over,"result":results,
         })
@@ -257,15 +295,37 @@ fn benchmark(opt: &Options, gpu: &Gpu, mode: Mode) -> Result<()> {
 }
 
 pub fn run(opt: &Options) -> Result<()> {
-    let _apartment = if opt.source == Source::Window {
-        Some(Apartment::enter()?)
-    } else {
-        None
-    };
-    let gpu = Gpu::new(opt.source == Source::Window)?;
+    let mut opt = opt.clone();
+    let display = opt
+        .source
+        .needs_display()
+        .then(|| Display::bind(&mut opt))
+        .transpose()?;
+    let _apartment = matches!(
+        opt.source,
+        Source::Window | Source::Monitor | Source::Compare
+    )
+    .then(Apartment::enter)
+    .transpose()?;
+    let gpu = Gpu::new(opt.source != Source::Gpu)?;
+    let mut failures = 0;
     for &mode in opt.modes {
-        benchmark(opt, &gpu, mode)
-            .with_context(|| format!("{:?} {mode:?} benchmark", opt.source))?;
+        for &source in opt.source.runs() {
+            if let Some(screen) = display {
+                screen.confirm()?;
+            }
+            if let Err(e) = benchmark(&opt, &gpu, source, display, mode) {
+                if opt.source != Source::Compare {
+                    return Err(e).with_context(|| format!("{source:?} {mode:?} benchmark"));
+                }
+                eprintln!("{source:?} {mode:?} failed: {e:#}");
+                failures += 1;
+            }
+        }
     }
+    ensure!(
+        failures == 0,
+        "{failures} capture runs failed, see per-source diagnostics"
+    );
     Ok(())
 }

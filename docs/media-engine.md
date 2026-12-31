@@ -2,8 +2,8 @@
 
 This standalone executable isolates the time from a new picture to a readable
 H.264 access unit. It does not start the host, connect to a client, change
-display settings, record a screen or write video. The existing Web and
-Moonlight paths are unchanged.
+display settings or write video. Full-display capture is opt-in. The existing
+Web and Moonlight paths are unchanged.
 
 ## Run on Windows x64
 
@@ -72,7 +72,57 @@ completion. No mapped texture is reused by D3D11. The consumer cannot retain
 a borrowed packet after unlock. Driver-internal format conversion, copies
 and driver allocations are outside the benchmark's accounting.
 
-## Time-limited window samples
+## Compare three capture sources
+
+**The monitor and DXGI cases capture the entire primary display.** A
+borderless, non-activating test pattern covers the primary screen during
+each run. Notifications or other overlays may still appear in the captured
+image. All processing is local. No frame is saved or sent over the network.
+The optional decoder reads only warmup samples through a local pipe.
+
+```powershell
+$bench = ".\target\release\sunrise-media-engine.exe"
+& $bench --source compare --mode pooled --fps 120 --mbps 24 `
+    --present-fps 120 --warmup 8 --window-ms 6000 --frames 1200
+```
+
+The command resolves the primary monitor once and runs these cases in
+sequence, with the same native dimensions, pattern, presenter, GPU copy,
+encoder settings and one in-flight frame. Each successful case prints a
+JSON line. A failed case prints a diagnostic on stderr and the overall
+command returns nonzero. There is no silent fallback to another display
+or capture API.
+
+| JSON source | Capture target | Update timestamp |
+| --- | --- | --- |
+| `window` | WGC CreateForWindow on the test window | WGC SystemRelativeTime |
+| `monitor` | WGC CreateForMonitor on its display | WGC SystemRelativeTime |
+| `dxgi` | DXGI Desktop Duplication on the same output | LastPresentTime in QPC ticks, converted to 100 ns |
+
+The `compare`, `monitor` and `dxgi` sources default to pooled mode,
+eight warmup frames, three seconds per sample and a paced presenter at
+the requested encoder time base. Supplying width and height together
+asserts that they match the display. The stand-alone `window` source
+still captures only its own window at the requested dimensions.
+
+DXGI requires an unrotated output available on the encoder adapter.
+The benchmark keeps the acquired desktop frame until immediately before
+the next acquisition and releases the final frame at teardown. Only
+fresh desktop updates enter the encoder. In `dxgi`, `acquired` includes
+pointer-only and stale acquisitions. `accumulated_extra` counts additional
+desktop updates combined by Windows, and `timeouts` counts waits or polls
+with no image. None of these counts are additional encoded frames.
+`desktop_in_system_memory` is reported by DXGI. No CPU pixel mapping or
+cross-adapter transfer is added by the benchmark.
+
+`display_hz` and `remote_session` describe the test environment.
+`dwm.frames` and `dwm.refreshes` are changes in session-wide DWM counters
+across the timed sample, not a per-monitor scanout measurement. DWM rate
+fields are reported ratios, not measured output rates. Unsupported timing
+data is null. Compare these counters with `presents`, `wgc_notifications`,
+`dxgi.acquired` and `result.frames` to separate stages.
+
+## Time-limited live samples
 
 For an unknown or slow display, `--window-ms` sets a wall-time target per
 mode. The benchmark stops accepting pictures once a completion reaches the
@@ -109,9 +159,9 @@ and include scheduling. They are not GPU kernel timings. Repeat trials with the 
 * `result.completed_fps` counts completion intervals. `over_frame_budget`
   counts source-to-bitstream latencies above the requested frame period.
   Compare P99 and throughput together when choosing the smallest useful depth.
-* `result.ms.source_to_bitstream` starts at the WGC compositor timestamp
+* `result.ms.source_to_bitstream` starts at the capture API timestamp
   or immediately before an offscreen draw. It ends when the bitstream
-  is locked. `acquire_to_bitstream` excludes the WGC delivery delay.
+  is locked. `acquire_to_bitstream` excludes the capture delivery delay.
   If any compositor timestamp is ahead of local acquisition, both
   source-based latency distributions and `over_frame_budget` are null for
   the entire run. Inspect `result.source_ahead_frames` and

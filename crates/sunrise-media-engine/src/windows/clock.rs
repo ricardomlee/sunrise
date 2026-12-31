@@ -19,11 +19,11 @@ impl Clock {
     pub fn now(&self) -> u64 {
         let mut ticks = 0;
         unsafe { QueryPerformanceCounter(&mut ticks) }.expect("QPC");
-        if self.0 == 10_000_000 {
-            ticks as u64
-        } else {
-            (ticks as u128 * 10_000_000 / self.0 as u128) as u64
-        }
+        self.timestamp(ticks as u64)
+    }
+
+    pub fn timestamp(&self, ticks: u64) -> u64 {
+        crate::desktop::ticks_100ns(ticks, self.0)
     }
 }
 

@@ -9,7 +9,7 @@ use ::windows::{
     },
     core::Interface,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 pub struct Gpu {
     pub device: ID3D11Device,
@@ -20,6 +20,8 @@ pub struct Gpu {
 pub struct Surface {
     pub texture: ID3D11Texture2D,
     pub view: ID3D11RenderTargetView,
+    width: u32,
+    height: u32,
 }
 
 impl Gpu {
@@ -101,9 +103,30 @@ impl Gpu {
         };
         let texture = texture.context("missing GPU texture")?;
         Ok(Surface {
+            width,
+            height,
             view: self.view(&texture)?,
             texture,
         })
+    }
+
+    // Both screen sources enqueue the same GPU copy before NVENC maps
+    // its own surface. Reject a changed source instead of issuing a void
+    // CopyResource call with incompatible dimensions.
+    pub fn copy_surface(&self, dst: &Surface, input: &ID3D11Texture2D) -> Result<()> {
+        let mut desc = Default::default();
+        unsafe { input.GetDesc(&mut desc) };
+        ensure!(
+            desc.Width == dst.width
+                && desc.Height == dst.height
+                && desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
+                && desc.SampleDesc.Count == 1
+                && desc.ArraySize == 1
+                && desc.MipLevels == 1,
+            "incompatible capture texture"
+        );
+        unsafe { self.context.CopyResource(&dst.texture, input) };
+        Ok(())
     }
 
     // One deterministic workload for both the off-screen and window runs.
