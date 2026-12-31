@@ -87,6 +87,10 @@ impl Gpu {
     }
 
     pub fn surface(&self, width: u32, height: u32) -> Result<Surface> {
+        self.surface_with_flags(width, height, 0)
+    }
+
+    pub fn surface_with_flags(&self, width: u32, height: u32, misc: u32) -> Result<Surface> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
@@ -99,6 +103,7 @@ impl Gpu {
             },
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+            MiscFlags: misc,
             ..Default::default()
         };
         let mut texture = None;

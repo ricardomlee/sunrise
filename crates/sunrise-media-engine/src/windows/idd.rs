@@ -1,7 +1,8 @@
 //! Private ABI between the WDK callbacks and the Rust NVENC worker. Only
 //! aggregate JSON crosses this boundary. One worker lives on one thread.
+mod shared;
 mod swapchain;
-pub(crate) use swapchain::swapchain_control;
+pub(crate) use swapchain::worker_control;
 
 use super::{
     clock::Clock,
@@ -32,6 +33,7 @@ struct Worker {
     control: Option<Control>,
 }
 struct Control {
+    origin: Origin,
     verify: bool,
     warmup: Option<Vec<u8>>,
 }
@@ -65,7 +67,7 @@ impl Worker {
             ensure!(self.run.is_none(), "duplicate start");
             let (origin, verify) = match &self.control {
                 None => (Origin::IddCx, false),
-                Some(c) => (Origin::Swapchain, c.verify),
+                Some(c) => (c.origin, c.verify),
             };
             self.run = Some(Run::new(&self.gpu, &self.clock, origin, verify)?);
         }

@@ -1,13 +1,17 @@
 //! A producer for the actual worker ABI, with no WDF, desktop or monitor.
 //! Each unbound composition chain lends its writable buffer zero in turn.
 //! Never call Present or attach a visual. This tests ownership, not scanout.
-use super::{Control, Worker, sunrise_worker_close, sunrise_worker_frame, sunrise_worker_open};
+use super::{
+    Control, Worker, shared::Shared, sunrise_worker_close, sunrise_worker_frame,
+    sunrise_worker_open,
+};
 use crate::{
-    cadence::WARMUP,
+    cadence::{LIMIT, over_budget},
+    metrics::distribution,
     verify,
     windows::{
         clock::Clock,
-        direct::{HEIGHT, WIDTH, paced},
+        direct::{HEIGHT, Origin, WIDTH, paced},
         gpu::Gpu,
     },
 };
@@ -42,7 +46,7 @@ impl Drop for Callbacks {
 }
 
 impl Callbacks {
-    fn open(selector: &Gpu, verify: bool) -> Result<(Self, Gpu)> {
+    fn open(selector: &Gpu, origin: Origin, verify: bool) -> Result<(Self, Gpu)> {
         let adapter: IDXGIDevice = selector.device.cast()?;
         let luid = unsafe { adapter.GetAdapter()?.GetDesc()?.AdapterLuid };
         let mut raw = ptr::null_mut();
@@ -56,6 +60,7 @@ impl Callbacks {
         // COM references from the borrowed device, just as a producer would.
         unsafe {
             callbacks.worker.as_mut().control = Some(Control {
+                origin,
                 verify,
                 warmup: None,
             });
@@ -182,26 +187,40 @@ fn draw_tag(gpu: &Gpu, view: &ID3D11RenderTargetView, id: u32) {
     }
 }
 
-pub(crate) fn swapchain_control(decoder: Option<&Path>) -> Result<()> {
-    let selector = Gpu::new(true)?;
-    let (mut cb, gpu) = Callbacks::open(&selector, decoder.is_some())?;
-    let chains = [chain(&gpu)?, chain(&gpu)?, chain(&gpu)?];
+pub(crate) fn worker_control(origin: Origin, decoder: Option<&Path>) -> Result<()> {
+    let producer = Gpu::new(true)?;
+    let (mut cb, gpu) = Callbacks::open(&producer, origin, decoder.is_some())?;
+    // No fallback. Create only the resources requested on the command line.
+    let mut chains = Vec::new();
+    let mut shared = Vec::new();
+    match origin {
+        Origin::Swapchain | Origin::Copy => {
+            for _ in 0..3 {
+                chains.push(chain(&gpu)?);
+            }
+        }
+        Origin::Shared => {
+            for _ in 0..3 {
+                shared.push(Shared::new(&producer, &gpu)?);
+            }
+        }
+        _ => bail!("invalid worker control"),
+    }
+    let scratch = (origin == Origin::Copy)
+        .then(|| gpu.surface(WIDTH, HEIGHT))
+        .transpose()?;
     {
         // All negative cases are synthetic, including the protected flag.
-        let tex: ID3D11Texture2D = unsafe { chains[0].GetBuffer(0)? };
-        cb.rejects(&tex.cast()?, true, "hardware-protected")?;
-        let foreign = selector.surface(WIDTH, HEIGHT)?;
+        let local = gpu.surface(WIDTH, HEIGHT)?;
+        cb.rejects(&local.texture.cast()?, true, "hardware-protected")?;
+        let foreign = producer.surface(WIDTH, HEIGHT)?;
         cb.rejects(&foreign.texture.cast()?, false, "different D3D11 device")?;
         let small = gpu.surface(WIDTH / 2, HEIGHT)?;
         cb.rejects(&small.texture.cast()?, false, "expected 1920x1080")?;
     }
-    drop(selector);
     let clock = Clock::new()?;
-    let warmup = if decoder.is_some() {
-        verify::TAGGED_FRAMES
-    } else {
-        WARMUP
-    };
+    let warmup = origin.warmup(decoder.is_some());
+    let mut roundtrip = Vec::with_capacity(LIMIT);
     ensure!(
         cb.frame(true, None, 0, false)?.is_none(),
         "start must tolerate E_PENDING"
@@ -214,39 +233,72 @@ pub(crate) fn swapchain_control(decoder: Option<&Path>) -> Result<()> {
                 cb.frame(false, None, 0, false)?.is_none(),
                 "unexpected poll result"
             );
-            replace_buffers(&gpu, &chains)?;
+            if !chains.is_empty() {
+                replace_buffers(&gpu, &chains)?;
+            }
         }
-        let chain = &chains[id as usize % chains.len()];
-        let texture: ID3D11Texture2D = unsafe { chain.GetBuffer(0)? };
-        let view = gpu.view(&texture)?;
-        gpu.draw(&view, WIDTH, HEIGHT, id);
-        if decoder.is_some() && id < warmup {
-            draw_tag(&gpu, &view, id);
-        }
-        let surface: IDXGIResource = texture.cast()?;
-        let result = cb.frame(false, Some(&surface), number, false)?;
-        if id == 1 {
-            ensure!(
-                cb.frame(false, Some(&surface), number, false)?.is_none(),
-                "unexpected duplicate result"
-            );
+        let draw = |device: &Gpu, view: &ID3D11RenderTargetView| {
+            device.draw(view, WIDTH, HEIGHT, id);
+            if decoder.is_some() && id < warmup {
+                draw_tag(device, view, id);
+            }
+        };
+        let mut submit = |surface: &IDXGIResource| -> Result<Option<Value>> {
+            let result = cb.frame(false, Some(surface), number, false)?;
+            if id == 1 {
+                ensure!(
+                    cb.frame(false, Some(surface), number, false)?.is_none(),
+                    "unexpected duplicate result"
+                );
+            }
+            Ok(result)
+        };
+        let start = clock.now();
+        let index = id as usize % 3;
+        let result = if let Some(slot) = shared.get(index) {
+            slot.transfer(|v| draw(&producer, v), submit)?
+        } else {
+            let texture: ID3D11Texture2D = unsafe { chains[index].GetBuffer(0)? };
+            let view = gpu.view(&texture)?;
+            draw(&gpu, &view);
+            let input = if let Some(dst) = &scratch {
+                gpu.copy_surface(dst, &texture)?;
+                &dst.texture
+            } else {
+                &texture
+            };
+            submit(&input.cast()?)?
+        };
+        // The final callback also tears down NVENC and formats JSON. Exclude
+        // it from this outer metric only, keeping every worker timing intact.
+        if id >= warmup && result.is_none() {
+            roundtrip.push(clock.now() - start);
         }
         Ok(result)
     })?;
-    replace_buffers(&gpu, &chains)?;
+    if !chains.is_empty() {
+        replace_buffers(&gpu, &chains)?;
+    }
     let frames = report["frames"].as_u64().context("missing frame count")?;
     ensure!(
-        report["source"] == "dxgi_swapchain_control"
+        report["source"] == origin.label()
             && report["display_hz"].is_null()
             && report["warmup"] == warmup
             && report["presentation_repeats_including_warmup"] == 1
             && report["presentation_gaps_including_warmup"] == 0
-            && report["registrations_including_warmup"] == frames + u64::from(warmup),
+            && report["registrations_including_warmup"] == frames + u64::from(warmup)
+            && roundtrip.len() as u64 + 1 == frames,
         "unexpected worker frame accounting"
     );
     pacing.annotate(&mut report);
+    report["gpu_copies_per_frame"] = json!(u32::from(scratch.is_some()));
+    report["shared_textures"] = json!(shared.len());
     report["unattached_chains"] = json!(chains.len());
     report["resize_round_trips"] = json!(chains.len() * 2);
+    report["producer_to_return_samples"] = json!(roundtrip.len());
+    report["producer_to_return_over_budget"] =
+        json!(roundtrip.iter().filter(|&&t| over_budget(t)).count());
+    report["ms"]["producer_to_return"] = distribution(roundtrip, 10_000.);
     report["rejections_checked"] = json!(["protected_flag", "foreign_device", "wrong_size"]);
     if let Some(path) = decoder {
         verify::decode_tags(path, &cb.warmup()?)?;

@@ -202,6 +202,31 @@ pub struct Encoder {
 }
 
 impl Encoder {
+    // On a failed synthetic input, ask the session before any cleanup call
+    // can replace the diagnostic. Never retrieve vendor text for display IO.
+    pub(super) fn last_error(&self) -> String {
+        let Some(get) = self.session.api.nvEncGetLastErrorString else {
+            return String::new();
+        };
+        let message = unsafe { get(self.session.raw) };
+        if message.is_null() {
+            return String::new();
+        }
+        // SAFETY: NVENC owns this NUL-terminated message until the next call.
+        let raw = unsafe { std::ffi::CStr::from_ptr(message) };
+        let text: String = raw
+            .to_string_lossy()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(240)
+            .collect();
+        if text.is_empty() {
+            text
+        } else {
+            format!(", driver={text}")
+        }
+    }
+
     pub fn new(gpu: &Gpu, opt: &Options, mode: Mode) -> Result<Self> {
         Self::create(gpu, opt, mode, false)
     }

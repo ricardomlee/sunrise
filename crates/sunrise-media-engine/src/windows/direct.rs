@@ -32,7 +32,28 @@ pub const HEIGHT: u32 = 1080;
 pub enum Origin {
     Texture,
     Swapchain,
+    Shared,
+    Copy,
     IddCx,
+}
+
+impl Origin {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Texture => "texture_control",
+            Self::Swapchain => "dxgi_swapchain_control",
+            Self::Shared => "d3d11_shared_control",
+            Self::Copy => "dxgi_gpu_copy_control",
+            Self::IddCx => "iddcx",
+        }
+    }
+
+    pub fn warmup(self, verify: bool) -> u32 {
+        match self {
+            Self::Swapchain | Self::Shared | Self::Copy if verify => verify::TAGGED_FRAMES,
+            _ => WARMUP,
+        }
+    }
 }
 
 struct Timing {
@@ -76,11 +97,7 @@ impl Run {
             count: 0,
             alloc_start: 0,
             origin,
-            warmup_frames: if origin == Origin::Swapchain && verify {
-                verify::TAGGED_FRAMES
-            } else {
-                WARMUP
-            },
+            warmup_frames: origin.warmup(verify),
             warmup: verify.then(Vec::new),
             since: clock.now(),
         })
@@ -138,8 +155,18 @@ impl Run {
         });
         // The OS still owns src. Tear down even a failed mapping here,
         // before the caller can acknowledge this frame to the compositor.
-        if out.is_err() {
+        if let Err(e) = out {
+            let detail = if matches!(self.origin, Origin::IddCx) {
+                String::new()
+            } else {
+                encoder.last_error()
+            };
             drop(self.encoder.take());
+            let usage = unsafe { src.GetUsage() }.ok().map(|u| u.0);
+            return Err(e.context(format!(
+                "{} frame {id}, {}x{}, format={}, bind={:#x}, misc={:#x}, dxgi_usage={usage:x?}{detail}",
+                self.origin.label(), desc.Width, desc.Height, desc.Format.0, desc.BindFlags, desc.MiscFlags,
+            )));
         }
         let (submitted, locked, bytes) = out?;
         let retired = clock.now();
@@ -186,11 +213,7 @@ impl Run {
             10_000.,
         );
         let data = json!({
-            "source":match self.origin {
-                Origin::IddCx => "iddcx",
-                Origin::Texture => "texture_control",
-                Origin::Swapchain => "dxgi_swapchain_control",
-            },
+            "source":self.origin.label(),
             "display_hz":(self.origin == Origin::IddCx).then_some(HZ),"target_fps":HZ,"width":WIDTH,"height":HEIGHT,
             "mbps_target":24,"warmup":self.warmup_frames,"frames":n,
             "elapsed_ms":(last.retired-first.acquired) as f64/10_000.,

@@ -2,13 +2,15 @@
 
 This branch targets a single 1920×1080 SDR display at 120 Hz. Only
 `iddcx120` exercises the Windows compositor and an IddCx swap chain.
-None of the three commands starts a network service. These
+None of the commands starts a network service. These
 experiments leave the Web host and its Parsec display manager unchanged.
 
 | Command | Frame producer | What its output can establish |
 | --- | --- | --- |
 | `texture120` | Three off-screen D3D11 render targets on an NVIDIA adapter | Direct registration throughput, single-frame latency, pacing and optional local H.264 decode |
 | `swapchain120` | Three unattached DXGI composition chains on the worker's device | Borrowed back buffers, the driver-facing Rust ABI, release on reuse and optional decoded frame order |
+| `shared120` | A second D3D11 device on the worker's GPU | Direct registration of reopened shared textures, including keyed mutex handoff |
+| `copy120` | Same DXGI producer as `swapchain120`, with one explicit GPU copy | Whether a private texture on the worker device works when a back buffer fails registration |
 | `iddcx120` | A dedicated Sunrise IddCx output on a supported NVIDIA render adapter | Delivery cadence and acquisition-to-encode times for actual indirect-display frames |
 
 ## Run the off-screen control
@@ -68,6 +70,38 @@ frame acknowledgement or actual monitor refresh.
   regular pattern with no tag draws or verification copies. Omitting
   `--verify-ffmpeg` keeps the default eight-frame warmup and skips decoding.
   The driver interface has no option to enable bitstream collection.
+
+### Isolate a registration failure
+
+If NVENC refuses a composition back buffer, record the exact failing
+frame, descriptor flags and NVENC status. These diagnostics do not
+predict whether a real IddCx surface will work. Run two independent
+controls with the same pattern, frame IDs and worker. No command changes
+input type after a failure.
+
+```powershell
+& $bench shared120 --verify-ffmpeg $ffmpeg
+& $bench copy120 --verify-ffmpeg $ffmpeg
+```
+
+* `shared120` draws into three BGRA textures on the producer device.
+  The encoder device opens each allocation once via an unnamed NT handle.
+  Both devices use the same NVIDIA adapter. A keyed mutex transfers
+  ownership from producer to worker and back. Timeouts and abandoned
+  locks abort the run. The worker receives the reopened texture and
+  registers it directly. There is no composition chain or resize here.
+* `copy120` explicitly enqueues one D3D11 CopyResource per fresh frame
+  from the current composition buffer to a private GPU texture. The
+  synchronous worker releases that input before its next reuse.
+  This mode is a comparison only. The IddCx worker never selects it.
+
+For these three worker controls, `gpu_copies_per_frame` counts explicit
+Sunrise texture copies. The inner `acquire_to_bitstream` starts in the
+worker after any mutex wait or copy submission. The outer
+`producer_to_return` starts before acquiring the producer's buffer and
+includes drawing, synchronization, optional copy, worker processing and
+release. It omits the final callback because that also tears down the
+encoder and serializes JSON. Its sample count is `frames - 1`.
 
 ## Build the unsigned lab driver
 
@@ -166,4 +200,6 @@ GPU draw can still be executing at hand-off.
 * [IddCx completion callback](https://learn.microsoft.com/windows-hardware/drivers/ddi/iddcx/nf-iddcx-iddcxswapchainfinishedprocessingframe)
 * [DXGI composition swap chains](https://learn.microsoft.com/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgifactory2-createswapchainforcomposition)
 * [DXGI back-buffer lifetime](https://learn.microsoft.com/windows/win32/api/dxgi/nf-dxgi-idxgiswapchain-resizebuffers)
+* [Shared DXGI resources](https://learn.microsoft.com/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgiresource1-createsharedhandle)
+* [Keyed mutex acquisition results](https://learn.microsoft.com/windows/win32/api/dxgi/nf-dxgi-idxgikeyedmutex-acquiresync)
 * [NVIDIA external input resources](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/index.html)

@@ -22,7 +22,7 @@ sunrise-media-engine [--source gpu|window|monitor|dxgi|compare] [--mode serial|p
     [--width 1920] [--height 1080] [--fps 120] [--mbps 24]
     [--warmup 60] [--frames 600] [--depth 2] [--verify-ffmpeg PATH]
     [--window-ms 3000] [--present-fps 120] [--presenter flip|blt]
-sunrise-media-engine texture120|swapchain120 [--verify-ffmpeg PATH]
+sunrise-media-engine texture120|swapchain120|shared120|copy120 [--verify-ffmpeg PATH]
 sunrise-media-engine iddcx120  (requires an active Sunrise VDD test device)
 sunrise-media-engine --replay FILE.h264 [--frames 600] [--warmup 60]
 
@@ -234,7 +234,7 @@ pub fn run_cli() -> Result<()> {
     }
     if matches!(
         args.peek().map(String::as_str),
-        Some("texture120" | "swapchain120")
+        Some("texture120" | "swapchain120" | "shared120" | "copy120")
     ) {
         let command = args.next().unwrap();
         let path = match (args.next().as_deref(), args.next(), args.next()) {
@@ -245,10 +245,12 @@ pub fn run_cli() -> Result<()> {
             _ => bail!("{command} accepts only --verify-ffmpeg absolute-path"),
         };
         #[cfg(windows)]
-        return if command == "swapchain120" {
-            windows::swapchain_control(path.as_deref())
-        } else {
-            windows::texture_control(path.as_deref())
+        return match command.as_str() {
+            "texture120" => windows::texture_control(path.as_deref()),
+            "swapchain120" => windows::worker_control(windows::Origin::Swapchain, path.as_deref()),
+            "shared120" => windows::worker_control(windows::Origin::Shared, path.as_deref()),
+            "copy120" => windows::worker_control(windows::Origin::Copy, path.as_deref()),
+            _ => unreachable!(),
         };
         #[cfg(not(windows))]
         {
