@@ -33,7 +33,7 @@ use std::{
         mpsc,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub struct Apartment;
@@ -63,6 +63,7 @@ impl Drop for Window {
 fn animate(
     width: u32,
     height: u32,
+    present_fps: Option<u32>,
     stop: &AtomicBool,
     activity: &Activity,
     tx: mpsc::SyncSender<GraphicsCaptureItem>,
@@ -116,6 +117,8 @@ fn animate(
     tx.send(item)
         .map_err(|_| anyhow::anyhow!("capture thread exited"))?;
     drop(tx);
+    let period = present_fps.map(|rate| Duration::from_secs_f64(1. / f64::from(rate)));
+    let mut next = Instant::now();
     let mut id = 0;
     while !stop.load(Ordering::Relaxed) {
         let mut message = MSG::default();
@@ -127,15 +130,34 @@ fn animate(
             ensure!(IsWindow(Some(window.0)).as_bool(), "test window closed");
         }
         gpu.draw(&view, width, height, id);
-        let status = unsafe { chain.Present(1, DXGI_PRESENT(0)) };
-        status.ok()?;
-        if status == DXGI_STATUS_OCCLUDED {
+        // The paced control changes only our test window. It neither updates
+        // system timer policy nor asks Windows to switch the display mode.
+        let status = unsafe {
+            if period.is_some() {
+                chain.Present(0, DXGI_PRESENT_DO_NOT_WAIT)
+            } else {
+                chain.Present(1, DXGI_PRESENT(0))
+            }
+        };
+        if status == DXGI_ERROR_WAS_STILL_DRAWING && period.is_some() {
+            activity.busy.fetch_add(1, Ordering::Relaxed);
+        } else if status == DXGI_STATUS_OCCLUDED {
             activity.occluded.fetch_add(1, Ordering::Relaxed);
             thread::sleep(Duration::from_millis(10));
         } else {
+            status.ok()?;
             activity.presents.fetch_add(1, Ordering::Relaxed);
+            id += 1;
         }
-        id += 1;
+        if let Some(period) = period {
+            next += period;
+            let now = Instant::now();
+            // Skip missed deadlines instead of producing catch-up bursts.
+            if now >= next {
+                next = now + period;
+            }
+            thread::sleep(next - now);
+        }
     }
     Ok(())
 }
@@ -143,12 +165,14 @@ fn animate(
 #[derive(Default)]
 struct Activity {
     presents: AtomicU64,
+    busy: AtomicU64,
     occluded: AtomicU64,
     notifications: AtomicU64,
 }
 #[derive(Default, Clone, Copy)]
 pub struct Counts {
     pub presents: u64,
+    pub busy: u64,
     pub occluded: u64,
     pub notifications: u64,
 }
@@ -158,11 +182,16 @@ struct Presenter {
     task: Option<JoinHandle<Result<()>>>,
 }
 impl Presenter {
-    fn start(w: u32, h: u32, activity: Arc<Activity>) -> Result<(Self, GraphicsCaptureItem)> {
+    fn start(
+        w: u32,
+        h: u32,
+        present_fps: Option<u32>,
+        activity: Arc<Activity>,
+    ) -> Result<(Self, GraphicsCaptureItem)> {
         let (tx, rx) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
-        let task = thread::spawn(move || animate(w, h, &stopping, &activity, tx));
+        let task = thread::spawn(move || animate(w, h, present_fps, &stopping, &activity, tx));
         let mut presenter = Self {
             stop,
             task: Some(task),
@@ -244,11 +273,11 @@ pub struct Capture {
     _presenter: Presenter,
 }
 impl Capture {
-    pub fn start(gpu: &Gpu, w: u32, h: u32) -> Result<Self> {
+    pub fn start(gpu: &Gpu, w: u32, h: u32, present_fps: Option<u32>) -> Result<Self> {
         ensure!(GraphicsCaptureSession::IsSupported()?, "WGC unsupported");
         eprintln!("window: start presenter");
         let activity = Arc::new(Activity::default());
-        let (presenter, item) = Presenter::start(w, h, activity.clone())?;
+        let (presenter, item) = Presenter::start(w, h, present_fps, activity.clone())?;
         let size = item.Size()?;
         ensure!(
             size.Width == w as i32 && size.Height == h as i32,
@@ -305,6 +334,7 @@ impl Capture {
     }
     pub fn counts(&self) -> Counts {
         Counts {
+            busy: self.activity.busy.load(Ordering::Relaxed),
             presents: self.activity.presents.load(Ordering::Relaxed),
             occluded: self.activity.occluded.load(Ordering::Relaxed),
             notifications: self.activity.notifications.load(Ordering::Relaxed),

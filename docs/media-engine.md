@@ -88,6 +88,18 @@ spacing (`result.ms.source_gap`) and completed pictures. Present calls and
 callbacks are not proof of physical scanout. These counters use the same
 sampling interval but can straddle a frame boundary.
 
+To isolate the test pattern from vertical sync, compare the same encoder
+mode with and without a requested presenter rate. This only changes the
+producer in this process. The control uses DXGI Present with sync interval
+zero and DO_NOT_WAIT. Busy attempts are counted in `present_busy`, and the
+producer skips missed deadlines. No display refresh rate is changed.
+Always compare the measured counters with the requested rate.
+
+```powershell
+& $bench --source window --mode pooled --warmup 8 --window-ms 3000
+& $bench --source window --mode pooled --warmup 8 --window-ms 3000 --present-fps 120
+```
+
 ## Interpret the output
 
 Warmup is drained separately. Queued WGC surfaces are returned at the phase

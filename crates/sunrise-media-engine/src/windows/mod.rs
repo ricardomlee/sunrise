@@ -156,6 +156,7 @@ impl Run<'_> {
             elapsed_ticks: progress - start,
             counts: window::Counts {
                 presents: end.presents - before.presents,
+                busy: end.busy - before.busy,
                 occluded: end.occluded - before.occluded,
                 notifications: end.notifications - before.notifications,
             },
@@ -177,7 +178,7 @@ fn benchmark(opt: &Options, gpu: &Gpu, mode: Mode) -> Result<()> {
     let setup_registrations = encoder.registrations;
     let capture = match opt.source {
         Source::Gpu => None,
-        Source::Window => Some(Capture::start(gpu, opt.width, opt.height)?),
+        Source::Window => Some(Capture::start(gpu, opt.width, opt.height, opt.present_fps)?),
     };
     let depth = if mode == Mode::Async { opt.depth } else { 1 };
     let mut run = Run {
@@ -245,6 +246,7 @@ fn benchmark(opt: &Options, gpu: &Gpu, mode: Mode) -> Result<()> {
             "registered_at_setup":setup_registrations,"registrations_in_run":sample.registrations,
             "owner_rust_allocations":sample.allocations,"bitstream_copy_bytes":copied,
             "elapsed_ms":sample.elapsed_ticks as f64/10_000.,"frame_cap":opt.frames,"window_ms":opt.window_ms,
+            "present_fps":opt.present_fps,"present_busy":sample.counts.busy,
             "presents":sample.counts.presents,"occluded":sample.counts.occluded,"wgc_notifications":sample.counts.notifications,
             "wgc_replaced":sample.replaced,"wgc_skipped":sample.skipped,"wgc_short_interval":short_interval,
             "acquire_over_frame_budget":acquire_over,

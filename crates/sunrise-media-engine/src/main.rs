@@ -15,7 +15,7 @@ const USAGE: &str = "\
 sunrise-media-engine [--source gpu|window] [--mode serial|pooled|async|all]
     [--width 1920] [--height 1080] [--fps 120] [--mbps 24]
     [--warmup 60] [--frames 600] [--depth 2] [--verify-ffmpeg PATH]
-    [--window-ms 3000]
+    [--window-ms 3000] [--present-fps 120]
 sunrise-media-engine --replay FILE.h264 [--frames 600] [--warmup 60]
 
 gpu renders into encoder surfaces as fast as possible. window captures only
@@ -47,6 +47,7 @@ struct Options {
     replay: Option<PathBuf>,
     verify: Option<PathBuf>,
     window_ms: Option<u32>,
+    present_fps: Option<u32>,
 }
 
 impl Options {
@@ -64,6 +65,7 @@ impl Options {
             replay: None,
             verify: None,
             window_ms: None,
+            present_fps: None,
         };
         let mut hardware = false;
         while let Some(flag) = args.next() {
@@ -94,6 +96,7 @@ impl Options {
                 "--height" => opt.height = v.parse()?,
                 "--fps" => opt.fps = v.parse()?,
                 "--mbps" => opt.mbps = v.parse()?,
+                "--present-fps" => opt.present_fps = Some(v.parse()?),
                 "--window-ms" => opt.window_ms = Some(v.parse()?),
                 "--frames" => opt.frames = v.parse()?,
                 "--warmup" => opt.warmup = v.parse()?,
@@ -120,6 +123,12 @@ impl Options {
             "invalid frame count"
         );
         ensure!((1..=4).contains(&opt.depth), "depth must be 1..4");
+        if let Some(rate) = opt.present_fps {
+            ensure!(
+                opt.source == Source::Window && (1..=480).contains(&rate),
+                "--present-fps requires window source and 1..480 Hz"
+            );
+        }
         if let Some(limit) = opt.window_ms {
             ensure!(
                 opt.source == Source::Window && (100..=300_000).contains(&limit),
@@ -160,6 +169,8 @@ mod tests {
         for args in [
             "--height 721",
             "--window-ms 2000",
+            "--present-fps 120",
+            "--source window --present-fps 0",
             "--source window --window-ms 0",
             "--depth 0",
             "--depth 5",
@@ -176,6 +187,17 @@ mod tests {
                 "{args}"
             );
         }
+    }
+    #[test]
+    fn presenter_rate_does_not_change_encoder_timing() {
+        let opt = Options::parse(
+            "--source window --present-fps 144 --window-ms 3000"
+                .split_whitespace()
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(opt.present_fps, Some(144));
+        assert_eq!(opt.fps, 120);
     }
     #[test]
     fn compares_all_modes_by_default() {
