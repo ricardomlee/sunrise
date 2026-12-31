@@ -1,6 +1,6 @@
 //! Test pattern producer for every live source.
 use super::gpu::Gpu;
-use crate::{Presentation, Source};
+use crate::Presentation;
 use ::windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use ::windows::{
     Graphics::Capture::GraphicsCaptureItem,
@@ -62,27 +62,25 @@ fn animate(
         present_fps,
         presenter,
         cover,
-        source,
+        create_capture_item,
     } = pattern;
-    let _apartment = (source == Source::Window)
-        .then(Apartment::enter)
-        .transpose()?;
+    let _apartment = create_capture_item.then(Apartment::enter).transpose()?;
     let gpu = Gpu::new(false)?;
     let window = unsafe {
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
         let mut style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-        if cover {
+        if cover.is_some() {
             style |= WS_EX_TOPMOST;
         }
-        let offset = if cover { 0 } else { 24 };
+        let (x, y) = cover.unwrap_or((24, 24));
         Window(CreateWindowExW(
             style,
             w!("STATIC"),
             w!("Sunrise GPU benchmark"),
             WS_POPUP,
-            offset,
-            offset,
+            x,
+            y,
             width as i32,
             height as i32,
             None,
@@ -120,18 +118,18 @@ fn animate(
     unsafe {
         let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
         chain.Present(0, DXGI_PRESENT(0)).ok()?;
-        if cover {
+        if let Some((x, y)) = cover {
             let mut rect = RECT::default();
             GetWindowRect(window.0, &mut rect)?;
             ensure!(
                 IsWindowVisible(window.0).as_bool()
                     && (rect.left, rect.top, rect.right, rect.bottom)
-                        == (0, 0, width as i32, height as i32),
-                "test pattern does not cover the selected primary display"
+                        == (x, y, x + width as i32, y + height as i32),
+                "test pattern does not cover the selected display"
             );
         }
     }
-    let item = if source == Source::Window {
+    let item = if create_capture_item {
         let interop: IGraphicsCaptureItemInterop = factory::<GraphicsCaptureItem, _>()?;
         Some(unsafe { interop.CreateForWindow(window.0)? })
     } else {
@@ -205,8 +203,8 @@ pub struct Pattern {
     pub height: u32,
     pub present_fps: Option<u32>,
     pub presenter: Presentation,
-    pub cover: bool,
-    pub source: Source,
+    pub cover: Option<(i32, i32)>,
+    pub create_capture_item: bool,
 }
 
 pub struct Presenter {

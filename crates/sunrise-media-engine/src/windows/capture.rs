@@ -37,8 +37,8 @@ impl Capture {
             height: opt.height,
             present_fps: opt.present_fps,
             presenter: opt.presenter,
-            cover: display.is_some(),
-            source,
+            cover: display.map(|_| (0, 0)),
+            create_capture_item: source == Source::Window,
         })?;
         if let Some(screen) = display {
             screen.confirm()?;

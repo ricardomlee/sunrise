@@ -1,0 +1,76 @@
+//! The display device never accepts user addresses. All fields of its
+//! 32-byte reply header are little-endian DWORDs, followed by bounded UTF-8.
+use anyhow::{Result, ensure};
+pub const SIZE: usize = 32 + 4096;
+
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
+pub struct Target(pub u32, pub i32, pub u32);
+
+pub struct Reply<'a> {
+    pub phase: u32,
+    pub target: Target,
+    pub generation: u32,
+    pub text: &'a str,
+}
+
+impl<'a> Reply<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self> {
+        ensure!((32..=SIZE).contains(&bytes.len()), "bad driver reply size");
+        let get = |i: usize| u32::from_le_bytes(bytes[(i * 4)..(i * 4 + 4)].try_into().unwrap());
+        ensure!(
+            get(0) == 1 && get(6) as usize == bytes.len() - 32,
+            "invalid driver protocol"
+        );
+        let phase = get(1);
+        ensure!(
+            phase != 0,
+            "no active Sunrise swap chain, HRESULT {:#010x}",
+            get(7)
+        );
+        ensure!(phase <= 5, "unknown driver phase");
+        ensure!((phase >= 4) == (get(6) > 0), "inconsistent payload");
+        Ok(Self {
+            phase,
+            target: Target(get(2), get(3) as i32, get(4)),
+            generation: get(5),
+            text: std::str::from_utf8(&bytes[32..])?,
+        })
+    }
+    pub fn matches(&self, target: Target, generation: u32) -> Result<()> {
+        ensure!(
+            target == self.target && generation == self.generation,
+            "target or benchmark changed"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reject_truncation_reassignment_and_offline() {
+        let mut msg = [0u8; 34];
+        msg[0] = 1;
+        assert!(Reply::parse(&msg[..32]).is_err());
+        msg[4] = 4;
+        msg[8] = 3;
+        msg[16] = 17;
+        msg[20] = 8;
+        msg[24] = 2;
+        msg[32..].copy_from_slice(b"{}");
+        for n in 0..msg.len() {
+            assert!(Reply::parse(&msg[..n]).is_err());
+        }
+        let reply = Reply::parse(&msg).unwrap();
+        assert_eq!((reply.phase, reply.text), (4, "{}"));
+        assert!(reply.matches(Target(3, 0, 17), 8).is_ok());
+        assert!(reply.matches(Target(3, 0, 17), 9).is_err());
+        assert!(reply.matches(Target(3, 0, 18), 8).is_err());
+        msg[24] = 3;
+        assert!(Reply::parse(&msg).is_err());
+        msg[24] = 2;
+        msg[4] = 2;
+        assert!(Reply::parse(&msg).is_err());
+    }
+}

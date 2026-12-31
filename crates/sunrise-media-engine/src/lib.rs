@@ -11,6 +11,8 @@ mod metrics;
 #[cfg(any(windows, test))]
 mod pipeline;
 #[cfg(any(windows, test))]
+mod vdd_protocol;
+#[cfg(any(windows, test))]
 mod verify;
 #[cfg(windows)]
 mod windows;
@@ -21,6 +23,7 @@ sunrise-media-engine [--source gpu|window|monitor|dxgi|compare] [--mode serial|p
     [--warmup 60] [--frames 600] [--depth 2] [--verify-ffmpeg PATH]
     [--window-ms 3000] [--present-fps 120] [--presenter flip|blt]
 sunrise-media-engine texture120 [--verify-ffmpeg PATH]
+sunrise-media-engine iddcx120  (requires an active Sunrise VDD test device)
 sunrise-media-engine --replay FILE.h264 [--frames 600] [--warmup 60]
 
 gpu renders into encoder surfaces as fast as possible. window captures only
@@ -220,6 +223,14 @@ pub fn run_cli() -> Result<()> {
     if matches!(args.peek().map(String::as_str), Some("--help" | "-h")) {
         println!("{USAGE}");
         return Ok(());
+    }
+    if matches!(args.peek().map(String::as_str), Some("iddcx120")) {
+        args.next();
+        ensure!(args.next().is_none(), "iddcx120 has no options");
+        #[cfg(windows)]
+        return windows::vdd_client::benchmark();
+        #[cfg(not(windows))]
+        bail!("iddcx120 requires the Windows Sunrise VDD test device");
     }
     if matches!(args.peek().map(String::as_str), Some("texture120")) {
         args.next();

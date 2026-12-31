@@ -4,8 +4,10 @@ mod direct;
 mod display;
 mod dxgi;
 mod gpu;
+mod idd;
 mod nvenc;
 mod power;
+pub(crate) mod vdd_client;
 mod wgc;
 mod window;
 

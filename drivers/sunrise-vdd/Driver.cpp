@@ -1,0 +1,308 @@
+// WDK-only glue. No video leaves this process. A single private monitor is
+// attached for the lifetime of this test device. Encoding requires an IOCTL.
+#define NOMINMAX
+#include <windows.h>
+#include <bugcodes.h>
+#include <wudfwdm.h>
+#include <wdf.h>
+#include <iddcx.h>
+
+extern "C" void* sunrise_worker_open(UINT, LONG, IDXGIDevice**);
+extern "C" int sunrise_worker_frame(void*, UINT, IDXGIResource*, UINT, UINT, BYTE*, UINT);
+extern "C" void sunrise_worker_close(void*);
+extern "C" DRIVER_INITIALIZE DriverEntry;
+
+namespace {
+constexpr GUID InterfaceId = {0x7478a052,0x35f7,0x4d35,{0x85,0xf4,0x7d,0x4c,0x7b,0x70,0x63,0x51}};
+constexpr ULONG Query = CTL_CODE(FILE_DEVICE_UNKNOWN,0x800,METHOD_BUFFERED,FILE_READ_ACCESS);
+constexpr ULONG Arm = CTL_CODE(FILE_DEVICE_UNKNOWN,0x801,METHOD_BUFFERED,FILE_READ_ACCESS|FILE_WRITE_ACCESS);
+enum Phase : UINT { Offline, Ready, Armed, Running, Complete, Failed };
+struct Reply {
+    UINT version;
+    Phase phase;
+    LUID adapter;
+    UINT target, generation, length;
+    HRESULT error;
+    BYTE json[4096];
+};
+static_assert(sizeof(Reply)==4128);
+struct Device {
+    SRWLOCK lock;  // WDF zero-initializes contexts.
+    Reply reply;
+    bool arrived;
+    bool assigned;
+    HANDLE thread, stop;
+    IDARG_IN_SETSWAPCHAIN chain;
+    IDDCX_ADAPTER adapter;
+};
+struct Parent { Device* device; };
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(Device, context);
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(Parent, parent);
+
+void offline(Device* d,HRESULT hr) {
+    AcquireSRWLockExclusive(&d->lock);
+    d->assigned=false;
+    d->reply.phase=Offline;
+    d->reply.error=hr;
+    d->reply.length=0;
+    ReleaseSRWLockExclusive(&d->lock);
+}
+
+// Always drain the compositor even when no benchmark is active. The Rust
+// side borrows one reference. It cannot queue an encode across a release.
+HRESULT pump(Device* d,void* worker) {
+    const auto& chain=d->chain;
+    const HANDLE events[]={d->stop,chain.hNextSurfaceAvailable};
+    bool active=false;
+    BYTE text[4096]{};
+    while (WaitForSingleObject(d->stop,0)==WAIT_TIMEOUT) {
+        AcquireSRWLockExclusive(&d->lock);
+        bool begin=d->reply.phase==Armed;
+        if (begin) { d->reply.phase=Running; active=true; }
+        ReleaseSRWLockExclusive(&d->lock);
+        IDARG_OUT_RELEASEANDACQUIREBUFFER next{};
+        HRESULT hr=IddCxSwapChainReleaseAndAcquireBuffer(chain.hSwapChain,&next);
+        bool pending=hr==E_PENDING;
+        if (FAILED(hr) && !pending) return hr;
+        const auto& frame=next.MetaData;
+        if (!pending && !frame.pSurface) {
+            (void)IddCxSwapChainFinishedProcessingFrame(chain.hSwapChain);
+            return E_UNEXPECTED;
+        }
+        int written=0;
+        if (active) {
+            written=sunrise_worker_frame(worker,begin,pending?nullptr:frame.pSurface,
+                frame.PresentationFrameNumber,frame.HwProtectedSurface!=FALSE,text,sizeof(text));
+        }
+        if (!pending) {
+            frame.pSurface->Release();
+            hr=IddCxSwapChainFinishedProcessingFrame(chain.hSwapChain);
+            if (FAILED(hr)) return hr;
+        }
+        if (written!=0) {
+            if (written>4096 || written< -4096) return E_UNEXPECTED;
+            active=false;
+            AcquireSRWLockExclusive(&d->lock);
+            auto& r=d->reply;
+            r.length=static_cast<UINT>(written<0?-written:written);
+            CopyMemory(r.json,text,r.length);
+            r.phase=written>0?Complete:Failed;
+            ReleaseSRWLockExclusive(&d->lock);
+        }
+        if (pending) {
+            DWORD status=WaitForMultipleObjects(2,events,FALSE,50);
+            if (status==WAIT_FAILED) return HRESULT_FROM_WIN32(GetLastError());
+            if (status==WAIT_OBJECT_0) break;
+        }
+    }
+    return S_OK;
+}
+DWORD WINAPI run(void* opaque) {
+    Device* d=static_cast<Device*>(opaque);
+    const auto chain=d->chain;
+    IDARG_IN_SWAPCHAINSETDEVICE binding{};
+    void* worker=sunrise_worker_open(chain.RenderAdapterLuid.LowPart,chain.RenderAdapterLuid.HighPart,&binding.pDevice);
+    HRESULT hr=worker?IddCxSwapChainSetDevice(chain.hSwapChain,&binding):DXGI_ERROR_UNSUPPORTED;
+    if (SUCCEEDED(hr)) {
+        AcquireSRWLockExclusive(&d->lock);
+        d->assigned=true;
+        d->reply.phase=Ready;
+        d->reply.error=S_OK;
+        d->reply.length=0;
+        ++d->reply.generation;
+        ReleaseSRWLockExclusive(&d->lock);
+        hr=pump(d,worker);
+    }
+    offline(d,hr);
+    if (worker) sunrise_worker_close(worker);
+    WdfObjectDelete(reinterpret_cast<WDFOBJECT>(chain.hSwapChain));
+    return 0;
+}
+
+void stop(Device* d) {
+    if (d->thread) {
+        SetEvent(d->stop);
+        WaitForSingleObject(d->thread,INFINITE);
+        CloseHandle(d->thread);
+        d->thread=nullptr;
+    }
+    if (d->stop) { CloseHandle(d->stop); d->stop=nullptr; }
+}
+NTSTATUS assign(IDDCX_MONITOR monitor,const IDARG_IN_SETSWAPCHAIN* in) {
+    auto d=parent(monitor)->device;
+    stop(d);
+    d->chain=*in;
+    d->stop=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    if (d->stop) d->thread=CreateThread(nullptr,0,run,d,0,nullptr);
+    if (!d->thread) {
+        stop(d);
+        return STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
+    }
+    return STATUS_SUCCESS;
+}
+NTSTATUS unassign(IDDCX_MONITOR monitor) {
+    stop(parent(monitor)->device);
+    return STATUS_SUCCESS;
+}
+void cleanup(WDFOBJECT obj) { stop(context(obj)); }
+
+// Versioned, fixed-size requests. No user pointers, external texture handles
+// or arbitrary output paths are accepted. Return only header and used bytes.
+void ioctl(WDFDEVICE device,WDFREQUEST request,size_t outSize,size_t inSize,ULONG op) {
+    if ((op!=Query && op!=Arm) || inSize!=0 || outSize!=sizeof(Reply)) {
+        WdfRequestComplete(request,STATUS_INVALID_DEVICE_REQUEST);
+        return;
+    }
+    void* buffer=nullptr;
+    NTSTATUS s=WdfRequestRetrieveOutputBuffer(request,sizeof(Reply),&buffer,nullptr);
+    if (!NT_SUCCESS(s)) { WdfRequestComplete(request,s); return; }
+    auto d=context(device);
+    size_t bytes=0;
+    AcquireSRWLockExclusive(&d->lock);
+    Reply& r=d->reply;
+    if (op==Arm) {
+        if (!d->arrived || !d->assigned || r.phase==Running || r.phase==Armed) s=STATUS_DEVICE_BUSY;
+        else { ++r.generation; r.phase=Armed; r.length=0; }
+    }
+    if (NT_SUCCESS(s)) {
+        bytes=offsetof(Reply,json)+r.length;
+        CopyMemory(buffer,&r,bytes);
+        if (!d->arrived) static_cast<Reply*>(buffer)->phase=Offline;
+    }
+    ReleaseSRWLockExclusive(&d->lock);
+    WdfRequestCompleteWithInformation(request,s,bytes);
+}
+
+DISPLAYCONFIG_VIDEO_SIGNAL_INFO signal(bool target) {
+    DISPLAYCONFIG_VIDEO_SIGNAL_INFO s{};
+    s.activeSize={1920,1080};
+    s.totalSize=s.activeSize;
+    s.vSyncFreq={120,1};
+    s.hSyncFreq={1080*120,1};
+    s.pixelRate=1920ull*1080*120;
+    s.AdditionalSignalInfo.videoStandard=255;
+    s.AdditionalSignalInfo.vSyncFreqDivider=target?1:0;
+    s.scanLineOrdering=DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
+    return s;
+}
+NTSTATUS defaults(IDDCX_MONITOR,const IDARG_IN_GETDEFAULTDESCRIPTIONMODES* in,IDARG_OUT_GETDEFAULTDESCRIPTIONMODES* out) {
+    out->DefaultMonitorModeBufferOutputCount=1;
+    out->PreferredMonitorModeIdx=0;
+    if (in->DefaultMonitorModeBufferInputCount) {
+        IDDCX_MONITOR_MODE m{};
+        m.Size=sizeof(m);
+        m.Origin=IDDCX_MONITOR_MODE_ORIGIN_DRIVER;
+        m.MonitorVideoSignalInfo=signal(false);
+        in->pDefaultMonitorModes[0]=m;
+    }
+    return STATUS_SUCCESS;
+}
+NTSTATUS targets(IDDCX_MONITOR,const IDARG_IN_QUERYTARGETMODES* in,IDARG_OUT_QUERYTARGETMODES* out) {
+    out->TargetModeBufferOutputCount=1;
+    if (in->TargetModeBufferInputCount) {
+        IDDCX_TARGET_MODE m{};
+        m.Size=sizeof(m);
+        m.TargetVideoSignalInfo.targetVideoSignalInfo=signal(true);
+        in->pTargetModes[0]=m;
+    }
+    return STATUS_SUCCESS;
+}
+NTSTATUS noEdid(const IDARG_IN_PARSEMONITORDESCRIPTION*,IDARG_OUT_PARSEMONITORDESCRIPTION*) {return STATUS_NOT_SUPPORTED;}
+NTSTATUS commit(IDDCX_ADAPTER,const IDARG_IN_COMMITMODES*) {return STATUS_SUCCESS;}
+
+NTSTATUS initialized(IDDCX_ADAPTER adapter,const IDARG_IN_ADAPTER_INIT_FINISHED* in) {
+    if (!NT_SUCCESS(in->AdapterInitStatus)) return in->AdapterInitStatus;
+    auto d=parent(adapter)->device;
+    if (!d) return STATUS_DEVICE_NOT_READY;
+    IDDCX_MONITOR_INFO info{};
+    info.Size=sizeof(info);
+    info.MonitorType=DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI;
+    info.MonitorDescription.Size=sizeof(info.MonitorDescription);
+    info.MonitorDescription.Type=IDDCX_MONITOR_DESCRIPTION_TYPE_EDID;
+    info.MonitorContainerId={0x3c953635,0xbb38,0x407c,{0x83,0x21,0x64,0xce,0x39,0x14,0x41,0xc7}};
+    WDF_OBJECT_ATTRIBUTES attr;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr,Parent);
+    IDARG_IN_MONITORCREATE spec{};
+    spec.pMonitorInfo=&info;
+    spec.ObjectAttributes=&attr;
+    IDARG_OUT_MONITORCREATE created{};
+    NTSTATUS s=IddCxMonitorCreate(adapter,&spec,&created);
+    if (!NT_SUCCESS(s)) return s;
+    parent(created.MonitorObject)->device=d;
+    IDARG_OUT_MONITORARRIVAL result{};
+    s=IddCxMonitorArrival(created.MonitorObject,&result);
+    if (NT_SUCCESS(s)) {
+        AcquireSRWLockExclusive(&d->lock);
+        d->reply.adapter=result.OsAdapterLuid;
+        d->reply.target=result.OsTargetId;
+        d->arrived=true;
+        ReleaseSRWLockExclusive(&d->lock);
+    }
+    return s;
+}
+NTSTATUS powerUp(WDFDEVICE device,WDF_POWER_DEVICE_STATE) {
+    auto d=context(device);
+    if (d->adapter) return STATUS_SUCCESS;
+    IDDCX_ENDPOINT_VERSION version{};
+    version.Size=sizeof(version);
+    IDDCX_ADAPTER_CAPS caps{};
+    caps.Size=sizeof(caps);
+    caps.MaxMonitorsSupported=1;
+    auto& endpoint=caps.EndPointDiagnostics;
+    endpoint.Size=sizeof(endpoint);
+    endpoint.GammaSupport=IDDCX_FEATURE_IMPLEMENTATION_NONE;
+    endpoint.TransmissionType=IDDCX_TRANSMISSION_TYPE_WIRED_OTHER;
+    endpoint.pEndPointFriendlyName=L"Sunrise Bench";
+    endpoint.pEndPointModelName=L"1080p120";
+    endpoint.pEndPointManufacturerName=L"Sunrise";
+    endpoint.pHardwareVersion=&version;
+    endpoint.pFirmwareVersion=&version;
+    WDF_OBJECT_ATTRIBUTES attr;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr,Parent);
+    IDARG_IN_ADAPTER_INIT in{};
+    in.WdfDevice=device;
+    in.pCaps=&caps;
+    in.ObjectAttributes=&attr;
+    IDARG_OUT_ADAPTER_INIT out{};
+    NTSTATUS s=IddCxAdapterInitAsync(&in,&out);
+    if (NT_SUCCESS(s)) {
+        d->adapter=out.AdapterObject;
+        parent(out.AdapterObject)->device=d;
+    }
+    return s;
+}
+NTSTATUS add(WDFDRIVER,PWDFDEVICE_INIT init) {
+    WDF_PNPPOWER_EVENT_CALLBACKS power;
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&power);
+    power.EvtDeviceD0Entry=powerUp;
+    WdfDeviceInitSetPnpPowerEventCallbacks(init,&power);
+    IDD_CX_CLIENT_CONFIG c;
+    IDD_CX_CLIENT_CONFIG_INIT(&c);
+    c.EvtIddCxDeviceIoControl=ioctl;
+    c.EvtIddCxAdapterInitFinished=initialized;
+    c.EvtIddCxAdapterCommitModes=commit;
+    c.EvtIddCxParseMonitorDescription=noEdid;
+    c.EvtIddCxMonitorGetDefaultDescriptionModes=defaults;
+    c.EvtIddCxMonitorQueryTargetModes=targets;
+    c.EvtIddCxMonitorAssignSwapChain=assign;
+    c.EvtIddCxMonitorUnassignSwapChain=unassign;
+    NTSTATUS s=IddCxDeviceInitConfig(init,&c);
+    if (!NT_SUCCESS(s)) return s;
+    WDF_OBJECT_ATTRIBUTES attr;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr,Device);
+    attr.EvtCleanupCallback=cleanup;
+    WDFDEVICE device;
+    s=WdfDeviceCreate(&init,&attr,&device);
+    if (!NT_SUCCESS(s)) return s;
+    context(device)->reply.version=1;
+    s=IddCxDeviceInitialize(device);
+    if (!NT_SUCCESS(s)) return s;
+    return WdfDeviceCreateDeviceInterface(device,&InterfaceId,nullptr);
+}
+} // namespace
+
+extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT driver,PUNICODE_STRING path) {
+    WDF_DRIVER_CONFIG config;
+    WDF_DRIVER_CONFIG_INIT(&config,add);
+    return WdfDriverCreate(driver,path,WDF_NO_OBJECT_ATTRIBUTES,&config,WDF_NO_HANDLE);
+}
