@@ -60,7 +60,7 @@ Push-Location $root
 try {
     $triple = 'x86_64-pc-windows-msvc'
     $target = Join-Path $root 'target'
-    cargo rustc --release --locked --target $triple --target-dir $target -p sunrise-media-engine --lib --crate-type staticlib
+    cargo rustc --release --locked --target $triple --target-dir $target -p sunrise-media-engine --features driver-allocator --lib --crate-type staticlib
     if ($LASTEXITCODE) {throw 'Rust static library build failed'}
     $rust = Join-Path $target "$triple\release\sunrise_media_engine.lib"
     $src = Join-Path $root 'drivers\sunrise-vdd'

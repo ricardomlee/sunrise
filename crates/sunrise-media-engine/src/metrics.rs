@@ -4,7 +4,8 @@ use std::{
     cell::Cell,
 };
 
-struct CountingAllocator;
+pub struct CountingAllocator;
+#[cfg(any(test, feature = "driver-allocator"))]
 #[global_allocator]
 static GLOBAL: CountingAllocator = CountingAllocator;
 thread_local! { static ALLOCS: Cell<u64> = const { Cell::new(0) }; }

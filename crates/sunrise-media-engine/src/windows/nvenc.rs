@@ -8,7 +8,11 @@ use super::{
 use crate::{Input, Mode, Options, Preset};
 use ::windows::{
     Win32::{
-        Graphics::Direct3D11::ID3D11Texture2D, System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
+        Graphics::{
+            Direct3D11::{D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11Texture2D},
+            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+        },
+        System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
     },
     core::Interface,
 };
@@ -49,7 +53,7 @@ macro_rules! call {
 }
 
 impl Session {
-    fn new(gpu: &Gpu, opt: &Options, mode: Mode) -> Result<Self> {
+    fn new(device: &ID3D11Device, opt: &Options, mode: Mode) -> Result<Self> {
         let mut api = NV_ENCODE_API_FUNCTION_LIST {
             version: NV_ENCODE_API_FUNCTION_LIST_VER,
             ..Default::default()
@@ -65,7 +69,7 @@ impl Session {
         let mut params = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS {
             version: NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER,
             deviceType: NV_ENC_DEVICE_TYPE::NV_ENC_DEVICE_TYPE_DIRECTX,
-            device: gpu.device.as_raw(),
+            device: device.as_raw(),
             apiVersion: NVENCAPI_VERSION,
             ..Default::default()
         };
@@ -428,8 +432,18 @@ impl Encoder {
     }
 
     fn create(gpu: &Gpu, opt: &Options, mode: Mode, external: bool, count: usize) -> Result<Self> {
+        Self::allocate(&gpu.device, opt, mode, count, (!external).then_some(gpu))
+    }
+
+    fn allocate(
+        device: &ID3D11Device,
+        opt: &Options,
+        mode: Mode,
+        count: usize,
+        pool: Option<&Gpu>,
+    ) -> Result<Self> {
         let mut enc = Self {
-            session: Session::new(gpu, opt, mode)?,
+            session: Session::new(device, opt, mode)?,
             slots: Vec::with_capacity(4),
             mode,
             width: opt.width,
@@ -439,8 +453,8 @@ impl Encoder {
         for _ in 0..count {
             enc.slots.push(Slot {
                 retained: None,
-                input: (!external)
-                    .then(|| gpu.surface(opt.width, opt.height))
+                input: pool
+                    .map(|gpu| gpu.surface(opt.width, opt.height))
                     .transpose()?,
                 registered: null_mut(),
                 mapped: null_mut(),
@@ -465,7 +479,7 @@ impl Encoder {
                 )?;
                 slot.event = Some(event);
             }
-            if !external && mode != Mode::Serial {
+            if pool.is_some() && mode != Mode::Serial {
                 slot.registered = slot.register(
                     &enc.session,
                     &slot.input.as_ref().context("missing pooled input")?.texture,
@@ -604,5 +618,96 @@ impl Drop for Encoder {
                 let _ = call!(s, nvEncDestroyBitstreamBuffer, slot.output);
             }
         }
+    }
+}
+
+/// A single persistent BGRA capture surface registered once on its own
+/// device. The caller serializes updates with encode(). No lookahead,
+/// conversion pass, frame reordering, or wait for a subsequent input.
+pub struct BgraEncoder {
+    encoder: Encoder,
+    clock: Clock,
+    index: u32,
+}
+
+impl BgraEncoder {
+    pub fn game(texture: &ID3D11Texture2D, fps: u32, bitrate: u32) -> Result<Self> {
+        ensure!(
+            matches!(fps, 60 | 120)
+                && (1_000_000..=100_000_000).contains(&bitrate)
+                && bitrate % 1_000_000 == 0,
+            "unsupported game rate"
+        );
+        let mut desc = Default::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        let opt = Options {
+            width: desc.Width,
+            height: desc.Height,
+            fps,
+            mbps: bitrate / 1_000_000,
+            preset: Preset::P2,
+            ..Default::default()
+        };
+        Self::for_quality(texture, &opt)
+    }
+
+    pub(super) fn for_quality(texture: &ID3D11Texture2D, opt: &Options) -> Result<Self> {
+        let mut desc = Default::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        ensure!(
+            desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
+                && desc.Usage == D3D11_USAGE_DEFAULT
+                && desc.ArraySize == 1
+                && desc.MipLevels == 1
+                && desc.SampleDesc.Count == 1
+                && desc.Width == opt.width
+                && desc.Height == opt.height
+                && desc.Width % 2 == 0
+                && desc.Height % 2 == 0
+                && opt.input == Input::Bgra,
+            "game encoder requires a single even-sized BGRA8 D3D11 texture"
+        );
+        let device = unsafe { texture.GetDevice()? };
+        let mut encoder = Encoder::allocate(&device, opt, Mode::Async, 1, None)?;
+        let slot = &mut encoder.slots[0];
+        slot.retained = Some(texture.clone());
+        slot.registered = slot.register(&encoder.session, texture, opt.width, opt.height)?;
+        Ok(Self {
+            encoder,
+            clock: Clock::new()?,
+            index: 0,
+        })
+    }
+
+    pub fn request_idr(&mut self) {
+        // There is never a pending picture between calls. ID zero forces
+        // SPS/PPS + IDR and output timestamps are checked within each call.
+        self.index = 0;
+    }
+
+    pub fn encode(&mut self) -> Result<Vec<u8>> {
+        let id = self.index;
+        let enc = &mut self.encoder;
+        let slot = &mut enc.slots[0];
+        ensure!(
+            !slot.pending && slot.mapped.is_null() && !slot.locked,
+            "game slot unavailable"
+        );
+        slot.map_and_submit(&enc.session, enc.width, enc.height, id)?;
+        slot.event.as_ref().context("missing game event")?.wait()?;
+        let mut data = Vec::new();
+        let result = slot.collect(&enc.session, id, &self.clock, false, true, |packet| {
+            crate::bitstream::validate_picture(packet, id == 0)?;
+            data.extend_from_slice(packet);
+            Ok(())
+        });
+        slot.pending = false;
+        result?;
+        self.index = id.wrapping_add(1);
+        Ok(data)
+    }
+
+    pub(super) fn finish(&self) -> Result<()> {
+        self.encoder.finish()
     }
 }

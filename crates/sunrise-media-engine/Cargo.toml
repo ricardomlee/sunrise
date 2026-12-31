@@ -6,6 +6,10 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+# Retain allocation diagnostics when built as a standalone WDK library.
+driver-allocator = []
+
 [dependencies]
 anyhow = "1"
 serde_json = "1"

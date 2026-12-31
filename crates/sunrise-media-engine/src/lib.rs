@@ -1,4 +1,5 @@
-//! Local-only capture and encode benchmark. No connection to a streaming server.
+//! D3D11/NVENC primitives and local-only capture and encode benchmarks.
+//! The library never creates a listener or connects to a streaming server.
 use anyhow::{Context, Result, bail, ensure};
 use std::path::PathBuf;
 
@@ -20,6 +21,10 @@ mod vdd_protocol;
 mod verify;
 #[cfg(windows)]
 mod windows;
+#[doc(hidden)]
+pub use metrics::CountingAllocator;
+#[cfg(windows)]
+pub use windows::BgraEncoder;
 
 const USAGE: &str = "\
 sunrise-media-engine [--source gpu|window|monitor|dxgi|compare] [--mode serial|pooled|async|all]
@@ -29,6 +34,7 @@ sunrise-media-engine [--source gpu|window|monitor|dxgi|compare] [--mode serial|p
 sunrise-media-engine texture120|swapchain120|shared120|copy120 [--verify-ffmpeg PATH]
 sunrise-media-engine pipeline 1080p120|1440p165|1440p240|4k120|4k144 serial|async1|async2
     [--preset p1|p2|p3] [--input bgra|nv12] [--gpu-load compute] [--sample-gpu] [--verify-ffmpeg PATH]
+sunrise-media-engine quality p2|p3 60|120 MBPS FRAMES  (raw BGRA 1080p stdin -> Annex B stdout)
 sunrise-media-engine pipeline120 serial|async1|async2 [--verify-ffmpeg PATH]
 sunrise-media-engine iddcx120  (requires an active Sunrise VDD test device)
 sunrise-media-engine --replay FILE.h264 [--frames 600] [--warmup 60]
@@ -112,9 +118,9 @@ struct Options {
     presenter: Presentation,
 }
 
-impl Options {
-    fn parse(mut args: impl Iterator<Item = String>) -> Result<Self> {
-        let mut opt = Self {
+impl Default for Options {
+    fn default() -> Self {
+        Self {
             source: Source::Gpu,
             modes: &[Mode::Serial, Mode::Pooled, Mode::Async],
             width: 1920,
@@ -132,7 +138,13 @@ impl Options {
             explicit_size: false,
             present_fps: None,
             presenter: Presentation::Flip,
-        };
+        }
+    }
+}
+
+impl Options {
+    fn parse(mut args: impl Iterator<Item = String>) -> Result<Self> {
+        let mut opt = Self::default();
         let mut hardware = false;
         let mut explicit_presenter = false;
         let (mut width, mut height, mut explicit_mode, mut warmup) = (false, false, false, false);
@@ -335,11 +347,43 @@ impl Trial {
     }
 }
 
+fn quality_args(mut args: impl Iterator<Item = String>) -> Result<Options> {
+    let preset = match args.next().as_deref() {
+        Some("p2") => Preset::P2,
+        Some("p3") => Preset::P3,
+        _ => bail!("expected p2 or p3"),
+    };
+    let fps = args.next().context("missing fps")?.parse()?;
+    let mbps = args.next().context("missing Mbps")?.parse()?;
+    let frames = args.next().context("missing frame count")?.parse()?;
+    ensure!(
+        matches!(fps, 60 | 120)
+            && (1..=100).contains(&mbps)
+            && (2..=600).contains(&frames)
+            && args.next().is_none(),
+        "invalid quality workload"
+    );
+    Ok(Options {
+        preset,
+        fps,
+        mbps,
+        frames,
+        ..Default::default()
+    })
+}
+
 pub fn run_cli() -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
     if matches!(args.peek().map(String::as_str), Some("--help" | "-h")) {
         println!("{USAGE}");
         return Ok(());
+    }
+    if matches!(args.peek().map(String::as_str), Some("quality")) {
+        let _opt = quality_args(args.skip(1))?;
+        #[cfg(windows)]
+        return windows::quality(&_opt);
+        #[cfg(not(windows))]
+        bail!("quality requires Windows and NVENC");
     }
     if matches!(args.peek().map(String::as_str), Some("iddcx120")) {
         args.next();
@@ -409,6 +453,26 @@ pub fn run_cli() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quality_is_bounded_and_has_no_capture_flags() {
+        let parse = |s: &str| quality_args(s.split_whitespace().map(String::from));
+        let a = parse("p2 60 24 120").unwrap();
+        let b = parse("p3 120 45 60").unwrap();
+        assert_eq!(
+            (a.width, a.height, a.input, a.preset, b.preset),
+            (1920, 1080, Input::Bgra, Preset::P2, Preset::P3)
+        );
+        for bad in [
+            "p1 60 24 60",
+            "p2 60 24 601",
+            "p2 60 24 1",
+            "p2 30 24 60",
+            "p2 60 0 60",
+            "p3 120 45 60 --source monitor",
+        ] {
+            assert!(parse(bad).is_err());
+        }
+    }
     #[test]
     fn rejects_invalid_workloads() {
         for args in [

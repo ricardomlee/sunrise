@@ -2,8 +2,8 @@
 
 This standalone executable isolates the time from a new picture to a readable
 H.264 access unit. It does not start the host, connect to a client, change
-display settings or write video. Full-display capture is opt-in. The existing
-Web and Moonlight paths are unchanged.
+display settings or save a video file. The offline quality command writes
+compressed video to a pipe. Full-display capture is opt-in.
 
 ## Run on Windows x64
 
@@ -214,3 +214,31 @@ ffmpeg -f lavfi -i testsrc2=size=1920x1080:rate=120 -frames:v 240 \
 cargo run --locked --release -p sunrise-media-engine -- \
   --replay target/engine-replay.h264 --frames 120000 --warmup 1200
 ```
+
+## Paired game quality test
+
+Use a local 1920×1080 raw 8-bit I420 reference containing 60–120 complete
+frames. Remove Y4M headers first. No clip is included or retrieved by the
+test. With Python 3.10+ and a trusted FFmpeg build, run
+
+```powershell
+cargo build --locked --release -p sunrise-media-engine
+python scripts/game-quality.py .\target\game.yuv --ffmpeg C:\Tools\ffmpeg.exe --vmaf
+```
+
+Omit `--vmaf` when libvmaf is unavailable. The script pipes the same frames
+through both H.264 presets with one-frame VBV and a one-second GOP, and
+decodes both streams locally. It uses limited-range BT.601 to produce full
+BGRA for the encoder's default RGB conversion. The reference remains the
+original I420, so the scores include that common conversion. The CLI's raw
+BGRA upload is only for reference material. Each preset uses one persistently
+registered D3D11 texture, one outstanding picture and a completion event.
+
+Each JSON pair includes the input digest, actual Mbps, Y PSNR from mean
+squared error, mean and fifth-percentile SSIM and optionally VMAF. Check
+actual byte counts before attributing a difference to the preset. The script
+flags an absolute byte difference above 2% relative to P3. The 60/24 and
+120/45 settings match the Web game targets in fps and Mbps. A 60 Hz source
+plays twice as fast for the 120 Hz test. There is no motion interpolation or
+frame duplication. The 60/8 test stresses rate control. These are offline
+compression scores, independent of render throughput, transport and display.

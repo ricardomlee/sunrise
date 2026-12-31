@@ -24,7 +24,43 @@ pub(crate) use direct::{Origin, texture_control};
 use display::{Composition, Display};
 use gpu::Gpu;
 pub(crate) use idd::{pipeline_control, worker_control};
+pub use nvenc::BgraEncoder;
 use nvenc::Encoder;
+
+pub(crate) fn quality(opt: &Options) -> Result<()> {
+    use std::io::{self, IsTerminal, Read, Write};
+    ensure!(
+        !io::stdin().is_terminal() && !io::stdout().is_terminal(),
+        "use binary pipes for input and output"
+    );
+    let gpu = Gpu::new(false)?;
+    let surface = gpu.surface(opt.width, opt.height)?;
+    let mut encoder = BgraEncoder::for_quality(&surface.texture, opt)?;
+    let mut pixels = vec![0u8; (opt.width * opt.height * 4) as usize];
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    for _ in 0..opt.frames {
+        input
+            .read_exact(&mut pixels)
+            .context("truncated raw picture")?;
+        // Only the offline reference reader uploads pixels. The live encoder
+        // takes the capture stage's existing D3D11 resource on the same device.
+        unsafe {
+            gpu.context.UpdateSubresource(
+                &surface.texture,
+                0,
+                None,
+                pixels.as_ptr().cast(),
+                opt.width * 4,
+                0,
+            );
+        }
+        output.write_all(&encoder.encode()?)?;
+    }
+    encoder.finish()?;
+    output.flush()?;
+    Ok(())
+}
 use serde_json::json;
 use window::Apartment;
 
