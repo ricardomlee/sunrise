@@ -24,7 +24,7 @@ mod windows;
 #[doc(hidden)]
 pub use metrics::CountingAllocator;
 #[cfg(windows)]
-pub use windows::BgraEncoder;
+pub use windows::{BgraEncoder, CaptureClock, GpuReplay, ReplayWindow};
 
 const USAGE: &str = "\
 sunrise-media-engine [--source gpu|window|monitor|dxgi|compare] [--mode serial|pooled|async|all]

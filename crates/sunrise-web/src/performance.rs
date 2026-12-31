@@ -62,7 +62,7 @@ impl Window {
         if previous.since.is_none() || elapsed > Duration::from_secs(3) || previous.frames == 0 {
             return Some(format!("meter {route} {backend} - - - - - - -"));
         }
-        let native = matches!(backend, "wgc" | "dxgi");
+        let native = matches!(backend, "wgc" | "dxgi" | "gpu");
         let n = previous.frames;
         let rate = |count: u64| format!("{:.1}", count as f64 / elapsed.as_secs_f64());
         Some(format!(
@@ -91,10 +91,53 @@ impl Window {
     }
 }
 
+/// Relative microseconds only. These four intervals partition the host
+/// time between receipt of the marker and hand-off to the media transport.
+#[derive(Debug, PartialEq)]
+pub struct Probe {
+    stamp: u64,
+    parts: Option<[u64; 4]>,
+}
+
+impl Probe {
+    fn new(
+        stamp: u64,
+        start: Instant,
+        frame: FrameTiming,
+        ready: Instant,
+        handoff: Instant,
+    ) -> Self {
+        let split = || {
+            let sample = frame.sampled?;
+            let capture = frame.capture?;
+            frame.encode?;
+            let wait = sample.checked_duration_since(start)?;
+            // Account for wrapping the H.264 packet before producer enqueue.
+            let encode = ready.checked_duration_since(sample)?.checked_sub(capture)?;
+            let queue = handoff.checked_duration_since(ready)?;
+            Some([wait, capture, encode, queue].map(|d| d.as_micros() as u64))
+        };
+        Self {
+            stamp,
+            parts: split(),
+        }
+    }
+
+    pub fn message(&self, id: u32) -> String {
+        let stamp = self.stamp;
+        match self.parts {
+            Some([wait, source, encode, queue]) => {
+                format!("probe {id} {stamp} {wait} {source} {encode} {queue}")
+            }
+            None => format!("probe {id} {stamp}"),
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     window: Window,
-    probe: Option<(Instant, oneshot::Sender<u64>)>,
+    probe: Option<(Instant, oneshot::Sender<Probe>)>,
 }
 
 #[derive(Default)]
@@ -131,7 +174,10 @@ impl Meter {
             self.active.store(false, Ordering::Relaxed);
             return;
         }
-        state.window.record(frame, ready.elapsed());
+        let handoff = Instant::now();
+        state
+            .window
+            .record(frame, handoff.saturating_duration_since(ready));
         // An encoder can return a frame sampled before the request, or
         // reuse a texture for many ticks. Neither qualifies for a probe.
         if state
@@ -139,8 +185,8 @@ impl Meter {
             .as_ref()
             .is_some_and(|(start, _)| frame.sampled.is_some_and(|t| t >= *start))
         {
-            if let Some((_, tx)) = state.probe.take() {
-                let _ = tx.send(stamp);
+            if let Some((start, tx)) = state.probe.take() {
+                let _ = tx.send(Probe::new(stamp, start, frame, ready, handoff));
             }
         }
     }
@@ -151,7 +197,7 @@ impl Meter {
         state.window.report(Instant::now(), route)
     }
 
-    pub fn arm(&self) -> Option<oneshot::Receiver<u64>> {
+    pub fn arm(&self) -> Option<oneshot::Receiver<Probe>> {
         let mut state = self.state.lock().ok()?;
         if !self.active.load(Ordering::Relaxed) {
             return None;
@@ -190,10 +236,31 @@ mod tests {
         Meter::default().record(fresh, Instant::now(), 20);
         assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
         meter.record(fresh, Instant::now(), 30);
-        assert_eq!(rx.try_recv(), Ok(30));
+        assert_eq!(rx.try_recv().unwrap().message(1), "probe 1 30");
         let mut stale = meter.arm().unwrap();
         let _current = meter.arm().unwrap();
         assert_eq!(stale.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+    }
+
+    #[test]
+    fn native_trace_partitions_the_same_frame_without_sharing_either_clock() {
+        let start = Instant::now();
+        let at = |us| start + Duration::from_micros(us);
+        let frame = FrameTiming {
+            backend: "wgc",
+            sampled: Some(at(2000)),
+            capture: Some(Duration::from_micros(3100)),
+            encode: Some(Duration::from_micros(4490)),
+        };
+        assert_eq!(
+            Probe::new(42, start, frame, at(9600), at(9780)).message(3),
+            "probe 3 42 2000 3100 4500 180"
+        );
+        assert_eq!(Probe::new(42, start, frame, at(5000), at(9780)).parts, None);
+        assert_eq!(
+            Probe::new(42, at(3000), frame, at(9600), at(9780)).parts,
+            None
+        );
     }
 
     #[test]

@@ -111,6 +111,7 @@ select{font:inherit;background:#101118;color:#fff;border:1px solid #ffffff25;bor
 #telemetry dd{color:white;text-align:right;margin:0}
 .perf-result{margin-top:9px;padding-top:7px;border-top:1px solid #ffffff21;color:#ffb78e;font-weight:600}
 #perf-probe{font-size:16px}
+#perf-chain{display:block;color:#a7e6d4;font-size:11px;margin-top:3px}
 #perf-note{display:block;color:#b4b5c3;font-size:11px}
 @media(max-width:480px){
  #performance{margin-right:2px;padding:0 7px;font-size:12px;height:28px}

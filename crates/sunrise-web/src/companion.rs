@@ -75,7 +75,7 @@ async fn run(host: Arc<Host>, mut ws: WebSocket) {
     let mut deadline = Instant::now() + Duration::from_secs(5);
     let mut budget = 1024u32;
     let mut refill = Instant::now();
-    let mut probe: Option<oneshot::Receiver<u64>> = None;
+    let mut probe: Option<oneshot::Receiver<crate::performance::Probe>> = None;
     let mut probe_id = 0;
     let mut next_probe = Instant::now();
     loop {
@@ -86,7 +86,7 @@ async fn run(host: Arc<Host>, mut ws: WebSocket) {
             stamp=async {probe.as_mut().unwrap().await},if probe.is_some()=>{
                 probe=None;
                 let Ok(stamp)=stamp else {continue};
-                Message::Text(format!("probe {probe_id} {stamp}").into())
+                Message::Text(stamp.message(probe_id).into())
             }
             packet=ws.recv()=>{
                 let msg=match packet {

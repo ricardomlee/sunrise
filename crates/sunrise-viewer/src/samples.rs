@@ -64,65 +64,136 @@ impl Inbound {
     }
 }
 
-// At most one outstanding request. The WebSocket reply can precede or
-// follow the video. Match an exact frame even across the 32-bit RTP wrap.
-// If the browser skipped that frame, expire it rather than invent a delay.
+// A paint, or an estimated WebRTC display time, in the browser clock.
+// Decode is a subinterval of receive-to-output, not an additional stage.
+#[derive(Default, Clone, Copy)]
+pub struct Paint {
+    pub at: f64,
+    pub received: Option<f64>,
+    pub decode: Option<f64>,
+    pub render_start: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Trace {
+    pub id: u32,
+    pub total: f64,
+    pub host: Option<[f64; 4]>,
+    pub client: Option<f64>,
+    pub decode: Option<f64>,
+    pub render: Option<f64>,
+    pub residual: Option<f64>,
+    at: f64,
+}
+
+impl Trace {
+    fn new(id: u32, start: f64, host: Option<[f64; 4]>, paint: Paint) -> Option<Self> {
+        let total = paint.at - start;
+        if !(0.0..=2200.).contains(&total) {
+            return None;
+        }
+        let valid = |d: &f64| d.is_finite() && (0.0..=total).contains(d);
+        let client = paint.received.map(|t| paint.at - t).filter(valid);
+        let render = paint.render_start.map(|t| paint.at - t).filter(valid);
+        // Includes the control uplink, host packetization and the return path.
+        // Never convert media timestamps to browser time, or assume symmetric RTT.
+        let residual = host
+            .zip(client)
+            .map(|(parts, playback)| total - parts.iter().sum::<f64>() - playback)
+            .filter(valid);
+        Some(Self {
+            id,
+            total,
+            host,
+            client,
+            decode: paint.decode.filter(valid),
+            render,
+            residual,
+            at: paint.at,
+        })
+    }
+
+    // Local, single-sample diagnostics. Fields contain only a rolling id
+    // and elapsed milliseconds. An unavailable interval stays absent.
+    pub fn fields(&self) -> String {
+        let mut line = format!("{} {:.4}", self.id, self.total);
+        let value = |n: Option<f64>| n.map_or_else(|| "-".into(), |n| format!("{n:.4}"));
+        for i in 0..4 {
+            line.push(' ');
+            line.push_str(&value(self.host.map(|parts| parts[i])));
+        }
+        for d in [self.residual, self.client, self.decode, self.render] {
+            line.push(' ');
+            line.push_str(&value(d));
+        }
+        line
+    }
+}
+
+struct Request {
+    id: u32,
+    start: f64,
+    stamp: Option<u64>,
+    host: Option<[f64; 4]>,
+}
+
+// A WebSocket reply can precede or follow video. Match an exact frame
+// across RTP wrap. Never substitute a neighbour for a skipped frame.
 #[derive(Default)]
 pub struct Probes {
-    pending: Option<(u32, f64, Option<u64>)>,
-    presented: VecDeque<(u64, f64)>,
-    last: Option<(f64, f64)>,
+    pending: Option<Request>,
+    presented: VecDeque<(u64, Paint)>,
+    last: Option<Trace>,
 }
 
 impl Probes {
     pub fn start(&mut self, id: u32, t: f64) -> bool {
-        if self.pending.is_some_and(|(_, start, _)| t - start < 2200.) {
+        if self.pending.as_ref().is_some_and(|p| t - p.start < 2200.) {
             return false;
         }
         self.presented.clear();
-        self.pending = Some((id, t, None));
+        self.pending = Some(Request {
+            id,
+            start: t,
+            stamp: None,
+            host: None,
+        });
         true
     }
 
-    pub fn reply(&mut self, id: u32, stamp: u64) {
-        let Some((expected, _, target)) = &mut self.pending else {
-            return;
-        };
-        if *expected != id {
+    pub fn reply(&mut self, id: u32, stamp: u64, host: Option<[f64; 4]>) {
+        let Some(p) = &mut self.pending else { return };
+        if p.id != id || p.stamp.is_some() {
             return;
         }
-        *target = Some(stamp);
-        if let Some(&(_, at)) = self.presented.iter().find(|(key, _)| *key == stamp) {
-            self.finish(at);
+        p.stamp = Some(stamp);
+        p.host = host;
+        if let Some(&(_, paint)) = self.presented.iter().find(|(key, _)| *key == stamp) {
+            self.finish(paint);
         }
     }
 
-    pub fn present(&mut self, stamp: u64, at: f64) {
-        if let Some((_, _, target)) = self.pending {
-            if target == Some(stamp) {
-                self.finish(at);
-            } else if target.is_none() {
+    pub fn present(&mut self, stamp: u64, paint: Paint) {
+        if let Some(p) = &self.pending {
+            if p.stamp == Some(stamp) {
+                self.finish(paint);
+            } else if p.stamp.is_none() {
                 if self.presented.len() >= 300 {
                     self.presented.pop_front();
                 }
-                self.presented.push_back((stamp, at));
+                self.presented.push_back((stamp, paint));
             }
         }
     }
 
-    fn finish(&mut self, at: f64) {
-        if let Some((_, start, _)) = self.pending.take() {
-            let ms = at - start;
-            if (0.0..=2200.).contains(&ms) {
-                self.last = Some((at, ms));
-            }
+    fn finish(&mut self, paint: Paint) {
+        if let Some(p) = self.pending.take() {
+            self.last = Trace::new(p.id, p.start, p.host, paint);
         }
         self.presented.clear();
     }
 
-    pub fn recent(&self, now: f64) -> Option<f64> {
-        self.last
-            .filter(|(at, _)| now - at <= 3000.)
-            .map(|(_, ms)| ms)
+    pub fn recent(&self, now: f64) -> Option<Trace> {
+        self.last.filter(|row| now - row.at <= 3000.)
     }
 }

@@ -109,24 +109,31 @@ which is subject to OS settings and the game's input policy. A pinned Parsec
 display keeps absolute input so motion cannot cross onto another display.
 Selecting game mode never grants input or sound.
 
-- The local native path polls DXGI at the frame deadline. The RDP, FFmpeg
-  desktop and pinned Parsec paths use WGC on the selected monitor. In game
-  mode WGC copies the current BGRA texture into one persistent D3D11 texture
-  on the GPU. NVENC consumes it directly, without a CPU pixel buffer, FFmpeg
-  subprocess or waiting for the next frame to delimit the current one.
+- The local native path polls DXGI at the frame deadline on the requested
+  monitor (primary by default). An idle initial DXGI timeout or an 8-bit
+  format other than BGRA8 selects WGC on that same monitor. The RDP, FFmpeg
+  desktop and pinned Parsec paths also use WGC. Each fresh BGRA image is
+  copied once on the GPU to keep the capture surface lifetime independent of
+  the encoder. HDR and 10-bit DXGI use the existing GPU conversion into BGRA.
+  NVENC reads the persistently registered BGRA texture directly. No raw pixel
+  readback, FFmpeg subprocess or explicit NV12 pass occurs during live play.
   The WGC device must support NVIDIA hardware encoding. An existing
   `ffmpeg-nvenc` host still validates its configured executable at startup
   for the other presets. A disconnected or minimized RDP session can still
   interrupt capture. The usual Parsec session and binding checks still apply.
-- H.264 uses the ultra-low-latency preset, CBR, no B frames and zero
-  lookahead depth. A busy outgoing video channel skips a capture tick before
+- Both game profiles use the [quality-tested encoder](media-engine.md#paired-game-quality-test)
+  with H.264 P2, ultra-low-latency tuning, CBR, one frame of VBV, no B frames,
+  lookahead or multipass. The Web capture worker waits on the current completion
+  event before reusing its texture. It has one picture in flight, unlike the
+  two-slot throughput experiment. A keyframe request forces a fresh IDR with
+  SPS and PPS. The ordinary native profiles keep their P3 path. A busy outgoing video channel skips a capture tick before
   encoding, keeping reference frames intact. Game mode requests a zero
   WebRTC jitter buffer target where supported. The browser determines actual
   buffering. Automatic WebCodecs fallback keeps the same game preset.
   Under load the viewer can skip painting stale decoded images. It still
   decodes the H.264 reference chain and closes each frame.
-- Every five seconds the WGC game path logs encoded fps, the rate of frames
-  sampled from a new WGC callback (`fresh_fps`), and mean encoding time
+- Every five seconds the game path logs encoded fps, the rate of frames
+  sampled from a new source frame (`fresh_fps`), and mean encoding time
   (`mean_encode_us`). An idle screen can reuse many textures. Neither the
   encode time nor the control RTT measures input-to-display latency.
 
@@ -141,7 +148,7 @@ means a measurement is unavailable or still warming up.
 | Readout | Interpretation |
 | --- | --- |
 | 新画面 / 主机输出 / 播放 | Fresh desktop samples, encoded frames reaching the transport and browser playback per second. A static desktop may legitimately reuse textures. |
-| WGC 新帧等待 / DXGI 取帧 | Age of a fresh texture from the WGC callback to encode start, or time spent acquiring and staging a fresh DXGI frame. Both exclude repeats. |
+| WGC 新帧等待 / DXGI 新帧等待 | In game mode this spans the WGC SystemRelativeTime or DXGI LastPresentTime to encode start. It includes compositor delivery and pacing. Repeated textures and missing timestamps do not qualify. Ordinary DXGI shows acquisition and staging time. |
 | 编码均值 / 峰值 | Mean and maximum native encoder call time over the interval. FFmpeg exposes only the combined source call time because it can prefeed several inputs. |
 | 主机排队 / 主机跳采 | Time from encoder return to dequeue by the video transport, and game ticks skipped while its one-frame channel was full. |
 | 控制 / ICE 往返 | Round trip over the authenticated companion WebSocket and the selected WebRTC candidate pair when available. The two can take different paths. |
@@ -158,6 +165,47 @@ time for WebRTC and draw completion for WebCodecs. This cannot establish
 that an application processed the event or that a physical display lit up.
 Unmatched probes expire. FFmpeg cannot reliably associate output with a fresh
 input sample, so the probe is unavailable there. Replay tests use file reads.
+
+**主机 / 收发 / 播放** partitions the same matched sample in milliseconds.
+The four host durations run from receipt of the marker to a new source
+timestamp, from that timestamp to encode start, from encode start to the
+completed access unit, then to dequeue for transport. The client duration
+starts at receipt of the last RTP packet or delivery of a complete HTTP
+packet to the viewer parser. Subtracting host and client durations from
+the total leaves a combined residual including the control uplink, framing,
+transport, and scheduling. This is not a one-way network measurement.
+Missing browser timestamps or negative residuals leave the split unavailable.
+Decode and render measurements are contained within client playback and
+must not be added again. Each sample is joined by frame key. Absolute clocks,
+input and media are excluded from the data-trace attribute.
+
+### Local Web latency test
+
+Build normally. Use Python with Playwright, a local Chromium-based browser
+with H.264 support, FFmpeg and exactly 60 raw 1080p I420 game frames.
+
+```powershell
+$hostExe = '.\target\release\sunrise-web.exe'
+$clip = '.\target\game.i420'
+python scripts/web-latency.py $hostExe --chrome $browser --ffmpeg $ffmpeg --gpu $clip
+python scripts/web-latency.py $hostExe --chrome $browser --ffmpeg $ffmpeg --window $clip
+```
+
+The first command loops preloaded GPU textures. The second briefly shows
+a 1080p popup and captures only that popup through WGC. Both use a single
+GPU copy to replay each reference frame. A temporary BGRA file is removed
+on normal exit. The benchmark flags accept only loopback, game profiles
+and read-only playback, using ephemeral ports. Neither mode opens a monitor
+capture if the test source fails. The headless browser tries each transport
+at 60 and 120 fps. A fallback fails the trial rather than changing labels.
+
+Each duration array reports [count, median, nearest-rank p95] in ms for
+exactly matched probes after warmup. Separate percentiles do not add up.
+Compare matched counts against requests: compositor coalescing can hide
+frames, especially at 120 fps. Read play_fps as the browser playback counter,
+not panel refresh. For a software-only transport check, replace the clip
+options with --replay and an inspected local Annex B stream. This uses the
+normal local file server on port 18091, without GPU timing.
 
 With `--tailscale`, a visible panel samples local `tailscale status --json` at
 most every ten seconds per stream. The peer comes from the outgoing media

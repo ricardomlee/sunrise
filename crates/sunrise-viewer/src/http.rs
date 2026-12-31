@@ -114,6 +114,7 @@ impl Decoder {
     }
 
     fn decode(&mut self, packet: &[u8]) -> JsResult<()> {
+        let received = self.monitor.active().then(now);
         if self.failed.get() {
             return Err("浏览器未能解码 H.264，请检查主机输出。".into());
         }
@@ -136,7 +137,7 @@ impl Decoder {
         let timestamp = u64::from_le_bytes(packet[8..16].try_into().unwrap()) as f64;
         let data = Uint8Array::from(&packet[16..]);
         let chunk = EncodedVideoChunk::new(&EncodedVideoChunkInit::new(&data, timestamp, kind))?;
-        self.monitor.submitted(timestamp, queue + 1);
+        self.monitor.submitted(timestamp, queue + 1, received);
         self.inner.decode(&chunk)?;
         self.submitted.set(timestamp);
         Ok(())

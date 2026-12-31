@@ -18,6 +18,25 @@ fn ms(id: &str, value: Option<f64>) {
         &value.map_or_else(|| "—".into(), |v| format!("{v:.1} ms")),
     );
 }
+fn trace(row: Option<Trace>) {
+    let panel = element("perf-probe");
+    ms("perf-probe", row.map(|v| v.total));
+    if let Some(row) = row {
+        let _ = panel.set_attribute("data-trace", &row.fields());
+    } else {
+        let _ = panel.remove_attribute("data-trace");
+    }
+    let detail = row.and_then(|t| Some((t.host?, t.residual?, t.client?)));
+    if let Some((host, transit, client)) = detail {
+        let host_ms: f64 = host.iter().sum();
+        text(
+            "perf-chain",
+            &format!("主机 {host_ms:.1} · 收发 {transit:.1} · 播放 {client:.1} ms"),
+        );
+    }
+    show("perf-chain", detail.is_some());
+}
+
 fn us(s: &str) -> Option<f64> {
     Some(s.parse::<u64>().ok()? as f64 / 1000.)
 }
@@ -42,7 +61,7 @@ struct Session {
     fetching: Cell<bool>,
     callback: RefCell<Option<Callback>>,
     callback_id: Cell<Option<JsValue>>,
-    submitted: RefCell<VecDeque<(u64, f64)>>,
+    submitted: RefCell<VecDeque<(u64, f64, f64)>>,
     playback: RefCell<Playback>,
     probes: RefCell<Probes>,
     supported: Cell<bool>,
@@ -128,6 +147,7 @@ impl Session {
             text(id, "—");
         }
         s.clear_host();
+        trace(None);
         if !http {
             let weak = Rc::downgrade(&s);
             let callback = Closure::wrap(Box::new(move |_: f64, meta: JsValue| {
@@ -138,7 +158,16 @@ impl Session {
                         s.playback.borrow_mut().render.add(display - present);
                     }
                     if let Some(stamp) = number(&meta, "rtpTimestamp") {
-                        s.probes.borrow_mut().present(stamp as u64, display);
+                        s.probes.borrow_mut().present(
+                            stamp as u64,
+                            Paint {
+                                at: display,
+                                received: number(&meta, "receiveTime"),
+                                decode: number(&meta, "processingDuration")
+                                    .map(|seconds| seconds * 1000.),
+                                render_start: number(&meta, "presentationTime"),
+                            },
+                        );
                     }
                 }
                 s.watch();
@@ -241,12 +270,14 @@ impl Session {
             },
         );
         self.supported
-            .set(matches!(*backend, "wgc" | "dxgi" | "file"));
+            .set(matches!(*backend, "wgc" | "dxgi" | "file" | "gpu"));
         text(
             "perf-capture-label",
             match *backend {
                 "wgc" => "WGC 新帧等待",
+                "dxgi" if game_mode() => "DXGI 新帧等待",
                 "dxgi" => "DXGI 取帧",
+                "gpu" => "GPU 取帧",
                 "ffmpeg" => "FFmpeg 取帧及编码",
                 "file" => "文件回放",
                 _ => "采集",
@@ -273,7 +304,7 @@ impl Session {
     fn mode(&self, input: bool) {
         if self.input.replace(input) != input {
             self.probes.take();
-            text("perf-probe", "—");
+            trace(None);
             text(
                 "perf-probe-label",
                 if input {
@@ -342,6 +373,7 @@ impl Monitor {
     }
     pub(super) fn reset(&self) {
         self.epoch.take();
+        trace(None);
         show("telemetry", false);
     }
     pub(super) fn received(&self, fields: &[&str]) {
@@ -349,21 +381,30 @@ impl Monitor {
         let Some(s) = active.as_ref() else { return };
         match fields {
             ["meter", data @ ..] => s.host(data),
-            ["probe", id, stamp] => {
+            ["probe", id, stamp, tail @ ..] => {
                 if let (Ok(id), Ok(stamp)) = (id.parse(), stamp.parse()) {
-                    s.probes.borrow_mut().reply(id, stamp);
+                    let host = match tail {
+                        [a, b, c, d] => {
+                            let values = || Some([us(a)?, us(b)?, us(c)?, us(d)?]);
+                            values()
+                        }
+                        [] => None,
+                        _ => return,
+                    };
+                    s.probes.borrow_mut().reply(id, stamp, host);
                 }
             }
             _ => {}
         }
     }
-    pub(super) fn submitted(&self, stamp: f64, queue: u32) {
+    pub(super) fn submitted(&self, stamp: f64, queue: u32, received: Option<f64>) {
         if let Some(s) = self.epoch.borrow().as_ref() {
             let mut frames = s.submitted.borrow_mut();
             if frames.len() >= 64 {
                 frames.pop_front();
             }
-            frames.push_back((stamp as u64, now()));
+            let submit = now();
+            frames.push_back((stamp as u64, received.unwrap_or(submit), submit));
             let mut p = s.playback.borrow_mut();
             p.max_queue = p.max_queue.max(queue);
         }
@@ -374,13 +415,24 @@ impl Monitor {
         let mut p = s.playback.borrow_mut();
         if let Some(stamp) = stamp {
             let mut frames = s.submitted.borrow_mut();
-            if let Some(i) = frames.iter().position(|(key, _)| *key == stamp as u64) {
-                if let Some((_, sent)) = frames.remove(i) {
-                    p.decode.add(start - sent);
-                }
+            let input = frames
+                .iter()
+                .position(|(key, ..)| *key == stamp as u64)
+                .and_then(|i| frames.remove(i));
+            let decode = input.map(|(_, _, sent)| start - sent);
+            if let Some(d) = decode {
+                p.decode.add(d);
             }
             if let Some(at) = end {
-                s.probes.borrow_mut().present(stamp as u64, at);
+                s.probes.borrow_mut().present(
+                    stamp as u64,
+                    Paint {
+                        at,
+                        received: input.map(|(_, t, _)| t),
+                        decode,
+                        render_start: Some(start),
+                    },
+                );
             }
         }
         if let Some(at) = end {
@@ -445,7 +497,7 @@ impl Remote {
             &element("rtt").text_content().unwrap_or_default(),
         );
         s.mode(self.controlling.get());
-        ms("perf-probe", s.probes.borrow().recent(t));
+        trace(s.probes.borrow().recent(t));
         if self.ready.get() {
             self.send("meter");
             if !s.input.get() {

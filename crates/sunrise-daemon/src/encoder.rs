@@ -135,7 +135,7 @@ pub(crate) fn ffmpeg_nvenc_video_source_from_env_with_target(
 
 #[cfg(all(target_os = "windows", feature = "native-nvenc"))]
 #[allow(unused_imports)]
-pub(crate) use native_nvenc_impl::{GameEncoder, GameTexture};
+pub(crate) use native_nvenc_impl::{GameDesktop, GameTexture};
 
 #[cfg(all(target_os = "windows", feature = "native-nvenc"))]
 pub(crate) fn run_native_nvenc_smoke(
@@ -156,6 +156,10 @@ pub(crate) fn paced_native_nvenc_source(
 ) -> Result<Box<dyn VideoSource>> {
     // The Web worker already sleeps until the frame deadline. After the first
     // texture, poll briefly and reuse the last texture on a static desktop.
+    anyhow::ensure!(
+        !profile.is_some_and(|p| p.game),
+        "open the native Web game source"
+    );
     native_nvenc_impl::native_nvenc_video_source_from_env(Some(1), profile)
 }
 
@@ -1138,14 +1142,9 @@ mod native_nvenc_impl {
             fps,
             bitrate,
             refresh_wait.is_some(),
-            profile.is_some_and(|q| q.game),
         )?;
         if let Some(wait) = refresh_wait {
-            source.source.timeout_ms = if profile.is_some_and(|q| q.game) {
-                0 // sample immediately, even when a desktop timeout was configured
-            } else {
-                configured.unwrap_or(wait)
-            };
+            source.source.timeout_ms = configured.unwrap_or(wait);
             source.frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps));
         }
         Ok(Box::new(source))
@@ -1191,7 +1190,6 @@ mod native_nvenc_impl {
             fps,
             20_000_000,
             input_stage.nvenc_format(),
-            false,
         )?;
         let mut bitstreams = BitstreamPool::new(&encoder)?;
         let mut out = fs::File::create(&options.output_path).with_context(|| {
@@ -1456,7 +1454,6 @@ mod native_nvenc_impl {
             fps: u32,
             bitrate: u32,
             allow_idle_start: bool,
-            game: bool,
         ) -> Result<Self> {
             let mut source = DxgiTextureSource::new(options.monitor_index, options.timeout_ms)?;
             let (input_stage, width, height, source_dxgi_format) = match source.next_frame() {
@@ -1505,7 +1502,6 @@ mod native_nvenc_impl {
                 fps,
                 bitrate,
                 input_stage.nvenc_format(),
-                game,
             )?;
             let bitstreams = BitstreamPool::new(&encoder)?;
             let description = format!(
@@ -1629,6 +1625,9 @@ mod native_nvenc_impl {
 
     #[allow(dead_code)]
     impl GameTexture {
+        pub(crate) fn bgra(&self) -> &ID3D11Texture2D {
+            self.stage.texture()
+        }
         pub(crate) fn update(
             slot: &mut Option<Self>,
             frame: &windows_capture::frame::Frame<'_>,
@@ -1662,38 +1661,68 @@ mod native_nvenc_impl {
         }
     }
 
+    /// Web game mode owns the output texture across DXGI ReleaseFrame and
+    /// idle ticks. NVENC maps that same texture after each GPU update.
     #[allow(dead_code)]
-    pub(crate) struct GameEncoder {
-        pool: BitstreamPool,
-        encoder: Encoder,
+    pub(crate) struct GameDesktop {
+        source: DxgiTextureSource,
+        stage: NvencInputStage,
+        size: (u32, u32),
     }
 
     #[allow(dead_code)]
-    impl GameEncoder {
-        pub(crate) fn new(texture: &GameTexture, q: super::WebQuality) -> Result<Self> {
-            let (width, height) = texture.size;
-            let encoder = create_encoder(
-                texture.stage.device(),
-                width,
-                height,
-                q.fps,
-                q.bitrate,
-                texture.stage.nvenc_format(),
-                true,
-            )?;
-            let pool = BitstreamPool::new(&encoder)?;
-            info!(
-                width,
-                height,
-                fps = q.fps,
-                bitrate = q.bitrate,
-                "WGC D3D11 game encoder ready"
-            );
-            Ok(Self { encoder, pool })
+    impl GameDesktop {
+        pub(crate) fn open(monitor: Monitor) -> Result<Option<Self>> {
+            let mut source = DxgiTextureSource::new(Some(monitor.index()?), 750)?;
+            let (stage, size) = {
+                let frame = match source.next_frame() {
+                    Ok(frame) => frame,
+                    // WGC on the same display can supply an idle initial frame
+                    // without a CPU snapshot. It can also normalize RGBA to BGRA.
+                    Err(DxgiDuplicationError::Timeout) => return Ok(None),
+                    Err(e) => return Err(e.into()),
+                };
+                if frame.format() != DxgiDuplicationFormat::Bgra8
+                    && !needs_bgra_gpu_conversion(frame.format())
+                {
+                    return Ok(None);
+                }
+                let stage = NvencInputStage::new(
+                    frame.device(),
+                    frame.device_context(),
+                    frame.width(),
+                    frame.height(),
+                    frame.format(),
+                )?;
+                stage.update_from_frame(&frame)?;
+                (stage, (frame.width(), frame.height()))
+            };
+            source.timeout_ms = 0;
+            Ok(Some(Self {
+                source,
+                stage,
+                size,
+            }))
         }
 
-        pub(crate) fn encode(&mut self, texture: &GameTexture, index: usize) -> Result<Vec<u8>> {
-            encode_input_stage_to_vec(&self.encoder, &mut self.pool, &texture.stage, index)
+        pub(crate) fn bgra(&self) -> &ID3D11Texture2D {
+            self.stage.texture()
+        }
+
+        pub(crate) fn refresh(&mut self) -> Result<Option<u64>> {
+            match self.source.next_frame() {
+                Ok(frame) => {
+                    if (frame.width(), frame.height()) != self.size {
+                        bail!("DXGI game display size changed");
+                    }
+                    self.stage.update_from_frame(&frame)?;
+                    // Pointer-only acquisitions do not mark a new desktop image.
+                    let ticks = frame.frame_info().LastPresentTime;
+                    Ok((ticks > 0).then_some(ticks as u64))
+                }
+                Err(DxgiDuplicationError::Timeout) => Ok(None),
+                Err(e) => Err(e.into()),
+            }
         }
     }
 
@@ -2089,7 +2118,6 @@ mod native_nvenc_impl {
         fps: u32,
         bitrate: u32,
         format: NVencBufferFormat,
-        game: bool,
     ) -> Result<Encoder> {
         if !nvenc_runtime_visible() {
             bail!(
@@ -2112,12 +2140,7 @@ mod native_nvenc_impl {
             )
             .map_err(nvenc_error)?;
 
-        if game {
-            config.preset_cfg.rc_params.rate_control_mode = NVencParamsRcMode::CBR;
-            config.preset_cfg.rc_params.look_ahead_depth = 0;
-        } else {
-            config.preset_cfg.rc_params.rate_control_mode = NVencParamsRcMode::VBR;
-        }
+        config.preset_cfg.rc_params.rate_control_mode = NVencParamsRcMode::VBR;
         config.preset_cfg.rc_params.average_bit_rate = bitrate;
         config.preset_cfg.gop_len = fps;
         config.preset_cfg.frame_interval_p = 1;

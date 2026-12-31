@@ -485,7 +485,7 @@ def test_devices(browser, link, managed=False):
             if (window.frameProbe) {
                 const [socket, message] = window.frameProbe;
                 window.frameProbe = null;
-                const data = message + " " + frame.timestamp;
+                const data = message + " " + frame.timestamp + " 120 100 300 200";
                 queueMicrotask(() => socket.dispatchEvent(new MessageEvent("message", {data})));
             }
             if (window.measuring) burst.painted.push(frame.timestamp);
@@ -595,6 +595,8 @@ def test_devices(browser, link, managed=False):
     if managed:
         page.locator("#perf-probe-label", has_text="输入后首帧").wait_for(timeout=3000)
         page.locator("#perf-probe", has_text="ms").wait_for(timeout=3500)
+        values = page.locator("#perf-probe").get_attribute("data-trace").split()
+        assert list(map(float, values[2:6])) == [0.12, 0.1, 0.3, 0.2]
         for pressed in ["false", "true"]:
             page.locator("#performance").click()
             assert page.locator("#performance").get_attribute("aria-pressed") == pressed

@@ -46,21 +46,85 @@ fn counters_have_separate_denominators_and_reset_on_track_change() {
 fn two_directions_of_reordering_and_expiry() {
     let mut p = Probes::default();
     assert!(p.start(1, 100.));
-    p.present(u32::MAX.into(), 127.);
-    p.reply(1, u32::MAX.into());
-    assert_eq!(p.recent(200.), Some(27.));
+    p.present(
+        u32::MAX.into(),
+        Paint {
+            at: 127.,
+            ..Default::default()
+        },
+    );
+    p.reply(1, u32::MAX.into(), None);
+    assert_eq!(p.recent(200.).map(|t| t.total), Some(27.));
     assert!(p.start(2, 600.));
-    p.reply(1, 99);
-    p.present(99, 650.);
-    p.reply(2, 0);
-    p.present(0, 675.);
-    assert_eq!(p.recent(900.), Some(75.));
-    assert_eq!(p.recent(3900.), None);
+    p.reply(1, 99, None);
+    p.present(
+        99,
+        Paint {
+            at: 650.,
+            ..Default::default()
+        },
+    );
+    p.reply(2, 0, None);
+    p.present(
+        0,
+        Paint {
+            at: 675.,
+            ..Default::default()
+        },
+    );
+    assert_eq!(p.recent(900.).map(|t| t.total), Some(75.));
+    assert_eq!(p.recent(3900.).map(|t| t.total), None);
     assert!(p.start(3, 4000.));
-    p.reply(3, 3);
-    p.present(4, 4050.);
+    p.reply(3, 3, None);
+    p.present(
+        4,
+        Paint {
+            at: 4050.,
+            ..Default::default()
+        },
+    );
     assert!(!p.start(4, 4300.));
     assert!(p.start(4, 6600.));
-    p.reply(3, 4);
-    assert_eq!(p.recent(6700.), None);
+    p.reply(3, 4, None);
+    assert_eq!(p.recent(6700.).map(|t| t.total), None);
+}
+
+#[test]
+fn same_picture_duration_splits_preserve_missing_browser_metadata() {
+    let mut p = Probes::default();
+    let host = Some([3., 2., 1.5, 0.5]);
+    assert!(p.start(25, 1000.));
+    p.present(
+        70,
+        Paint {
+            at: 1024.,
+            received: Some(1015.),
+            decode: Some(4.),
+            render_start: Some(1021.),
+        },
+    );
+    p.reply(24, 70, None);
+    p.reply(25, 70, host);
+    let t = p.recent(1025.).unwrap();
+    assert_eq!(t.residual, Some(8.));
+    assert_eq!(
+        t.fields(),
+        "25 24.0000 3.0000 2.0000 1.5000 0.5000 8.0000 9.0000 4.0000 3.0000"
+    );
+    for (id, received) in [None, Some(1001.), Some(1100.)].into_iter().enumerate() {
+        assert!(p.start(id as u32, 1000.));
+        p.reply(id as u32, 75, host);
+        p.present(
+            75,
+            Paint {
+                at: 1020.,
+                received,
+                ..Default::default()
+            },
+        );
+        let t = p.recent(1025.).unwrap();
+        assert_eq!(t.total, 20.);
+        assert!(t.residual.is_none());
+        assert!(t.render.is_none());
+    }
 }

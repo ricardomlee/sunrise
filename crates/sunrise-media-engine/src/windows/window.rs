@@ -15,11 +15,12 @@ use ::windows::{
     },
     core::{factory, w},
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use std::path::{Path, PathBuf};
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -52,6 +53,7 @@ impl Drop for Window {
 // caller receives an immutable capture item, never an externally supplied HWND.
 fn animate(
     pattern: Pattern,
+    replay: Option<PathBuf>,
     stop: &AtomicBool,
     activity: &Activity,
     tx: mpsc::SyncSender<Option<GraphicsCaptureItem>>,
@@ -66,6 +68,10 @@ fn animate(
     } = pattern;
     let _apartment = create_capture_item.then(Apartment::enter).transpose()?;
     let gpu = Gpu::new(false)?;
+    let clip = replay
+        .as_deref()
+        .map(|path| Clip::load(&gpu, path))
+        .transpose()?;
     let window = unsafe {
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
@@ -114,7 +120,14 @@ fn animate(
     let view = gpu.view(&target)?;
     // Only signal readiness once the opaque surface has been presented.
     // Monitor and duplication tests never require a window capture item.
-    gpu.draw(&view, width, height, 0);
+    let draw = |id: u32| {
+        if let Some(frames) = &clip {
+            frames.draw(&gpu, &target, id);
+        } else {
+            gpu.draw(&view, width, height, id);
+        }
+    };
+    draw(0);
     unsafe {
         let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
         chain.Present(0, DXGI_PRESENT(0)).ok()?;
@@ -135,6 +148,9 @@ fn animate(
     } else {
         None
     };
+    activity
+        .handle
+        .store(window.0.0 as isize, Ordering::Release);
     tx.send(item)
         .map_err(|_| anyhow::anyhow!("capture thread exited"))?;
     drop(tx);
@@ -150,7 +166,7 @@ fn animate(
             }
             ensure!(IsWindow(Some(window.0)).as_bool(), "test window closed");
         }
-        gpu.draw(&view, width, height, id);
+        draw(id);
         // The paced control changes only our test window. It neither updates
         // system timer policy nor asks Windows to switch the display mode.
         let status = unsafe {
@@ -185,6 +201,7 @@ fn animate(
 
 #[derive(Default)]
 pub(super) struct Activity {
+    handle: AtomicIsize,
     presents: AtomicU64,
     busy: AtomicU64,
     occluded: AtomicU64,
@@ -225,12 +242,18 @@ impl Presenter {
         self.task.as_ref().is_some_and(|t| !t.is_finished())
     }
     pub fn start(pattern: Pattern) -> Result<(Self, Option<GraphicsCaptureItem>)> {
+        Self::begin(pattern, None)
+    }
+    fn begin(
+        pattern: Pattern,
+        replay: Option<PathBuf>,
+    ) -> Result<(Self, Option<GraphicsCaptureItem>)> {
         let (tx, rx) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let activity = Arc::new(Activity::default());
         let counts = activity.clone();
-        let task = thread::spawn(move || animate(pattern, &stopping, &counts, tx));
+        let task = thread::spawn(move || animate(pattern, replay, &stopping, &counts, tx));
         let mut presenter = Self {
             activity,
             stop,
@@ -298,5 +321,95 @@ impl Watchdog {
     }
     pub fn completed(&self) -> usize {
         self.completed.load(Ordering::Relaxed) as usize
+    }
+}
+
+// Local Web timing fixture. Upload a one-second reference once, outside
+// the measured interval. Subsequent frames stay on the GPU.
+const W: u32 = 1920;
+const H: u32 = 1080;
+const FRAMES: u32 = 60;
+struct Clip(Vec<ID3D11Texture2D>);
+impl Clip {
+    fn load(gpu: &Gpu, path: &Path) -> Result<Self> {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path)?;
+        let info = file.metadata()?;
+        ensure!(
+            info.is_file() && info.len() == u64::from(W * H * 4 * FRAMES),
+            "expected 60 BGRA 1080p frames"
+        );
+        let mut data = vec![0u8; (W * H * 4) as usize];
+        let mut frames = Vec::with_capacity(FRAMES as usize);
+        for _ in 0..FRAMES {
+            file.read_exact(&mut data)?;
+            let surface = gpu.surface(W, H)?;
+            unsafe {
+                gpu.context.UpdateSubresource(
+                    &surface.texture,
+                    0,
+                    None,
+                    data.as_ptr().cast(),
+                    W * 4,
+                    0,
+                );
+            }
+            frames.push(surface.texture);
+        }
+        Ok(Self(frames))
+    }
+    fn draw(&self, gpu: &Gpu, dst: &ID3D11Texture2D, id: u32) {
+        unsafe {
+            gpu.context
+                .CopyResource(dst, &self.0[(id % FRAMES) as usize]);
+        }
+    }
+}
+
+pub struct GpuReplay {
+    gpu: Gpu,
+    frames: Clip,
+    texture: ID3D11Texture2D,
+}
+impl GpuReplay {
+    pub fn open(path: &Path) -> Result<Self> {
+        let gpu = Gpu::new(false)?;
+        let frames = Clip::load(&gpu, path)?;
+        let texture = gpu.surface(W, H)?.texture;
+        Ok(Self {
+            gpu,
+            frames,
+            texture,
+        })
+    }
+    pub fn texture(&self) -> &ID3D11Texture2D {
+        &self.texture
+    }
+    pub fn draw(&self, id: u32) {
+        self.frames.draw(&self.gpu, &self.texture, id);
+    }
+}
+
+/// Keeps the producer alive until the consumer's capture session closes.
+/// Only the newly created popup can supply this capture item.
+pub struct ReplayWindow(Presenter);
+impl ReplayWindow {
+    pub fn open(path: &Path, fps: u32) -> Result<(Self, GraphicsCaptureItem)> {
+        ensure!(matches!(fps, 60 | 120), "invalid presenter rate");
+        let (owner, item) = Presenter::begin(
+            Pattern {
+                width: W,
+                height: H,
+                present_fps: Some(fps),
+                presenter: Presentation::Flip,
+                cover: None,
+                create_capture_item: true,
+            },
+            Some(path.into()),
+        )?;
+        Ok((Self(owner), item.context("no replay capture item")?))
+    }
+    pub fn handle(&self) -> isize {
+        self.0.activity.handle.load(Ordering::Acquire)
     }
 }

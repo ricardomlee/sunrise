@@ -19,6 +19,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use capture::Capture;
+pub use clock::Clock as CaptureClock;
 use clock::{Clock, wait_any};
 pub(crate) use direct::{Origin, texture_control};
 use display::{Composition, Display};
@@ -26,6 +27,7 @@ use gpu::Gpu;
 pub(crate) use idd::{pipeline_control, worker_control};
 pub use nvenc::BgraEncoder;
 use nvenc::Encoder;
+pub use window::{GpuReplay, ReplayWindow};
 
 pub(crate) fn quality(opt: &Options) -> Result<()> {
     use std::io::{self, IsTerminal, Read, Write};

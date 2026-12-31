@@ -1,7 +1,7 @@
-//! Native WGC for Windows sessions that cannot use Desktop Duplication.
+//! Web game profiles share the persistent D3D11 encoder tested on reference clips.
 //! Only the current raw texture is replaceable. Never skip an encoded P frame.
 use crate::{
-    encoder::{GameEncoder, GameTexture, WebQuality},
+    encoder::{GameDesktop, GameTexture, WebQuality},
     media::{EncodedVideoFrame, FrameTiming, VideoSource},
 };
 use anyhow::{Context, Result, ensure};
@@ -9,6 +9,7 @@ use std::{
     sync::mpsc,
     time::{Duration, Instant},
 };
+use sunrise_media_engine::{BgraEncoder, CaptureClock, GpuReplay, ReplayWindow};
 use windows_capture::{
     capture::{CaptureControl, Context as CaptureContext, GraphicsCaptureApiHandler},
     frame::Frame,
@@ -16,7 +17,7 @@ use windows_capture::{
     monitor::Monitor,
     settings::{
         ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
-        MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+        GraphicsCaptureItemType, MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
     },
 };
 
@@ -24,7 +25,7 @@ struct Latest {
     first: Option<mpsc::SyncSender<()>>,
     texture: Option<GameTexture>,
     error: Option<String>,
-    arrived: Option<Instant>,
+    stamp: Option<u64>,
 }
 
 impl Latest {
@@ -53,7 +54,7 @@ impl GraphicsCaptureApiHandler for Latest {
             first: Some(ctx.flags),
             texture: None,
             error: None,
-            arrived: None,
+            stamp: None,
         })
     }
 
@@ -62,12 +63,15 @@ impl GraphicsCaptureApiHandler for Latest {
         frame: &mut Frame,
         control: InternalCaptureControl,
     ) -> Result<(), String> {
-        let arrived = Instant::now();
+        let stamp = frame
+            .timestamp()
+            .ok()
+            .and_then(|t| u64::try_from(t.Duration).ok());
         if let Err(e) = GameTexture::update(&mut self.texture, frame) {
             self.error = Some(format!("{e:#}"));
             control.stop();
         } else {
-            self.arrived = Some(arrived);
+            self.stamp = stamp;
         }
         self.signal();
         Ok(())
@@ -94,39 +98,153 @@ impl Drop for Capture {
     }
 }
 
+enum Input {
+    Wgc(Capture),
+    Dxgi(Box<GameDesktop>),
+    Replay(GpuReplay),
+}
+
 struct Game {
-    encoder: GameEncoder,
-    capture: Capture,
-    monitor: usize,
+    encoder: BgraEncoder,
+    clock: CaptureClock,
+    input: Input,
+    // Stop the WGC session before destroying its test window.
+    _presenter: Option<ReplayWindow>,
+    monitor: Option<usize>,
     fps: u32,
-    index: usize,
-    sample: Instant,
+    index: u32,
+    timing: FrameTiming,
+    log: Log,
+}
+
+#[derive(Default)]
+struct Log {
+    since: Option<Instant>,
     encoded: u32,
     fresh: u32,
     encode_time: Duration,
-    timing: FrameTiming,
 }
 
-// SAFETY: As with the DXGI source, the native session has one owner. Only
-// the synchronous video worker calls it, via &mut self. WGC's callback mutex
-// excludes CopyResource for the entire NVENC map/encode/bitstream/unmap.
+impl Log {
+    fn record(&mut self, timing: FrameTiming) {
+        self.encoded += 1;
+        self.fresh += u32::from(timing.sampled.is_some());
+        self.encode_time += timing.encode.unwrap_or_default();
+        let elapsed = self
+            .since
+            .get_or_insert_with(Instant::now)
+            .elapsed()
+            .as_secs_f64();
+        if elapsed >= 5.0 {
+            tracing::info!(
+                backend = timing.backend,
+                fps = f64::from(self.encoded) / elapsed,
+                fresh_fps = f64::from(self.fresh) / elapsed,
+                mean_encode_us = (self.encode_time.as_micros() / u128::from(self.encoded)) as u64,
+                "game NVENC P2 samples"
+            );
+            *self = Self {
+                since: Some(Instant::now()),
+                ..Default::default()
+            };
+        }
+    }
+}
+
+// SAFETY: the capture thread exclusively owns the session. Updates to the
+// WGC texture are excluded during NVENC map, submit, completion and unmap.
 unsafe impl Send for Game {}
 
-pub fn open(profile: WebQuality, pinned: Option<Monitor>) -> Result<Box<dyn VideoSource>> {
-    let monitor = match pinned {
-        Some(m) => m,
-        None => match std::env::var("SUNRISE_CAPTURE_MONITOR") {
-            Ok(index) => Monitor::from_index(index.parse().context("invalid monitor")?)?,
-            Err(std::env::VarError::NotPresent) => Monitor::primary()?,
-            Err(e) => return Err(e.into()),
-        },
+fn monitor() -> Result<Monitor> {
+    match std::env::var("SUNRISE_CAPTURE_MONITOR") {
+        Ok(index) => Ok(Monitor::from_index(
+            index.parse().context("invalid monitor")?,
+        )?),
+        Err(std::env::VarError::NotPresent) => Ok(Monitor::primary()?),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn desktop(q: WebQuality) -> Result<Box<dyn VideoSource>> {
+    let target = monitor()?;
+    let Some(dxgi) = GameDesktop::open(target)? else {
+        return open(q, Some(target));
     };
-    let number = monitor.index()?;
+    let encoder = BgraEncoder::game(dxgi.bgra(), q.fps, q.bitrate)?;
+    Ok(Box::new(Game {
+        encoder,
+        clock: CaptureClock::new()?,
+        input: Input::Dxgi(Box::new(dxgi)),
+        _presenter: None,
+        monitor: Some(target.index()?),
+        fps: q.fps,
+        index: 0,
+        timing: FrameTiming::default(),
+        log: Log::default(),
+    }))
+}
+
+// Only the immutable item and its window descriptor cross threads. The
+// picker-specific guard in GraphicsCaptureItemType stays on the receiving side.
+struct TestItem(
+    windows::Graphics::Capture::GraphicsCaptureItem,
+    windows_capture::window::Window,
+);
+impl From<TestItem> for GraphicsCaptureItemType {
+    fn from(TestItem(item, window): TestItem) -> Self {
+        Self::Window((item, window))
+    }
+}
+
+pub fn benchmark(q: WebQuality, window: bool) -> Result<Box<dyn VideoSource>> {
+    let file = std::path::PathBuf::from(std::env::var("SUNRISE_TEST_BGRA")?);
+    if window {
+        let (owner, item) = ReplayWindow::open(&file, q.fps)?;
+        let window = windows_capture::window::Window::from_raw_hwnd(owner.handle() as *mut _);
+        let target = TestItem(item, window);
+        return wgc(
+            q,
+            target,
+            None,
+            Some(owner),
+            CursorCaptureSettings::WithoutCursor,
+        );
+    }
+    let clip = GpuReplay::open(&file)?;
+    let encoder = BgraEncoder::game(clip.texture(), q.fps, q.bitrate)?;
+    Ok(Box::new(Game {
+        encoder,
+        clock: CaptureClock::new()?,
+        input: Input::Replay(clip),
+        _presenter: None,
+        monitor: None,
+        fps: q.fps,
+        index: 0,
+        timing: FrameTiming::default(),
+        log: Log::default(),
+    }))
+}
+
+pub fn open(profile: WebQuality, pinned: Option<Monitor>) -> Result<Box<dyn VideoSource>> {
+    let target = match pinned {
+        Some(m) => m,
+        None => monitor()?,
+    };
     let cursor = if crate::capture::capture_cursor_from_env()? {
         CursorCaptureSettings::WithCursor
     } else {
         CursorCaptureSettings::WithoutCursor
     };
+    wgc(profile, target, Some(target.index()?), None, cursor)
+}
+
+fn wgc<T: TryInto<GraphicsCaptureItemType> + Send + 'static>(
+    profile: WebQuality,
+    target: T,
+    number: Option<usize>,
+    presenter: Option<ReplayWindow>,
+    cursor: CursorCaptureSettings,
+) -> Result<Box<dyn VideoSource>> {
     let (tx, rx) = mpsc::sync_channel(1);
     let interval = if GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
         MinimumUpdateIntervalSettings::Custom(Duration::from_millis(1))
@@ -134,7 +252,7 @@ pub fn open(profile: WebQuality, pinned: Option<Monitor>) -> Result<Box<dyn Vide
         MinimumUpdateIntervalSettings::Default
     };
     let settings = Settings::new(
-        monitor,
+        target,
         cursor,
         DrawBorderSettings::WithoutBorder,
         SecondaryWindowSettings::Default,
@@ -148,31 +266,42 @@ pub fn open(profile: WebQuality, pinned: Option<Monitor>) -> Result<Box<dyn Vide
     let capture = Capture(Some(control));
     rx.recv_timeout(Duration::from_millis(2500))
         .context("no initial WGC texture")?;
-    let encoder = GameEncoder::new(shared.lock().texture()?, profile)
-        .context("game capture needs an NVENC-capable D3D11 device")?;
+    let encoder = BgraEncoder::game(
+        shared.lock().texture()?.bgra(),
+        profile.fps,
+        profile.bitrate,
+    )
+    .context("game capture needs an NVENC-capable D3D11 device")?;
     Ok(Box::new(Game {
         encoder,
-        capture,
+        clock: CaptureClock::new()?,
+        input: Input::Wgc(capture),
+        _presenter: presenter,
         monitor: number,
         fps: profile.fps,
         index: 0,
-        sample: Instant::now(),
-        encoded: 0,
-        fresh: 0,
-        encode_time: Duration::ZERO,
         timing: FrameTiming::default(),
+        log: Log::default(),
     }))
 }
 
 impl VideoSource for Game {
+    fn request_idr(&mut self) -> Result<()> {
+        self.encoder.request_idr();
+        Ok(())
+    }
     fn timing(&self) -> FrameTiming {
         self.timing
     }
     fn display_number(&self) -> Option<usize> {
-        Some(self.monitor)
+        self.monitor
     }
     fn description(&self) -> &str {
-        "game WGC / D3D11 / native NVENC"
+        match self.input {
+            Input::Dxgi(_) => "DXGI / BGRA / NVENC P2",
+            Input::Wgc(_) => "WGC / BGRA / NVENC P2",
+            Input::Replay(_) => "offscreen GPU / BGRA / NVENC P2",
+        }
     }
     fn frame_count_hint(&self) -> Option<usize> {
         None
@@ -182,45 +311,50 @@ impl VideoSource for Game {
     }
 
     fn next_frame(&mut self) -> Result<EncodedVideoFrame> {
-        let control = self.capture.0.as_ref().context("game capture stopped")?;
-        ensure!(!control.is_finished(), "WGC thread exited");
-        let shared = control.callback();
-        // Re-encode the last texture on a motionless desktop. Do not hold
-        // the callback lock while waiting for the next tick or the network.
-        let mut latest = shared.lock();
-        let start = Instant::now();
-        let data = self.encoder.encode(latest.texture()?, self.index)?;
-        let encode = start.elapsed();
-        let sampled = latest.arrived.take();
-        drop(latest);
-        self.timing = FrameTiming {
-            backend: "wgc",
-            sampled,
-            capture: sampled.map(|at| start - at),
-            encode: Some(encode),
+        let (backend, sampled, start, data) = match &mut self.input {
+            Input::Wgc(capture) => {
+                let control = capture.0.as_ref().context("game capture stopped")?;
+                ensure!(!control.is_finished(), "WGC thread exited");
+                let shared = control.callback();
+                let mut latest = shared.lock();
+                latest.texture()?;
+                let sampled = latest
+                    .stamp
+                    .take()
+                    .and_then(|stamp| self.clock.captured(stamp));
+                let start = Instant::now();
+                let data = self.encoder.encode()?;
+                drop(latest);
+                ("wgc", sampled, start, data)
+            }
+            Input::Dxgi(desktop) => {
+                let sampled = if self.index == 0 {
+                    None
+                } else {
+                    desktop
+                        .refresh()?
+                        .and_then(|ticks| self.clock.captured(self.clock.timestamp(ticks)))
+                };
+                ("dxgi", sampled, Instant::now(), self.encoder.encode()?)
+            }
+            Input::Replay(clip) => {
+                let at = Instant::now();
+                clip.draw(self.index);
+                ("gpu", Some(at), Instant::now(), self.encoder.encode()?)
+            }
         };
-        self.encode_time += encode;
-        self.fresh += u32::from(sampled.is_some());
-        self.encoded += 1;
-        let elapsed = self.sample.elapsed().as_secs_f64();
-        if elapsed >= 5.0 {
-            tracing::info!(
-                fps = f64::from(self.encoded) / elapsed,
-                fresh_fps = f64::from(self.fresh) / elapsed,
-                mean_encode_us = (self.encode_time.as_micros() / u128::from(self.encoded)) as u64,
-                "game WGC samples"
-            );
-            self.sample = Instant::now();
-            self.encoded = 0;
-            self.fresh = 0;
-            self.encode_time = Duration::ZERO;
-        }
+        self.timing = FrameTiming {
+            backend,
+            sampled,
+            capture: sampled.map(|t| start - t),
+            encode: Some(start.elapsed()),
+        };
+        self.log.record(self.timing);
         self.index = self.index.wrapping_add(1);
-        let frame_index = self.index as u32;
         Ok(EncodedVideoFrame {
             data,
-            frame_index,
-            timestamp_90khz: frame_index.wrapping_mul(90_000 / self.fps),
+            frame_index: self.index,
+            timestamp_90khz: self.index.wrapping_mul(90_000 / self.fps),
         })
     }
 }

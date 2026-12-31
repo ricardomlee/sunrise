@@ -95,6 +95,8 @@ fn validate_endpoint(origin: &str, ip: Ipv4Addr) -> Result<()> {
 enum Mode {
     #[default]
     Normal,
+    BenchGpu,
+    BenchWindow,
     Parsec,
     CheckParsec,
     ProbeParsec,
@@ -104,6 +106,10 @@ enum Mode {
 }
 
 impl Mode {
+    fn benchmark(self) -> bool {
+        matches!(self, Self::BenchGpu | Self::BenchWindow)
+    }
+
     fn diagnostic(self) -> bool {
         matches!(
             self,
@@ -128,14 +134,18 @@ impl Options {
                 "--tailscale" => opts.remote = true,
                 "--audio" => opts.audio = true,
                 "--allow-input" => opts.input = true,
-                "--parsec"
+                "--bench-gpu"
+                | "--bench-window"
+                | "--parsec"
                 | "--check-parsec"
                 | "--probe-parsec"
                 | "--manage-parsec"
                 | "--check-managed-parsec"
                 | "--probe-managed-parsec" => {
-                    ensure!(opts.mode == Mode::Normal, "select one Parsec mode");
+                    ensure!(opts.mode == Mode::Normal, "select one source mode");
                     opts.mode = match arg.as_str() {
+                        "--bench-gpu" => Mode::BenchGpu,
+                        "--bench-window" => Mode::BenchWindow,
                         "--parsec" => Mode::Parsec,
                         "--probe-parsec" => Mode::ProbeParsec,
                         "--manage-parsec" => Mode::ManageParsec,
@@ -145,14 +155,14 @@ impl Options {
                     };
                 }
                 _ => anyhow::bail!(
-                    "usage: sunrise-web [--tailscale] [--audio] [--allow-input] [--parsec | --manage-parsec] | --check-parsec | --probe-parsec | --check-managed-parsec | --probe-managed-parsec"
+                    "usage: sunrise-web [--tailscale] [--audio] [--allow-input] [--parsec | --manage-parsec] | --check-parsec | --probe-parsec | --check-managed-parsec | --probe-managed-parsec | --bench-gpu | --bench-window"
                 ),
             }
         }
-        if opts.mode.diagnostic() {
+        if opts.mode.diagnostic() || opts.mode.benchmark() {
             ensure!(
                 !(opts.remote || opts.audio || opts.input),
-                "run the local display check alone"
+                "run the local test alone"
             );
         }
         Ok(opts)
@@ -197,13 +207,25 @@ async fn main() -> Result<()> {
         !matches!(source, video::Source::File) || !(options.input || options.audio),
         "file replay cannot access input or system audio"
     );
-    let listener = TcpListener::bind(LOCAL)
-        .await
-        .context("local web port 18091 unavailable")?;
+    let listener = if options.mode.benchmark() {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?
+    } else {
+        TcpListener::bind(LOCAL)
+            .await
+            .context("local web port 18091 unavailable")?
+    };
     let endpoint = serve::Endpoint::new(options.remote)?;
-    let origin = endpoint.origin.clone();
     let media_ip = endpoint.ip;
-    validate_endpoint(&origin, media_ip)?;
+    validate_endpoint(&endpoint.origin, media_ip)?;
+    let origin = if options.mode.benchmark() {
+        ensure!(
+            media_ip.is_loopback() && listener.local_addr()?.ip().is_loopback(),
+            "local test only"
+        );
+        format!("http://{}", listener.local_addr()?)
+    } else {
+        endpoint.origin.clone()
+    };
     let secret = hex::encode(rand::random::<[u8; 24]>());
     let host = Arc::new(Host {
         origin: origin.clone(),
@@ -297,7 +319,12 @@ async fn offer(
 ) -> Result<Response, StatusCode> {
     let guard = host.reserve(&h)?;
     let stream = host.stream(&h)?;
-    let socket = media_socket(host.media_ip, UDP_PORT).await.map_err(|e| {
+    let port = if host.options.mode.benchmark() {
+        0
+    } else {
+        UDP_PORT
+    };
+    let socket = media_socket(host.media_ip, port).await.map_err(|e| {
         warn!("cannot bind media socket: {e}");
         StatusCode::SERVICE_UNAVAILABLE
     })?;
@@ -362,6 +389,9 @@ impl Host {
         #[cfg(all(windows, not(feature = "native-nvenc")))]
         if quality.game() && !matches!(self.source, video::Source::File) {
             return Err(StatusCode::NOT_IMPLEMENTED);
+        }
+        if self.options.mode.benchmark() && !quality.game() {
+            return Err(StatusCode::BAD_REQUEST);
         }
         let stream = video::Stream::new(self.source, quality);
         #[cfg(all(windows, feature = "capture-windows"))]
@@ -470,6 +500,28 @@ mod tests {
         .unwrap();
         assert_eq!(options.mode, Mode::ManageParsec);
         assert!(options.remote && options.input && !options.audio);
+    }
+    #[test]
+    fn benchmarks_cannot_share_a_session_or_grant_access() {
+        for flag in ["--bench-gpu", "--bench-window"] {
+            let mode = Options::parse([flag.into()].into_iter()).unwrap().mode;
+            assert!(mode.benchmark() && !mode.diagnostic());
+            for other in [
+                "--tailscale",
+                "--allow-input",
+                "--audio",
+                "--parsec",
+                "--manage-parsec",
+                "--bench-window",
+                "--bench-gpu",
+            ] {
+                for flags in [[flag, other], [other, flag]] {
+                    assert!(Options::parse(flags.into_iter().map(String::from)).is_err());
+                }
+            }
+            #[cfg(not(all(windows, feature = "native-nvenc")))]
+            assert!(video::Source::configured(mode).is_err());
+        }
     }
     #[test]
     fn display_checks_are_local_only() {

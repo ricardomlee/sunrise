@@ -22,6 +22,10 @@ pub enum Source {
     File,
     #[cfg(all(windows, feature = "native-nvenc"))]
     Desktop,
+    #[cfg(all(windows, feature = "native-nvenc"))]
+    Benchmark {
+        window: bool,
+    },
     #[cfg(all(windows, feature = "capture-windows"))]
     FfmpegNvenc,
     #[cfg(all(windows, feature = "capture-windows"))]
@@ -176,6 +180,10 @@ impl Source {
     pub fn disconnected(self) -> bool {
         #[cfg(all(windows, feature = "capture-windows"))]
         if !matches!(self, Self::File) {
+            #[cfg(feature = "native-nvenc")]
+            if matches!(self, Self::Benchmark { window: false }) {
+                return false;
+            }
             return session::disconnected();
         }
         false
@@ -194,6 +202,25 @@ impl Source {
     }
 
     pub fn configured(mode: super::Mode) -> Result<Self> {
+        if mode.benchmark() {
+            #[cfg(all(windows, feature = "native-nvenc"))]
+            {
+                ensure!(
+                    env::var_os("SUNRISE_VIDEO_SOURCE").is_none(),
+                    "do not combine a Web test with a capture source"
+                );
+                let path = env::var("SUNRISE_TEST_BGRA").context("missing 60-frame test clip")?;
+                ensure!(
+                    Path::new(&path).is_absolute() && Path::new(&path).is_file(),
+                    "expected an absolute clip path"
+                );
+                return Ok(Self::Benchmark {
+                    window: mode == super::Mode::BenchWindow,
+                });
+            }
+            #[cfg(not(all(windows, feature = "native-nvenc")))]
+            anyhow::bail!("Web benchmark needs Windows native-nvenc");
+        }
         let parsec = matches!(mode, super::Mode::Parsec | super::Mode::ManageParsec);
         let name = source_name(parsec, env::var("SUNRISE_VIDEO_SOURCE").ok())?;
         match name.as_str() {
@@ -234,6 +261,10 @@ impl Source {
             Self::File => "replay",
             #[cfg(all(windows, feature = "native-nvenc"))]
             Self::Desktop => desktop_label(),
+            #[cfg(all(windows, feature = "native-nvenc"))]
+            Self::Benchmark { window: true } => "bench-window",
+            #[cfg(all(windows, feature = "native-nvenc"))]
+            Self::Benchmark { window: false } => "bench-gpu",
             #[cfg(all(windows, feature = "capture-windows"))]
             Self::FfmpegNvenc => desktop_label(),
             #[cfg(all(windows, feature = "capture-windows"))]
@@ -262,9 +293,9 @@ impl Source {
                 }
                 Self::FfmpegNvenc => return crate::game::open(q, None),
                 Self::Desktop if session::rdp() => return crate::game::open(q, None),
-                // Console DXGI already supplies native textures. Managed
-                // capture must first acquire and verify its pinned target.
-                _ => {}
+                Self::Desktop => return crate::game::desktop(q),
+                Self::Benchmark { window } => return crate::game::benchmark(q, window),
+                Self::File | Self::Managed => {}
             }
         }
         match self {
@@ -276,6 +307,8 @@ impl Source {
                 );
                 Ok(Box::new(source))
             }
+            #[cfg(all(windows, feature = "native-nvenc"))]
+            Self::Benchmark { .. } => anyhow::bail!("test clip requires a game mode"),
             #[cfg(all(windows, feature = "native-nvenc"))]
             Self::Desktop => crate::encoder::paced_native_nvenc_source(profile)
                 .context("DXGI/NVENC unavailable in this Windows session"),

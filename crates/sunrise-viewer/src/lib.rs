@@ -406,6 +406,8 @@ impl App {
             .set(game_mode() && matches!(source.as_deref(), Some("desktop" | "rdp")));
         let label = match source.as_deref() {
             Some("replay") => "测试视频",
+            Some("bench-gpu") => "GPU 离屏测试",
+            Some("bench-window") => "WGC 窗口测试",
             Some("parsec") => "Parsec 虚拟屏",
             Some("parsec-managed") => "按需虚拟屏",
             Some("rdp") => "RDP 桌面",

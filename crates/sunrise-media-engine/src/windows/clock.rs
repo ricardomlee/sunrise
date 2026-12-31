@@ -22,6 +22,18 @@ impl Clock {
         self.timestamp(ticks as u64)
     }
 
+    /// WGC's SystemRelativeTime is in 100 ns units. For DXGI first
+    /// convert LastPresentTime with timestamp(). Anchor conservatively:
+    /// descheduling between these reads can only make a frame look older.
+    pub fn captured(&self, stamp: u64) -> Option<std::time::Instant> {
+        if stamp == 0 {
+            return None;
+        }
+        let anchor = std::time::Instant::now();
+        let age = self.now().checked_sub(stamp)?.checked_mul(100)?;
+        anchor.checked_sub(std::time::Duration::from_nanos(age))
+    }
+
     pub fn timestamp(&self, ticks: u64) -> u64 {
         crate::desktop::ticks_100ns(ticks, self.0)
     }
