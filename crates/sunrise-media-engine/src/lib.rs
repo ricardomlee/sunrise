@@ -22,7 +22,7 @@ sunrise-media-engine [--source gpu|window|monitor|dxgi|compare] [--mode serial|p
     [--width 1920] [--height 1080] [--fps 120] [--mbps 24]
     [--warmup 60] [--frames 600] [--depth 2] [--verify-ffmpeg PATH]
     [--window-ms 3000] [--present-fps 120] [--presenter flip|blt]
-sunrise-media-engine texture120 [--verify-ffmpeg PATH]
+sunrise-media-engine texture120|swapchain120 [--verify-ffmpeg PATH]
 sunrise-media-engine iddcx120  (requires an active Sunrise VDD test device)
 sunrise-media-engine --replay FILE.h264 [--frames 600] [--warmup 60]
 
@@ -232,21 +232,28 @@ pub fn run_cli() -> Result<()> {
         #[cfg(not(windows))]
         bail!("iddcx120 requires the Windows Sunrise VDD test device");
     }
-    if matches!(args.peek().map(String::as_str), Some("texture120")) {
-        args.next();
+    if matches!(
+        args.peek().map(String::as_str),
+        Some("texture120" | "swapchain120")
+    ) {
+        let command = args.next().unwrap();
         let path = match (args.next().as_deref(), args.next(), args.next()) {
             (None, None, None) => None,
             (Some("--verify-ffmpeg"), Some(p), None) if std::path::Path::new(&p).is_absolute() => {
                 Some(PathBuf::from(p))
             }
-            _ => bail!("texture120 accepts only --verify-ffmpeg absolute-path"),
+            _ => bail!("{command} accepts only --verify-ffmpeg absolute-path"),
         };
         #[cfg(windows)]
-        return windows::texture_control(path.as_deref());
+        return if command == "swapchain120" {
+            windows::swapchain_control(path.as_deref())
+        } else {
+            windows::texture_control(path.as_deref())
+        };
         #[cfg(not(windows))]
         {
             let _ = path;
-            bail!("texture120 needs Windows and an NVIDIA GPU");
+            bail!("{command} needs Windows and an NVIDIA GPU");
         }
     }
     let opt = Options::parse(args)?;

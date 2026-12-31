@@ -23,6 +23,7 @@ use clock::{Clock, wait_any};
 pub(crate) use direct::texture_control;
 use display::{Composition, Display};
 use gpu::Gpu;
+pub(crate) use idd::swapchain_control;
 use nvenc::Encoder;
 use serde_json::json;
 use window::Apartment;

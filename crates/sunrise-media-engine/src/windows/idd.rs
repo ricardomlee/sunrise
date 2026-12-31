@@ -1,6 +1,13 @@
 //! Private ABI between the WDK callbacks and the Rust NVENC worker. Only
 //! aggregate JSON crosses this boundary. One worker lives on one thread.
-use super::{clock::Clock, direct::Run, gpu::Gpu};
+mod swapchain;
+pub(crate) use swapchain::swapchain_control;
+
+use super::{
+    clock::Clock,
+    direct::{Origin, Run},
+    gpu::Gpu,
+};
 use ::windows::{
     Win32::{
         Foundation::LUID,
@@ -20,6 +27,13 @@ struct Worker {
     dxgi: IDXGIDevice,
     gpu: Gpu,
     clock: Clock,
+    // Only the in-process off-screen producer can set this. The driver ABI
+    // has no way to request a bitstream or change the reported origin.
+    control: Option<Control>,
+}
+struct Control {
+    verify: bool,
+    warmup: Option<Vec<u8>>,
 }
 impl Worker {
     fn create(low: u32, high: i32) -> Result<Box<Self>> {
@@ -36,6 +50,7 @@ impl Worker {
             dxgi,
             gpu,
             clock: Clock::new()?,
+            control: None,
         }))
     }
     fn accept(
@@ -48,7 +63,11 @@ impl Worker {
         ensure!(!protected, "hardware-protected frame refused");
         if begin {
             ensure!(self.run.is_none(), "duplicate start");
-            self.run = Some(Run::new(&self.gpu, &self.clock, false)?);
+            let (origin, verify) = match &self.control {
+                None => (Origin::IddCx, false),
+                Some(c) => (Origin::Swapchain, c.verify),
+            };
+            self.run = Some(Run::new(&self.gpu, &self.clock, origin, verify)?);
         }
         let acquired = self.clock.now();
         let run = self.run.as_mut().context("inactive display benchmark")?;
@@ -59,7 +78,10 @@ impl Worker {
         if !run.push(surface, number, acquired, &self.clock)? {
             return Ok(None);
         }
-        let (result, _) = self.run.take().context("no completed run")?.report(true)?;
+        let (result, warmup) = self.run.take().context("no completed run")?.report()?;
+        if let Some(control) = &mut self.control {
+            control.warmup = warmup;
+        }
         Ok(Some(result.to_string()))
     }
 }

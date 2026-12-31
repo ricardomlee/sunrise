@@ -1,13 +1,14 @@
 # Sunrise native virtual display experiment
 
-This branch tests a single 1920×1080 SDR display at 120 Hz. It has two
-independent entry points. Only the second exercises the Windows compositor
-and an IddCx swap chain. Neither command starts a network service. These
+This branch targets a single 1920×1080 SDR display at 120 Hz. Only
+`iddcx120` exercises the Windows compositor and an IddCx swap chain.
+None of the three commands starts a network service. These
 experiments leave the Web host and its Parsec display manager unchanged.
 
 | Command | Frame producer | What its output can establish |
 | --- | --- | --- |
 | `texture120` | Three off-screen D3D11 render targets on an NVIDIA adapter | Direct registration throughput, single-frame latency, pacing and optional local H.264 decode |
+| `swapchain120` | Three unattached DXGI composition chains on the worker's device | Borrowed back buffers, the driver-facing Rust ABI, release on reuse and optional decoded frame order |
 | `iddcx120` | A dedicated Sunrise IddCx output on a supported NVIDIA render adapter | Delivery cadence and acquisition-to-encode times for actual indirect-display frames |
 
 ## Run the off-screen control
@@ -35,6 +36,38 @@ to the same Rust code used by the worker. The control never calls WGC or
 Desktop Duplication. Its high-resolution timer targets 120 submissions
 per second and skips missed deadlines. The output always identifies this
 case as `texture_control` with `display_hz` null.
+
+## Check DXGI buffers through the worker ABI
+
+Use the same release binary and trusted FFmpeg as above.
+
+```powershell
+& $bench swapchain120 --verify-ffmpeg $ffmpeg
+```
+
+This process opens the worker by adapter LUID and queries the returned
+DXGI device. Three unbound composition swap chains take turns lending
+buffer zero to `sunrise_worker_frame`. There is no HWND, visual, Present,
+desktop acquisition or driver load. The report identifies the source as
+`dxgi_swapchain_control` with `display_hz` null. The submission clock is
+synthetic. This test cannot measure DWM delivery, IddCx acquisition,
+frame acknowledgement or actual monitor refresh.
+
+* Before timing, check rejection of a synthetic protected flag, a foreign
+  D3D11 device and a wrong-sized texture. Start with a null surface, poll
+  again, wrap the frame counter and deliberately repeat one frame ID.
+  One repeat, zero gaps and one registration per unique frame are required.
+* Drop the producer's views after each callback. Halve and restore each
+  chain's buffer width once during warmup and once after sampling. These
+  six resize round trips check for outstanding back-buffer references
+  while the encoder is active and after shutdown. No display mode changes.
+* With FFmpeg, draw an eight-bit frame number and its complement as 16
+  black or white cells on each of 96 warmup frames. Keep only the encoded
+  warmup in memory. Decode and check every cell after timing, failing on
+  stale, ambiguous, missing or reordered tags. The measured frames use the
+  regular pattern with no tag draws or verification copies. Omitting
+  `--verify-ffmpeg` keeps the default eight-frame warmup and skips decoding.
+  The driver interface has no option to enable bitstream collection.
 
 ## Build the unsigned lab driver
 
@@ -111,12 +144,15 @@ scanout are outside this measurement. A single input is in flight. The
 design pays registration on each image rather than retaining the OS's
 swap-chain resources across acquisitions.
 
-Both cases warm up with eight frames and then sample about six seconds.
+All cases sample about six seconds after warmup (eight frames by default).
 The 120 Hz budget is 8.333 ms per frame. The timer uses one local QPC clock.
 `acquire_to_bitstream` ends at successful NVENC bitstream lock.
 `acquire_to_retire` includes bitstream checks and resource cleanup, before
 the final IddCx acknowledgement. `acquire_gap` measures arrival spacing.
 `completed_fps` uses the interval between first and last retirement.
+The off-screen controls report timer slots skipped between the first
+and last measured submissions in `skipped_deadlines`. The inclusive
+counter also covers startup, warmup and any buffer replacements there.
 `owner_rust_allocations` counts allocations on the Rust worker thread
 during sampling. It excludes native driver and other thread allocations.
 The interval excludes waiting for a new frame, display presentation before
@@ -128,4 +164,6 @@ GPU draw can still be executing at hand-off.
 * [Microsoft indirect display model](https://learn.microsoft.com/windows-hardware/drivers/display/indirect-display-driver-model-overview)
 * [IddCx buffer handoff](https://learn.microsoft.com/windows-hardware/drivers/ddi/iddcx/nf-iddcx-iddcxswapchainreleaseandacquirebuffer)
 * [IddCx completion callback](https://learn.microsoft.com/windows-hardware/drivers/ddi/iddcx/nf-iddcx-iddcxswapchainfinishedprocessingframe)
+* [DXGI composition swap chains](https://learn.microsoft.com/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgifactory2-createswapchainforcomposition)
+* [DXGI back-buffer lifetime](https://learn.microsoft.com/windows/win32/api/dxgi/nf-dxgi-idxgiswapchain-resizebuffers)
 * [NVIDIA external input resources](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/index.html)

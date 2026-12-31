@@ -28,6 +28,13 @@ use std::{
 pub const WIDTH: u32 = 1920;
 pub const HEIGHT: u32 = 1080;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    Texture,
+    Swapchain,
+    IddCx,
+}
+
 struct Timing {
     acquired: u64,
     submitted: u64,
@@ -43,12 +50,18 @@ pub struct Run {
     samples: Vec<Timing>,
     count: u32,
     alloc_start: u64,
+    origin: Origin,
+    warmup_frames: u32,
     warmup: Option<Vec<u8>>,
     pub since: u64,
 }
 
 impl Run {
-    pub fn new(gpu: &Gpu, clock: &Clock, verify: bool) -> Result<Self> {
+    pub fn new(gpu: &Gpu, clock: &Clock, origin: Origin, verify: bool) -> Result<Self> {
+        ensure!(
+            origin != Origin::IddCx || !verify,
+            "display recording disabled"
+        );
         let opt = Options::parse(std::iter::empty())?;
         ensure!(
             (opt.width, opt.height, opt.fps, opt.mbps) == (WIDTH, HEIGHT, HZ as u32, 24),
@@ -62,6 +75,12 @@ impl Run {
             samples: Vec::with_capacity(LIMIT),
             count: 0,
             alloc_start: 0,
+            origin,
+            warmup_frames: if origin == Origin::Swapchain && verify {
+                verify::TAGGED_FRAMES
+            } else {
+                WARMUP
+            },
             warmup: verify.then(Vec::new),
             since: clock.now(),
         })
@@ -109,7 +128,7 @@ impl Run {
         let encoder = self.encoder.as_mut().context("closed encoder")?;
         let out = encoder.encode_borrowed(&tex, id, clock, |data| {
             bitstream::validate_picture(data, id == 0)?;
-            if id < WARMUP {
+            if id < self.warmup_frames {
                 if let Some(buf) = &mut self.warmup {
                     buf.extend_from_slice(data);
                 }
@@ -125,8 +144,8 @@ impl Run {
         let (submitted, locked, bytes) = out?;
         let retired = clock.now();
         self.count += 1;
-        if id < WARMUP {
-            if self.count == WARMUP {
+        if id < self.warmup_frames {
+            if self.count == self.warmup_frames {
                 self.alloc_start = allocations();
             }
             return Ok(false);
@@ -143,7 +162,7 @@ impl Run {
         Ok(elapsed >= WINDOW && self.samples.len() >= 2)
     }
 
-    pub fn report(mut self, is_iddcx: bool) -> Result<(Value, Option<Vec<u8>>)> {
+    pub fn report(mut self) -> Result<(Value, Option<Vec<u8>>)> {
         let allocs = allocations() - self.alloc_start;
         let encoder = self.encoder.take().context("missing encoder")?;
         encoder.finish()?;
@@ -167,9 +186,13 @@ impl Run {
             10_000.,
         );
         let data = json!({
-            "source":if is_iddcx{"iddcx"}else{"texture_control"},
-            "display_hz":is_iddcx.then_some(HZ),"target_fps":HZ,"width":WIDTH,"height":HEIGHT,
-            "mbps_target":24,"warmup":WARMUP,"frames":n,
+            "source":match self.origin {
+                Origin::IddCx => "iddcx",
+                Origin::Texture => "texture_control",
+                Origin::Swapchain => "dxgi_swapchain_control",
+            },
+            "display_hz":(self.origin == Origin::IddCx).then_some(HZ),"target_fps":HZ,"width":WIDTH,"height":HEIGHT,
+            "mbps_target":24,"warmup":self.warmup_frames,"frames":n,
             "elapsed_ms":(last.retired-first.acquired) as f64/10_000.,
             "completed_fps":(n-1) as f64*SECOND as f64/span as f64,
             "presentation_repeats_including_warmup":self.ids.repeats,
@@ -202,6 +225,39 @@ pub fn texture_control(decoder: Option<&Path>) -> Result<()> {
         let resource: IDXGIResource = s.texture.cast()?;
         ring.push((s, resource));
     }
+    let mut run = Run::new(&gpu, &clock, Origin::Texture, decoder.is_some())?;
+    let ((), pacing) = paced(&clock, WARMUP, |id| {
+        let (s, resource) = &ring[id as usize % ring.len()];
+        gpu.draw(&s.view, WIDTH, HEIGHT, id);
+        Ok(run.push(resource, id, clock.now(), &clock)?.then_some(()))
+    })?;
+    let (mut report, warmup) = run.report()?;
+    pacing.annotate(&mut report);
+    if let (Some(path), Some(bytes)) = (decoder, warmup) {
+        verify::decode(path, &bytes)?;
+        report["warmup_decoded"] = json!(verify::COUNT);
+    }
+    println!("{report}");
+    Ok(())
+}
+
+pub struct Pacing {
+    total_skips: u64,
+    measured_skips: u64,
+}
+
+impl Pacing {
+    pub fn annotate(self, report: &mut Value) {
+        report["skipped_deadlines_including_warmup"] = json!(self.total_skips);
+        report["skipped_deadlines"] = json!(self.measured_skips);
+    }
+}
+
+pub fn paced<T>(
+    clock: &Clock,
+    warmup: u32,
+    mut submit: impl FnMut(u32) -> Result<Option<T>>,
+) -> Result<(T, Pacing)> {
     let timer = unsafe {
         OwnedHandle::from_raw_handle(
             CreateWaitableTimerExW(
@@ -213,9 +269,9 @@ pub fn texture_control(decoder: Option<&Path>) -> Result<()> {
             .0,
         )
     };
-    let mut run = Run::new(&gpu, &clock, decoder.is_some())?;
     let epoch = clock.now();
     let mut n = 0;
+    let mut warmup_skips = 0;
     for id in 0u32.. {
         let deadline = epoch + tick(n);
         let remaining = deadline.saturating_sub(clock.now());
@@ -229,19 +285,20 @@ pub fn texture_control(decoder: Option<&Path>) -> Result<()> {
                 );
             }
         }
-        let (s, resource) = &ring[id as usize % ring.len()];
-        gpu.draw(&s.view, WIDTH, HEIGHT, id);
-        if run.push(resource, id, clock.now(), &clock)? {
-            let (mut report, warmup) = run.report(false)?;
-            report["skipped_deadlines_including_warmup"] = json!(n - u64::from(id));
-            if let (Some(path), Some(bytes)) = (decoder, warmup) {
-                verify::decode(path, &bytes)?;
-                report["warmup_decoded"] = json!(verify::COUNT);
-            }
-            println!("{report}");
-            break;
+        let total_skips = n - u64::from(id);
+        if id == warmup {
+            warmup_skips = total_skips;
+        }
+        if let Some(output) = submit(id)? {
+            return Ok((
+                output,
+                Pacing {
+                    total_skips,
+                    measured_skips: total_skips - warmup_skips,
+                },
+            ));
         }
         n = next_tick(n, clock.now() - epoch);
     }
-    Ok(())
+    unreachable!()
 }
