@@ -1,11 +1,12 @@
 //! Timed A/B on a ring owned by the benchmark, never on a borrowed IddCx
 //! buffer. The synchronous driver callback must return its surface at once.
 mod load;
+mod nv12;
 mod telemetry;
 
 use super::{shared::Shared, swapchain::draw_tag};
 use crate::{
-    Trial, bitstream,
+    Input, Trial, bitstream,
     metrics::{Frame, allocations, distribution},
     retirement,
     trials::Schedule,
@@ -17,13 +18,19 @@ use crate::{
         nvenc::{Encoder, Lane},
     },
 };
-use ::windows::{Win32::Graphics::Dxgi::IDXGIDevice, core::Interface};
+use ::windows::{
+    Win32::{Foundation::RECT, Graphics::Dxgi::IDXGIDevice},
+    core::Interface,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
 
 struct Job<'a> {
     lane: Lane<'a>,
     input: &'a mut Shared,
+    converter: Option<&'a nv12::Converter>,
+    views: Option<nv12::Views>,
+    conversion_ticks: u64,
     size: (u32, u32),
     id: u32,
     sample: Frame,
@@ -37,12 +44,37 @@ impl Job<'_> {
             gpu.draw(view, self.size.0, self.size.1, id);
             if tag {
                 draw_tag(gpu, view, id);
+                // Moving RGB swatches also exercise both chroma components.
+                for i in 0..3 {
+                    let mut color = [0., 0., 0., 1.];
+                    color[verify::channel(id, i)] = 1.;
+                    let left = i as i32 * 128;
+                    let cell = RECT {
+                        left,
+                        top: 32,
+                        right: left + 128,
+                        bottom: 64,
+                    };
+                    unsafe { gpu.context.ClearView(view, &color, Some(&[cell])) };
+                }
             }
         })?;
         let texture = self.input.input()?;
         let ready = clock.now();
+        let surface = if let Some(converter) = self.converter {
+            if self.views.is_none() {
+                ensure!(id < verify::TAGGED_FRAMES, "cold NV12 lane after warmup");
+                self.views = Some(converter.bind(&texture)?);
+            }
+            let output =
+                converter.enqueue(self.views.as_ref().context("missing NV12 views")?, id)?;
+            self.conversion_ticks = clock.now() - ready;
+            output
+        } else {
+            &texture
+        };
         self.lane
-            .submit(&texture, id)
+            .submit(surface, id)
             .with_context(|| format!("submit frame {id}"))?;
         self.sample = Frame {
             source: due,
@@ -90,6 +122,10 @@ pub(crate) fn pipeline_control(trial: Trial) -> Result<()> {
     let mut inputs = (0..4)
         .map(|_| Shared::new(&producer, &consumer, opt.width, opt.height))
         .collect::<Result<Vec<_>>>()?;
+    let converter = (opt.input == Input::Nv12)
+        .then(|| nv12::Converter::new(&consumer, &opt))
+        .transpose()
+        .context("create D3D11 NV12 video processor")?;
     let mut encoder = Encoder::shared(&consumer, &opt, asynchronous)?;
     let idle = encoder
         .lanes()?
@@ -98,6 +134,9 @@ pub(crate) fn pipeline_control(trial: Trial) -> Result<()> {
         .map(|(lane, input)| Job {
             lane,
             input,
+            converter: converter.as_ref(),
+            views: None,
+            conversion_ticks: 0,
             size: (opt.width, opt.height),
             id: 0,
             sample: Frame::default(),
@@ -109,6 +148,7 @@ pub(crate) fn pipeline_control(trial: Trial) -> Result<()> {
     let mut prefix = Vec::new();
     let mut schedule = Schedule::new(opt.fps);
     let mut frames = Vec::with_capacity(schedule.slots() as usize);
+    let mut conversions = Vec::with_capacity(schedule.slots() as usize);
     let mut occupied = Vec::with_capacity(schedule.slots() as usize);
     let mut completed = 0;
     let mut output_start = 0;
@@ -133,6 +173,7 @@ pub(crate) fn pipeline_control(trial: Trial) -> Result<()> {
                 }
             } else {
                 frames.push(job.sample);
+                conversions.push(job.conversion_ticks);
                 output_allocs = allocations() - output_start;
             }
             Ok(())
@@ -171,10 +212,13 @@ pub(crate) fn pipeline_control(trial: Trial) -> Result<()> {
         "incomplete drain"
     );
     encoder.finish()?;
-    let mut report = schedule.report(&frames, epoch, trial.depth)?;
+    let mut report = schedule.report(&frames, epoch, trial.depth, conversions)?;
     report["background"] = background;
     report["ms"]["producer_occupied"] = distribution(occupied, 10_000.);
     report["mode"] = json!(trial.mode);
+    report["preset"] = json!(format!("{:?}", opt.preset).to_lowercase());
+    report["input"] = json!(format!("{:?}", opt.input).to_lowercase());
+    report["gpu_conversions_per_frame"] = json!(u32::from(converter.is_some()));
     report["source"] = json!("d3d11_shared_pipeline");
     report["profile"] = json!(trial.profile);
     report["width"] = json!(opt.width);
@@ -187,9 +231,10 @@ pub(crate) fn pipeline_control(trial: Trial) -> Result<()> {
     report["producer_allocations"] = json!(owner_allocs);
     report["output_allocations"] = json!(asynchronous.then_some(output_allocs));
     if let Some(path) = opt.verify {
-        verify::decode_tags(&path, &prefix, opt.width, opt.height)?;
+        verify::decode_pipeline(&path, &prefix, opt.width, opt.height)?;
         report["verified_size"] = json!([opt.width, opt.height]);
         report["verified_frame_tags"] = json!(warmup);
+        report["verified_color_frames"] = json!(warmup);
     }
     println!("{report}");
     Ok(())

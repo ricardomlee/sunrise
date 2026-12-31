@@ -5,7 +5,7 @@ use super::{
     clock::{Clock, Event},
     gpu::{Gpu, Surface},
 };
-use crate::{Mode, Options};
+use crate::{Input, Mode, Options, Preset};
 use ::windows::{
     Win32::{
         Graphics::Direct3D11::ID3D11Texture2D, System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -19,9 +19,7 @@ use std::{ffi::c_void, mem::MaybeUninit, ptr::null_mut};
 
 type Ptr = *mut c_void;
 type CreateInstance = unsafe extern "C" fn(*mut NV_ENCODE_API_FUNCTION_LIST) -> NVENCSTATUS;
-const FORMAT: NV_ENC_BUFFER_FORMAT = NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB;
 const TUNING: NV_ENC_TUNING_INFO = NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
-const PRESET: GUID = NV_ENC_PRESET_P3_GUID;
 const CODEC: GUID = NV_ENC_CODEC_H264_GUID;
 
 fn check(status: NVENCSTATUS, operation: &str) -> Result<()> {
@@ -34,6 +32,7 @@ fn check(status: NVENCSTATUS, operation: &str) -> Result<()> {
 
 struct Session {
     raw: Ptr,
+    format: NV_ENC_BUFFER_FORMAT,
     api: NV_ENCODE_API_FUNCTION_LIST,
     _driver: Library,
 }
@@ -80,6 +79,11 @@ impl Session {
         )?;
         let session = Session {
             raw,
+            // NVENC names packed ARGB by word, DXGI names BGRA by byte.
+            format: match opt.input {
+                Input::Bgra => NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB,
+                Input::Nv12 => NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12,
+            },
             api,
             _driver: driver,
         };
@@ -88,6 +92,11 @@ impl Session {
     }
 
     fn init(&self, opt: &Options, mode: Mode) -> Result<()> {
+        let guid = match opt.preset {
+            Preset::P1 => NV_ENC_PRESET_P1_GUID,
+            Preset::P2 => NV_ENC_PRESET_P2_GUID,
+            Preset::P3 => NV_ENC_PRESET_P3_GUID,
+        };
         // Some SDK output enums have no valid zero variant. Never turn a
         // zero-filled preset, picture or lock struct into a Rust value.
         let mut preset = MaybeUninit::<NV_ENC_PRESET_CONFIG>::zeroed();
@@ -96,7 +105,7 @@ impl Session {
             (*p).version = NV_ENC_PRESET_CONFIG_VER;
             (*p).presetCfg.version = NV_ENC_CONFIG_VER;
         }
-        call!(self, nvEncGetEncodePresetConfigEx, CODEC, PRESET, TUNING, p)?;
+        call!(self, nvEncGetEncodePresetConfigEx, CODEC, guid, TUNING, p)?;
         let cfg = unsafe { &mut (*p).presetCfg };
         cfg.gopLength = opt.fps;
         cfg.frameIntervalP = 1;
@@ -116,7 +125,7 @@ impl Session {
         let mut init = NV_ENC_INITIALIZE_PARAMS {
             version: NV_ENC_INITIALIZE_PARAMS_VER,
             encodeGUID: CODEC,
-            presetGUID: PRESET,
+            presetGUID: guid,
             encodeWidth: opt.width,
             encodeHeight: opt.height,
             darWidth: opt.width,
@@ -169,7 +178,7 @@ impl Slot {
             resourceToRegister: texture.as_raw(),
             width,
             height,
-            bufferFormat: FORMAT,
+            bufferFormat: s.format,
             bufferUsage: NV_ENC_BUFFER_USAGE::NV_ENC_INPUT_IMAGE,
             ..Default::default()
         };
@@ -207,6 +216,13 @@ impl Slot {
         };
         call!(session, nvEncMapInputResource, &mut map)?;
         self.mapped = map.mappedResource;
+        ensure!(!self.mapped.is_null(), "empty NVENC mapping");
+        if session.format == NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12 {
+            ensure!(
+                map.mappedBufferFmt == session.format,
+                "NVENC did not map NV12"
+            );
+        }
         let mut params = MaybeUninit::<NV_ENC_PIC_PARAMS>::zeroed();
         let p = params.as_mut_ptr();
         unsafe {

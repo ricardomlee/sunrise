@@ -83,13 +83,30 @@ impl Schedule {
         }
     }
 
-    pub fn report(&self, frames: &[Frame], epoch: u64, depth: usize) -> Result<Value> {
+    pub fn report(
+        &self,
+        frames: &[Frame],
+        epoch: u64,
+        depth: usize,
+        conversions: Vec<u64>,
+    ) -> Result<Value> {
         ensure!(
             self.next == self.slots()
                 && self.busy + self.missed + frames.len() as u64 == self.slots(),
             "incomplete pacing window"
         );
         let base = metrics::summary(frames)?;
+        // Split CPU time issuing the optional blit from registration. GPU
+        // execution can still overlap or surface as a wait later in the path.
+        ensure!(
+            conversions.len() == frames.len(),
+            "missing conversion timings"
+        );
+        let mut registration = Vec::with_capacity(frames.len());
+        for (f, &cost) in frames.iter().zip(&conversions) {
+            ensure!(cost <= f.submitted - f.ready, "invalid conversion interval");
+            registration.push(f.submitted - f.ready - cost);
+        }
         // source = scheduled time, acquired = start of production, ready =
         // consumer holds the keyed mutex. All values share one QPC clock.
         ensure!(
@@ -133,7 +150,8 @@ impl Schedule {
             "ms":{
                 "start_lag":base["ms"]["source_to_acquire"],
                 "draw_and_handoff":base["ms"]["draw_or_copy_enqueue"],
-                "register_map_submit":base["ms"]["register_map_submit"],
+                "conversion_enqueue":distribution(conversions, 10_000.),
+                "register_map_submit":distribution(registration, 10_000.),
                 "completion_gap":base["ms"]["completion_gap"],
                 "producer_to_submit":ms(|f|f.submitted-f.acquired),
                 "submit_to_lock":base["ms"]["submit_to_lock"],
@@ -165,6 +183,46 @@ mod tests {
         let r = p.report().unwrap();
         assert_eq!(r["dispatches"], 7);
         assert_eq!(r["dispatches_by_second"], json!([1, 1, 1, 1, 1, 2]));
+    }
+
+    #[test]
+    fn only_pipeline_can_select_an_encoder_preset_or_nv12() {
+        use crate::{Input, Options, Preset, Trial};
+        let parse = |s: &str| Trial::parse(s.split_whitespace().map(String::from));
+        let defaults = Options::parse(std::iter::empty()).unwrap();
+        assert_eq!((defaults.preset, defaults.input), (Preset::P3, Input::Bgra));
+        for args in ["pipeline120 async2", "pipeline 4k120 serial"] {
+            let opt = parse(args).unwrap().opt;
+            assert_eq!((opt.preset, opt.input), (Preset::P3, Input::Bgra));
+        }
+        for (p, preset) in [("p1", Preset::P1), ("p2", Preset::P2), ("p3", Preset::P3)] {
+            for (f, input) in [("bgra", Input::Bgra), ("nv12", Input::Nv12)] {
+                let t = parse(&format!(
+                    "pipeline 4k144 async2 --input {f} --sample-gpu --preset {p} --gpu-load compute"
+                ))
+                .unwrap();
+                assert_eq!((t.opt.preset, t.opt.input), (preset, input));
+                assert_eq!(
+                    (t.depth, t.opt.width, t.opt.height, t.opt.fps, t.opt.mbps),
+                    (2, 3840, 2160, 144, 115)
+                );
+                assert!(t.compute && t.sample_gpu);
+            }
+        }
+        for flag in [
+            "--input",
+            "--input p010",
+            "--preset",
+            "--preset p4",
+            "--preset p3 --preset p1",
+            "--input bgra --input nv12",
+        ] {
+            assert!(parse(&format!("pipeline 1440p240 async2 {flag}")).is_err());
+        }
+        for flag in ["--input nv12", "--preset p1"] {
+            assert!(parse(&format!("pipeline120 async1 {flag}")).is_err());
+            assert!(Options::parse(flag.split_whitespace().map(String::from)).is_err());
+        }
     }
 
     #[test]
@@ -265,12 +323,26 @@ mod tests {
                     hw_status: 0,
                 });
             }
-            let r = s.report(&frames, epoch, 2).unwrap();
+            let r = s.report(&frames, epoch, 2, vec![0; frames.len()]).unwrap();
             assert_eq!(r["frames"], s.slots());
             assert_eq!(r["on_time_bitstreams"], s.slots() / 2);
             assert_eq!(r["on_time_frames"], 0);
             assert_eq!(r["ms"]["draw_and_handoff"]["p50"], 0.01);
             assert_eq!(r["ms"]["register_map_submit"]["p50"], 0.07);
+            let converted = s
+                .report(&frames, epoch, 2, vec![200; frames.len()])
+                .unwrap();
+            assert_eq!(converted["ms"]["conversion_enqueue"]["p50"], 0.02);
+            assert_eq!(converted["ms"]["register_map_submit"]["p50"], 0.05);
+            assert_eq!(
+                converted["ms"]["scheduled_to_bitstream"],
+                r["ms"]["scheduled_to_bitstream"]
+            );
+            assert!(s.report(&frames, epoch, 2, vec![]).is_err());
+            assert!(
+                s.report(&frames, epoch, 2, vec![701; frames.len()])
+                    .is_err()
+            );
         }
     }
 
@@ -296,7 +368,7 @@ mod tests {
                 hw_status: 0,
             });
         }
-        let r = s.report(&frames, epoch, 2).unwrap();
+        let r = s.report(&frames, epoch, 2, vec![0; frames.len()]).unwrap();
         assert_eq!(r["timer_skips"], 1);
         assert_eq!(r["busy_skips"], 1);
         assert_eq!(r["frames"], 988);
@@ -327,12 +399,12 @@ mod tests {
         let last = frames.len() - 1;
         frames[last - 1].released = frames[last - 1].acquired + 90_000;
         frames[last].released = frames[last].acquired + 83_000;
-        let r = s.report(&frames, epoch, 2).unwrap();
+        let r = s.report(&frames, epoch, 2, vec![0; frames.len()]).unwrap();
         assert_eq!(r["service_over_budget"], 1);
         assert_eq!(r["deadline_misses"], 2);
         assert_eq!(r["overlap_frames"], 1);
         assert!(r["window_fps"].as_f64().unwrap() < 120.);
-        assert!(s.report(&frames, epoch, 1).is_err());
-        assert!(s.report(&frames[..last], epoch, 2).is_err());
+        assert!(s.report(&frames, epoch, 1, vec![0; frames.len()]).is_err());
+        assert!(s.report(&frames[..last], epoch, 2, vec![0; last]).is_err());
     }
 }

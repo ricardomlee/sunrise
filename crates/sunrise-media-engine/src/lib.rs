@@ -28,7 +28,7 @@ sunrise-media-engine [--source gpu|window|monitor|dxgi|compare] [--mode serial|p
     [--window-ms 3000] [--present-fps 120] [--presenter flip|blt]
 sunrise-media-engine texture120|swapchain120|shared120|copy120 [--verify-ffmpeg PATH]
 sunrise-media-engine pipeline 1080p120|1440p165|1440p240|4k120|4k144 serial|async1|async2
-    [--gpu-load compute] [--sample-gpu] [--verify-ffmpeg PATH]
+    [--preset p1|p2|p3] [--input bgra|nv12] [--gpu-load compute] [--sample-gpu] [--verify-ffmpeg PATH]
 sunrise-media-engine pipeline120 serial|async1|async2 [--verify-ffmpeg PATH]
 sunrise-media-engine iddcx120  (requires an active Sunrise VDD test device)
 sunrise-media-engine --replay FILE.h264 [--frames 600] [--warmup 60]
@@ -38,7 +38,8 @@ a moving test window created by this process. monitor (WGC), dxgi and compare
 include full primary display capture. They cover it with the test pattern
 and use native dimensions. compare runs window, monitor and dxgi in order.
 fps sets the encoder time base. replay measures CPU packet handling only.
-pipeline --gpu-load compute runs a bounded, competing off-screen shader.
+pipeline defaults to p3 and direct BGRA. nv12 adds one GPU video processor pass.
+--gpu-load compute runs a bounded, competing off-screen shader.
 --sample-gpu queries local NVML counters on a single-NVIDIA-GPU host.";
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -75,6 +76,21 @@ enum Mode {
     Pooled,
     Async,
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Preset {
+    P1,
+    P2,
+    #[default]
+    P3,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Input {
+    #[default]
+    Bgra,
+    Nv12,
+}
+
 #[derive(Debug, Clone)]
 struct Options {
     source: Source,
@@ -83,6 +99,8 @@ struct Options {
     height: u32,
     fps: u32,
     mbps: u32,
+    preset: Preset,
+    input: Input,
     warmup: usize,
     frames: usize,
     depth: usize,
@@ -103,6 +121,8 @@ impl Options {
             height: 1080,
             fps: 120,
             mbps: 24,
+            preset: Preset::default(),
+            input: Input::default(),
             warmup: 60,
             frames: 600,
             depth: 2,
@@ -260,9 +280,25 @@ impl Trial {
             _ => bail!("pipeline requires serial, async1 or async2"),
         };
         let pipeline = alias.as_deref() == Some("pipeline");
+        let (mut preset, mut input) = (None, None);
         let (mut compute, mut sample_gpu, mut verify) = (false, false, None);
         while let Some(flag) = args.next() {
             match flag.as_str() {
+                "--preset" if pipeline && preset.is_none() => {
+                    preset = Some(match args.next().as_deref() {
+                        Some("p1") => Preset::P1,
+                        Some("p2") => Preset::P2,
+                        Some("p3") => Preset::P3,
+                        _ => bail!("expected --preset p1, p2 or p3"),
+                    });
+                }
+                "--input" if pipeline && input.is_none() => {
+                    input = Some(match args.next().as_deref() {
+                        Some("bgra") => Input::Bgra,
+                        Some("nv12") => Input::Nv12,
+                        _ => bail!("expected --input bgra or nv12"),
+                    });
+                }
                 "--gpu-load" if pipeline && !compute => {
                     ensure!(
                         args.next().as_deref() == Some("compute"),
@@ -286,6 +322,8 @@ impl Trial {
             compute,
             sample_gpu,
             opt: Options {
+                preset: preset.unwrap_or_default(),
+                input: input.unwrap_or_default(),
                 width,
                 height,
                 fps,
@@ -325,6 +363,8 @@ pub fn run_cli() -> Result<()> {
                 trial.depth,
                 trial.compute,
                 trial.sample_gpu,
+                trial.opt.input,
+                trial.opt.preset,
                 trial.opt,
             );
             bail!("pipeline {} needs Windows and an NVIDIA GPU", trial.profile);

@@ -125,17 +125,18 @@ Mbit/s. Actual encoded bytes depend on the moving pattern. The original
 `pipeline120` command remains an alias for `pipeline 1080p120`.
 
 ```powershell
-foreach ($profile in '1440p165', '4k120') {
+foreach ($rate in '1440p165', '4k120') {
     foreach ($mode in 'serial', 'async1', 'async2') {
-        & $bench pipeline $profile $mode --verify-ffmpeg $ffmpeg
-        if ($LASTEXITCODE) { throw "Failed $profile $mode" }
+        & $bench pipeline $rate $mode --verify-ffmpeg $ffmpeg
+        if ($LASTEXITCODE) { throw "Failed $rate $mode" }
     }
 }
 ```
 
-All three use the same producer, four GPU textures, four NVENC output
-buffers, P3 low-latency H.264 settings, and per-frame registration of the
-reopened input. No Sunrise texture copy or readback occurs. Only this
+By default all three use the same producer, four shared GPU textures, four
+NVENC output buffers, P3 ultra-low-latency H.264 settings, and per-frame
+registration of the reopened BGRA input. No Sunrise texture copy or
+readback occurs. Only this
 benchmark owns its inputs for the entire session. It does not use the
 driver ABI or extend the lifetime of any borrowed IddCx surface.
 
@@ -149,8 +150,11 @@ The output thread processes submissions in order. Each slot retains the
 texture and keyed mutex until unlock, unmap and unregister complete.
 The ring drains before sampling and before encoder shutdown. A burst of
 96 warmup frames exercises overlap. With FFmpeg enabled, all 96 tags
-must decode in order at the requested resolution. Only the warmup
-bitstream is retained for decoding.
+must decode in order at the requested resolution. Three RGB patches
+change order on every warmup frame. Decoding checks their dominant
+channels as well as the frame tags. This catches missing, stale or
+swapped chroma, without scoring visual quality. Only the warmup
+bitstream is retained for decoding. No patches are drawn in timed frames.
 
 The measured interval uses an absolute QPC schedule.
 `timer_skips` counts elapsed periods missed before admission, including
@@ -174,6 +178,49 @@ or the actual time through the last release, whichever is longer.
 * `overlap_frames` counts measured frames started before their predecessor
   released its input. `warmup_overlap` reports the same for the burst.
   A shorter producer iteration alone does not imply lower video latency.
+
+### Compare presets and encoder input formats
+
+`pipeline` accepts `--preset p1|p2|p3` and `--input bgra|nv12`. Both
+options are exclusive to the off-screen benchmark. The default remains
+`p3` and `bgra`. Select the same preset for the NVENC configuration query
+and initialization. Keep CBR, a one-frame VBV, no B frames, lookahead
+off, single pass and the profile's frame rate and bitrate fixed.
+
+Use a matched grid to see whether a change in preset also changes the
+benefit of conversion. For example, run one pass as follows.
+
+```powershell
+foreach ($rate in '1440p240', '4k144') {
+    foreach ($preset in 'p1', 'p2', 'p3') {
+        foreach ($format in 'bgra', 'nv12') {
+            & $bench pipeline $rate async2 --preset $preset --input $format --sample-gpu --gpu-load compute --verify-ffmpeg $ffmpeg
+            if ($LASTEXITCODE) { throw "Failed $rate $preset $format" }
+        }
+    }
+}
+```
+
+For three rounds, rotate preset order and alternate the starting format
+and resolution. For the lower-rate control, run `1440p165` and `4k120`
+with `p3` and `bgra`, once with and once without `--gpu-load compute` in
+each round. Compare P99 and `on_time_bitstreams / slots` for both.
+
+* `bgra` hands each reopened shared texture directly to NVENC as ARGB
+  in packed word order. Internal GPU activity is opaque.
+* `nv12` uses the consumer's D3D11 video processor to convert full-range
+  RGB to studio-range BT.709 NV12. Each of the four slots acquires a
+  private NV12 texture and two views during warmup. NVENC registers that
+  texture directly as NV12. Both textures remain reserved through
+  retirement. Unsupported conversion, registration or mapping fails the
+  trial. There is no CPU fallback or raw-frame readback.
+* `gpu_conversions_per_frame` counts explicit color passes separately from
+  `gpu_copies_per_frame`. `ms.conversion_enqueue` times the host blit call
+  and excludes subsequent GPU execution. `ms.register_map_submit` starts
+  after that call. Only `ms.scheduled_to_bitstream` includes the entire
+  scheduled path to bitstream lock. Differences between the two paths
+  include GPU scheduling, memory traffic and fences, so this comparison
+  cannot isolate the cost of a hidden conversion inside the driver.
 
 ### Measure competing GPU work
 
@@ -320,5 +367,6 @@ GPU draw can still be executing at hand-off.
 * [Shared DXGI resources](https://learn.microsoft.com/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgiresource1-createsharedhandle)
 * [Keyed mutex acquisition results](https://learn.microsoft.com/windows/win32/api/dxgi/nf-dxgi-idxgikeyedmutex-acquiresync)
 * [D3D11 completion events](https://learn.microsoft.com/windows/win32/api/d3d11_3/nf-d3d11_3-id3d11fence-seteventoncompletion)
+* [D3D11 video processor blit](https://learn.microsoft.com/windows/win32/api/d3d11/nf-d3d11-id3d11videocontext-videoprocessorblt)
 * [NVML device counters](https://docs.nvidia.com/deploy/nvml-api/620/api/group__nvmlDeviceQueries.html)
 * [NVIDIA external input resources](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/index.html)

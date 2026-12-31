@@ -23,12 +23,34 @@ pub fn decode(path: &Path, annex_b: &[u8]) -> Result<()> {
 }
 
 pub fn decode_tags(path: &Path, annex_b: &[u8], width: u32, height: u32) -> Result<()> {
+    validate_tags(&decode_cells(path, annex_b, width, height, false)?)
+}
+
+pub fn channel(id: u32, swatch: usize) -> usize {
+    (swatch + id as usize) % 3
+}
+
+pub fn decode_pipeline(path: &Path, annex_b: &[u8], width: u32, height: u32) -> Result<()> {
+    validate_pipeline(&decode_cells(path, annex_b, width, height, true)?)
+}
+
+fn decode_cells(
+    path: &Path,
+    annex_b: &[u8],
+    width: u32,
+    height: u32,
+    color: bool,
+) -> Result<Vec<u8>> {
     // A zero-sized crop fails if FFmpeg decoded a different resolution.
     // A smaller frame could otherwise pass on the top-left tag alone.
-    let filter = format!(
-        "crop='512*eq(iw,{width})':'32*eq(ih,{height})':0:0,scale=16:1:flags=area,format=gray"
-    );
-    let cells = run_decoder(
+    let (h, filters, format) = if color {
+        (64, "format=rgb24,scale=16:2:flags=area", "rgb24")
+    } else {
+        (32, "scale=16:1:flags=area", "gray")
+    };
+    let filter =
+        format!("crop='512*eq(iw,{width})':'{h}*eq(ih,{height})':0:0,{filters},format={format}");
+    run_decoder(
         path,
         annex_b,
         // Raw H.264 has no container time base. Keep the validation muxer
@@ -39,13 +61,40 @@ pub fn decode_tags(path: &Path, annex_b: &[u8], width: u32, height: u32) -> Resu
             "-enc_time_base",
             "1:1000000",
             "-pix_fmt",
-            "gray",
+            format,
             "-f",
             "rawvideo",
         ],
     )
-    .with_context(|| format!("verify {width}x{height} decoded warmup"))?;
-    validate_tags(&cells)
+    .with_context(|| format!("verify {width}x{height} decoded warmup"))
+}
+
+// Achromatic tags alone cannot detect an inverted UV plane or lost chroma.
+// Sample the middle of each 128-pixel patch. Check dominance, not PSNR.
+fn validate_pipeline(cells: &[u8]) -> Result<()> {
+    const ROW: usize = 16 * 3;
+    ensure!(
+        cells.len() == TAGGED_FRAMES as usize * ROW * 2,
+        "incomplete color warmup"
+    );
+    let mut tags = Vec::with_capacity(TAGGED_FRAMES as usize * 16);
+    for (id, picture) in cells.chunks_exact(ROW * 2).enumerate() {
+        tags.extend(picture[..ROW].chunks_exact(3).map(|p| p[1]));
+        for patch in 0..3 {
+            let start = ROW + (4 * patch + 2) * 3;
+            let rgb = &picture[start..start + 3];
+            let expected = channel(id as u32, patch);
+            ensure!(
+                rgb.iter().enumerate().all(|(i, &v)| if i == expected {
+                    v >= 155
+                } else {
+                    v <= 100
+                }),
+                "decoded color mismatch at frame {id}, swatch {patch}"
+            );
+        }
+    }
+    validate_tags(&tags)
 }
 
 fn validate_tags(cells: &[u8]) -> Result<()> {
@@ -141,6 +190,83 @@ fn validate_crc(text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn pattern() -> Vec<u8> {
+        let mut bytes = vec![];
+        for id in 0..TAGGED_FRAMES {
+            for bit in 0..16 {
+                bytes.extend_from_slice(&[if tag(id) & (1 << bit) != 0 { 255 } else { 0 }; 3]);
+            }
+            for i in 0..16 {
+                let mut rgb = [0; 3];
+                rgb[((id as usize) + i / 4) % 3] = 255;
+                bytes.extend_from_slice(&rgb);
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn refuses_missing_stale_or_swapped_chroma_and_corrupt_tags() {
+        let original = pattern();
+        validate_pipeline(&original).unwrap();
+        assert!(validate_pipeline(&original[96..]).is_err());
+        for (a, b) in [(54, 56), (96 + 54, 96 + 55)] {
+            let mut swapped = original.clone();
+            swapped.swap(a, b);
+            assert!(validate_pipeline(&swapped).is_err());
+        }
+        let mut stale = original.clone();
+        stale.copy_within(48..96, 144);
+        assert!(validate_pipeline(&stale).is_err());
+        let mut gray = original.clone();
+        gray[48..96].fill(120);
+        assert!(validate_pipeline(&gray).is_err());
+        let mut bad = original;
+        bad[1] ^= 255;
+        assert!(validate_pipeline(&bad).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires FFMPEG_PATH with libx264"]
+    fn check_pipeline_chroma_with_ffmpeg() {
+        let exe = std::env::var("FFMPEG_PATH").unwrap();
+        let mut encoder = Command::new(&exe)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-s",
+                "16x2",
+                "-framerate",
+                "240",
+                "-i",
+                "pipe:0",
+                "-vf",
+                "scale=512:64:flags=neighbor,format=yuv420p",
+                "-c:v",
+                "libx264",
+                "-threads",
+                "1",
+                "-f",
+                "h264",
+                "pipe:1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = encoder.stdin.take().unwrap();
+        let writer = std::thread::spawn(move || stdin.write_all(&pattern()));
+        let stream = encoder.wait_with_output().unwrap();
+        writer.join().unwrap().unwrap();
+        assert!(stream.status.success());
+        decode_pipeline(Path::new(&exe), &stream.stdout, 512, 64).unwrap();
+        assert!(decode_pipeline(Path::new(&exe), &stream.stdout, 512, 128).is_err());
+    }
+
     #[test]
     fn tags_reject_stale_swapped_truncated_or_ambiguous_frames() {
         let good: Vec<u8> = (0..TAGGED_FRAMES)
