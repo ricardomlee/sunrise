@@ -18,6 +18,7 @@ mod companion;
 mod controls;
 mod http;
 mod performance;
+mod render;
 mod samples;
 
 type JsResult<T> = Result<T, JsValue>;
@@ -132,6 +133,7 @@ struct Link {
     last_frame: f64,
     sampled: f64,
     frames: u32,
+    drawing: bool,
     rdp: bool,
     live: bool,
     played: bool,
@@ -150,6 +152,7 @@ impl Drop for Link {
 }
 #[derive(Default)]
 struct App {
+    surface: RefCell<Option<render::Surface>>,
     remote: companion::Remote,
     recoveries: Cell<u32>,
     link: RefCell<Option<Link>>,
@@ -197,6 +200,7 @@ impl App {
     }
 
     fn disconnect(&self, message: &str, reconnect: bool) {
+        self.clear_surface();
         self.remote.detach(true);
         self.generation.set(self.generation.get().wrapping_add(1));
         if let Some(link) = self.link.take() {
@@ -288,6 +292,7 @@ impl App {
             retries: 0,
             retry_at: None,
             frames: 0,
+            drawing: false,
             last_frame: now(),
             sampled: now(),
         }));
@@ -453,7 +458,17 @@ impl App {
             link.last_frame = t;
             return;
         }
-        let (frames, width, height, transport) = if let Some((_, rendered)) = link.http.as_ref() {
+        let drawing = self.canvas_sample(t);
+        if link.drawing != drawing.is_some() {
+            link.drawing = drawing.is_some();
+            self.remote.monitor.reset();
+            link.frames = 0;
+            link.sampled = t;
+            link.last_frame = t;
+        }
+        let (frames, width, height, transport) = if let Some(sample) = drawing {
+            sample
+        } else if let Some((_, rendered)) = link.http.as_ref() {
             let c = http::canvas();
             (rendered.get(), c.width(), c.height(), "WebCodecs")
         } else {
@@ -468,10 +483,15 @@ impl App {
         };
         if frames > link.frames && width > 0 && height > 0 {
             link.last_frame = t;
-            let measured = (frames - link.frames) as f64 * 1000.0 / (t - link.sampled).max(1.);
+            let rate = if t > link.sampled {
+                let measured = (frames - link.frames) as f64 * 1000.0 / (t - link.sampled).max(1.);
+                format!("{measured:.0} fps")
+            } else {
+                "切换中".into()
+            };
             text(
                 "metrics",
-                &format!("{width} × {height}   ·   {measured:.0} fps   ·   {transport}"),
+                &format!("{width} × {height}   ·   {rate}   ·   {transport}"),
             );
             link.frames = frames;
             link.sampled = t;
@@ -479,6 +499,9 @@ impl App {
                 link.live = true;
                 link.played = true;
                 display("live", "已连接", "");
+                if link.http.is_none() {
+                    self.select_surface();
+                }
                 if link.rdp {
                     self.remote
                         .notify("请保持 RDP 窗口可见，最小化可能导致黑屏。");
@@ -553,6 +576,7 @@ pub fn start() -> JsResult<()> {
     companion::install(&app)?;
     controls::install(&app)?;
     performance::install(&app)?;
+    render::install(&app)?;
     event(&element("settings"), "click", || {
         panel(element("panel").has_attribute("hidden"))
     })?;

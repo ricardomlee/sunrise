@@ -14,6 +14,7 @@
 <header>
   <img class="brand" src="/sunrise.svg" alt="Sunrise" width="126" height="28">
   <div class="connection">
+    <span id="trial" hidden></span>
     <button id="performance" hidden aria-pressed="false" aria-controls="telemetry" title="显示或隐藏串流性能"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 13h5l3-9 4 16 3-10 2 3h3"/></svg>性能</button>
     <i></i><span id="status" role="status">载入中</span>
   </div>
@@ -21,12 +22,13 @@
 <main id="stage" tabindex="-1" aria-label="串流画面">
   <canvas id="canvas" hidden aria-label="网页串流画面"></canvas>
   <video id="video" muted autoplay playsinline disablepictureinpicture aria-label="串流画面"></video>
+  <canvas id="rtc-canvas" hidden aria-label="WebRTC 自绘画面"></canvas>
   <aside id="telemetry" aria-label="串流性能" hidden>
     <div class="perf-title"><strong id="perf-transport"></strong><span id="perf-path">—</span></div>
     <div class="perf-fps">
       <div><b id="perf-fresh">—</b>新画面</div>
       <div><b id="perf-host">—</b>主机输出</div>
-      <div><b id="perf-play">—</b>播放 fps</div>
+      <div><b id="perf-play">—</b><span id="perf-play-label">播放 fps</span></div>
     </div>
     <dl>
       <dt id="perf-capture-label">采集</dt><dd id="perf-capture">—</dd>
@@ -88,6 +90,7 @@
       <option value="game120">游戏 · 120 fps / 45 Mbps</option>
     </select>
   </label>
+  <label id="rtc-choice" class="row" hidden for="rtc-fast">Canvas 自绘 · 即时切换<input id="rtc-fast" type="checkbox"></label>
   <label id="level" class="row" hidden for="volume">音量
     <input id="volume" type="range" min="0" max="100" value="70"><output id="gain">70%</output>
   </label>

@@ -55,6 +55,7 @@ type Callback = Closure<dyn FnMut(f64, JsValue)>;
 #[derive(Default)]
 struct Session {
     http: bool,
+    drawing: bool,
     frames: Cell<Option<(u32, f64)>>,
     last_host: Cell<f64>,
     host_skips: Cell<Option<u32>>,
@@ -84,11 +85,25 @@ impl Drop for Session {
 }
 
 impl Session {
-    fn new(http: bool) -> Rc<Self> {
+    fn new(http: bool, drawing: bool) -> Rc<Self> {
         let mut session = Self::default();
         session.http = http;
+        session.drawing = drawing;
         let s = Rc::new(session);
-        text("perf-transport", if http { "WebCodecs" } else { "WebRTC" });
+        text(
+            "perf-transport",
+            if http {
+                "WebCodecs"
+            } else if drawing {
+                "WebRTC · Canvas"
+            } else {
+                "WebRTC"
+            },
+        );
+        text(
+            "perf-play-label",
+            if drawing { "绘制 fps" } else { "播放 fps" },
+        );
         text(
             "perf-rtt-label",
             if http {
@@ -114,14 +129,14 @@ impl Session {
         );
         text(
             "perf-render-label",
-            if http {
+            if http || drawing {
                 "画布绘制"
             } else {
                 "提交 → 预计显示"
             },
         );
-        show("perf-submit-label", !http);
-        show("perf-submit", !http);
+        show("perf-submit-label", !http && !drawing);
+        show("perf-submit", !http && !drawing);
         text(
             "perf-skip-label",
             if http {
@@ -133,7 +148,7 @@ impl Session {
         text("perf-probe-label", "探测往返");
         text(
             "perf-note",
-            if http {
+            if http || drawing {
                 "请求发出 → 新帧绘制完成"
             } else {
                 "请求发出 → 新帧预计显示"
@@ -152,7 +167,7 @@ impl Session {
         }
         s.clear_host();
         trace(None);
-        if !http {
+        if !http && !drawing {
             let weak = Rc::downgrade(&s);
             let callback = Closure::wrap(Box::new(move |_: f64, meta: JsValue| {
                 let Some(s) = weak.upgrade() else { return };
@@ -326,7 +341,7 @@ impl Session {
             } else {
                 "请求发出"
             };
-            let to = if self.http {
+            let to = if self.http || self.drawing {
                 "新帧绘制完成"
             } else {
                 "新帧预计显示"
@@ -449,8 +464,32 @@ impl Monitor {
             p.skipped += 1;
         }
     }
-    fn activate(&self, http: bool) {
-        self.epoch.replace(Some(Session::new(http)));
+    pub(super) fn drawn(&self, frame: &web_sys::VideoFrame, start: f64, end: f64) {
+        let active = self.epoch.borrow();
+        let Some(s) = active.as_ref().filter(|s| s.drawing) else {
+            return;
+        };
+        s.playback.borrow_mut().render.add(end - start);
+        // Only match a probe if the frame itself exposes an RTP timestamp.
+        // The native video callback belongs to a different presentation path.
+        let stamp = get(frame, "metadata")
+            .and_then(|f| f.dyn_into::<Function>().ok())
+            .and_then(|f| f.call0(frame).ok())
+            .and_then(|m| number(&m, "rtpTimestamp"));
+        if let Some(key) = stamp {
+            s.probes.borrow_mut().present(
+                key as u64,
+                Paint {
+                    at: end,
+                    received: None,
+                    decode: None,
+                    render_start: Some(start),
+                },
+            );
+        }
+    }
+    fn activate(&self, http: bool, drawing: bool) {
+        self.epoch.replace(Some(Session::new(http, drawing)));
         show("telemetry", true);
     }
 }
@@ -489,7 +528,7 @@ impl Remote {
             return;
         }
         if !monitor.active() {
-            monitor.activate(link.http.is_some());
+            monitor.activate(link.http.is_some(), link.drawing);
         }
         let active = monitor.epoch.borrow();
         let Some(s) = active.as_ref() else { return };
@@ -541,7 +580,7 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
                     .set_attribute("aria-pressed", if enabled { "true" } else { "false" });
             }
             if enabled {
-                m.activate(link.http.is_some());
+                m.activate(link.http.is_some(), link.drawing);
             } else {
                 m.reset();
             }

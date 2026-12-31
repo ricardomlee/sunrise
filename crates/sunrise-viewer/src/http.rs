@@ -170,6 +170,8 @@ impl App {
         if link.http.is_some() {
             return;
         }
+        self.clear_surface();
+        link.drawing = false;
         self.remote.detach(false);
         link.peer.set_ontrack(None);
         link.peer.close();

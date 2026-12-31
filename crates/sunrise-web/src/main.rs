@@ -47,8 +47,7 @@ use tracing::{info, warn};
 
 const JS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/viewer.js"));
 const WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/viewer_bg.wasm"));
-const LOCAL: &str = "127.0.0.1:18091";
-const UDP_PORT: u16 = 48124;
+const TRIAL_TIME: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 struct Session {
     id: String,
@@ -73,10 +72,10 @@ fn tailnet(ip: Ipv4Addr) -> bool {
     a == 100 && (64..=127).contains(&b)
 }
 
-fn validate_endpoint(origin: &str, ip: Ipv4Addr) -> Result<()> {
+fn validate_endpoint(origin: &str, ip: Ipv4Addr, ports: serve::Ports) -> Result<()> {
     if ip.is_loopback() {
         ensure!(
-            origin == format!("http://{LOCAL}"),
+            origin == format!("http://{}", ports.local),
             "local mode requires the local origin"
         );
     } else {
@@ -85,6 +84,7 @@ fn validate_endpoint(origin: &str, ip: Ipv4Addr) -> Result<()> {
         ensure!(
             uri.scheme_str() == Some("https")
                 && uri.host().is_some_and(|h| h.ends_with(".ts.net"))
+                && uri.port_u16() == Some(ports.https)
                 && !origin.contains('@')
                 && origin == format!("https://{}", uri.authority().context("missing authority")?),
             "use the exact Tailscale HTTPS origin, without a trailing slash"
@@ -97,6 +97,7 @@ fn validate_endpoint(origin: &str, ip: Ipv4Addr) -> Result<()> {
 enum Mode {
     #[default]
     Normal,
+    Trial,
     BenchGpu,
     BenchWindow,
     BenchReplay,
@@ -139,7 +140,8 @@ impl Options {
                 "--audio" => opts.audio = true,
                 "--allow-input" => opts.input = true,
                 "--rtc-immediate" => opts.rtc_immediate = true,
-                "--bench-gpu"
+                "--trial"
+                | "--bench-gpu"
                 | "--bench-window"
                 | "--bench-replay"
                 | "--parsec"
@@ -150,6 +152,7 @@ impl Options {
                 | "--probe-managed-parsec" => {
                     ensure!(opts.mode == Mode::Normal, "select one source mode");
                     opts.mode = match arg.as_str() {
+                        "--trial" => Mode::Trial,
                         "--bench-gpu" => Mode::BenchGpu,
                         "--bench-window" => Mode::BenchWindow,
                         "--bench-replay" => Mode::BenchReplay,
@@ -162,9 +165,13 @@ impl Options {
                     };
                 }
                 _ => anyhow::bail!(
-                    "usage: sunrise-web [--rtc-immediate] [--tailscale] [--audio] [--allow-input] [--parsec | --manage-parsec] | --check-parsec | --probe-parsec | --check-managed-parsec | --probe-managed-parsec | --bench-gpu | --bench-window | --bench-replay"
+                    "usage: sunrise-web [--trial] [--rtc-immediate] [--tailscale] [--audio] [--allow-input] [--parsec | --manage-parsec] | --check-parsec | --probe-parsec | --check-managed-parsec | --probe-managed-parsec | --bench-gpu | --bench-window | --bench-replay"
                 ),
             }
+        }
+        if opts.mode == Mode::Trial {
+            ensure!(!opts.audio, "trial mode is silent");
+            opts.rtc_immediate = true;
         }
         if opts.mode.diagnostic() || opts.mode.benchmark() {
             ensure!(
@@ -214,16 +221,20 @@ async fn main() -> Result<()> {
         !source.is_file() || !(options.input || options.audio),
         "file replay cannot access input or system audio"
     );
+    let trial = options.mode == Mode::Trial;
+    let ports = if trial { serve::TRIAL } else { serve::NORMAL };
     let listener = if options.mode.benchmark() {
         TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?
     } else {
-        TcpListener::bind(LOCAL)
+        TcpListener::bind(ports.local)
             .await
-            .context("local web port 18091 unavailable")?
+            .with_context(|| format!("{} unavailable", ports.local))?
     };
-    let endpoint = serve::Endpoint::new(options.remote)?;
+    // Absolute deadline for this host, shared by every viewer and reconnect.
+    let expires = tokio::time::Instant::now() + TRIAL_TIME;
+    let endpoint = serve::Endpoint::new(options.remote, ports)?;
     let media_ip = endpoint.ip;
-    validate_endpoint(&endpoint.origin, media_ip)?;
+    validate_endpoint(&endpoint.origin, media_ip, ports)?;
     let origin = if options.mode.benchmark() {
         ensure!(
             media_ip.is_loopback() && listener.local_addr()?.ip().is_loopback(),
@@ -247,7 +258,13 @@ async fn main() -> Result<()> {
     });
     str0m::crypto::from_feature_flags().install_process_default();
     let app = Router::new()
-        .route("/",get(async || Html(include_str!("../public/index.html"))))
+        .route("/",get(move || async move {
+            let page=include_str!("../public/index.html");
+            if trial {
+                let remaining = expires.saturating_duration_since(tokio::time::Instant::now()).as_millis();
+                Html(page.replacen("id=\"app\"", &format!("id=\"app\" data-trial-ms=\"{remaining}\""),1)).into_response()
+            } else { Html(page).into_response() }
+        }))
         .route("/app.css",get(async || ([(header::CONTENT_TYPE,"text/css")],include_str!("../public/app.css"))))
         .route("/sunrise.svg",get(async || ([(header::CONTENT_TYPE,"image/svg+xml")],include_str!("../public/sunrise.svg"))))
         .route("/favicon.ico",get(async || ([(header::CONTENT_TYPE,"image/x-icon")],include_bytes!("../public/favicon.ico").as_slice())))
@@ -272,6 +289,9 @@ async fn main() -> Result<()> {
             r
         }))
         .with_state(host.clone());
+    if trial {
+        println!("Sunrise 120 fps trial | auto-stop in 15 minutes | Ctrl+C to end now");
+    }
     // Private console only. Do not put this link in tracing or access logs.
     println!(
         "Sunrise Web   |   input={}   |   speaker audio={}   |   {source:?}   |   Ctrl+C to close\nPrivate link (valid until exit)\n{origin}/#{secret}",
@@ -281,6 +301,7 @@ async fn main() -> Result<()> {
     tokio::select! {
         r=axum::serve(listener,app)=>r?,
         r=endpoint.wait()=>r?,
+        _=tokio::time::sleep_until(expires), if trial => info!("trial ended"),
     }
     // Revoke the session before removing the virtual output on Ctrl+C.
     drop(host.active.lock().unwrap().take());
@@ -328,8 +349,10 @@ async fn offer(
     let stream = host.stream(&h)?;
     let port = if host.options.mode.benchmark() {
         0
+    } else if host.options.mode == Mode::Trial {
+        serve::TRIAL.udp
     } else {
-        UDP_PORT
+        serve::NORMAL.udp
     };
     let socket = media_socket(host.media_ip, port).await.map_err(|e| {
         warn!("cannot bind media socket: {e}");
@@ -510,6 +533,44 @@ mod tests {
         assert!(options.remote && options.input && !options.audio);
     }
     #[test]
+    fn trial_has_an_independent_endpoint_and_explicit_input() {
+        let trial = Options::parse(["--trial".into()].into_iter()).unwrap();
+        assert!(trial.mode == Mode::Trial && trial.rtc_immediate);
+        assert!(!trial.audio && !trial.input && !trial.remote);
+        let remote = Options::parse(
+            ["--trial", "--tailscale", "--allow-input"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert!(remote.remote && remote.input && !remote.audio);
+        for flag in [
+            "--audio",
+            "--parsec",
+            "--manage-parsec",
+            "--bench-replay",
+            "--trial",
+        ] {
+            assert!(Options::parse(["--trial".into(), flag.into()].into_iter()).is_err());
+        }
+        assert_eq!(TRIAL_TIME.as_secs(), 900);
+        assert!(
+            validate_endpoint("http://127.0.0.1:18092", Ipv4Addr::LOCALHOST, serve::TRIAL).is_ok()
+        );
+        for port in [8444, 8445] {
+            let url = format!("https://pc.example.ts.net:{port}");
+            let ip = Ipv4Addr::new(100, 88, 0, 1);
+            assert_eq!(
+                validate_endpoint(&url, ip, serve::TRIAL).is_ok(),
+                port == 8445
+            );
+            assert_eq!(
+                validate_endpoint(&url, ip, serve::NORMAL).is_ok(),
+                port == 8444
+            );
+        }
+    }
+    #[test]
     fn benchmarks_cannot_share_a_session_or_grant_access() {
         for flag in ["--bench-gpu", "--bench-window", "--bench-replay"] {
             let mode = Options::parse([flag.into()].into_iter()).unwrap().mode;
@@ -621,7 +682,9 @@ mod tests {
 
     #[test]
     fn restrict_endpoints() {
-        assert!(validate_endpoint("http://127.0.0.1:18091", Ipv4Addr::LOCALHOST).is_ok());
+        assert!(
+            validate_endpoint("http://127.0.0.1:18091", Ipv4Addr::LOCALHOST, serve::NORMAL).is_ok()
+        );
         for (addr, url) in [
             ("0.0.0.0", "https://pc.example.ts.net"),
             ("100.80.1.3", "http://pc.example.ts.net"),
@@ -629,12 +692,13 @@ mod tests {
             ("192.168.2.1", "https://pc.example.ts.net"),
             ("100.80.1.3", "https://pc.example.ts.net/"),
         ] {
-            assert!(validate_endpoint(url, addr.parse().unwrap()).is_err());
+            assert!(validate_endpoint(url, addr.parse().unwrap(), serve::NORMAL).is_err());
         }
         assert!(
             validate_endpoint(
                 "https://pc.example.ts.net:8444",
-                "100.80.1.3".parse().unwrap()
+                "100.80.1.3".parse().unwrap(),
+                serve::NORMAL
             )
             .is_ok()
         );

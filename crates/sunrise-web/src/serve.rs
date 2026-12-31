@@ -8,6 +8,24 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone, Copy)]
+pub(super) struct Ports {
+    pub local: &'static str,
+    pub https: u16,
+    pub udp: u16,
+}
+
+pub(super) const NORMAL: Ports = Ports {
+    local: "127.0.0.1:18091",
+    https: 8444,
+    udp: 48124,
+};
+pub(super) const TRIAL: Ports = Ports {
+    local: "127.0.0.1:18092",
+    https: 8445,
+    udp: 48125,
+};
+
 struct Foreground(Child);
 impl Drop for Foreground {
     fn drop(&mut self) {
@@ -22,19 +40,18 @@ pub struct Endpoint {
     child: Option<Foreground>,
 }
 
-fn port_used(value: &Value) -> bool {
+fn port_used(value: &Value, port: u16) -> bool {
+    let matches = |s: &str| s.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()) == Some(port);
     match value {
-        Value::Object(obj) => obj
-            .iter()
-            .any(|(k, v)| k == "8444" || k.ends_with(":8444") || port_used(v)),
-        Value::Array(values) => values.iter().any(port_used),
-        Value::String(s) => s == "8444" || s.ends_with(":8444"),
-        Value::Number(n) => n.as_u64() == Some(8444),
+        Value::Object(obj) => obj.iter().any(|(k, v)| matches(k) || port_used(v, port)),
+        Value::Array(values) => values.iter().any(|v| port_used(v, port)),
+        Value::String(s) => matches(s),
+        Value::Number(n) => n.as_u64() == Some(port.into()),
         _ => false,
     }
 }
 
-fn machine(status: &Value) -> Result<(Ipv4Addr, String)> {
+fn machine(status: &Value, port: u16) -> Result<(Ipv4Addr, String)> {
     ensure!(
         status["BackendState"] == "Running",
         "Tailscale is not connected"
@@ -58,7 +75,7 @@ fn machine(status: &Value) -> Result<(Ipv4Addr, String)> {
         .filter_map(|v| v.as_str()?.parse::<Ipv4Addr>().ok())
         .find(|ip| super::tailnet(*ip))
         .context("no Tailscale IPv4 address")?;
-    Ok((ip, format!("https://{host}:8444")))
+    Ok((ip, format!("https://{host}:{port}")))
 }
 
 pub(super) fn cli() -> Result<PathBuf> {
@@ -87,27 +104,32 @@ fn json(args: &[&str]) -> Result<Value> {
 }
 
 impl Endpoint {
-    pub fn new(remote: bool) -> Result<Self> {
+    pub fn new(remote: bool, ports: Ports) -> Result<Self> {
         if !remote {
             return Ok(Self {
-                origin: format!("http://{}", super::LOCAL),
+                origin: format!("http://{}", ports.local),
                 ip: Ipv4Addr::LOCALHOST,
                 child: None,
             });
         }
-        let (ip, origin) = machine(&json(&["status", "--json"])?)?;
+        let (ip, origin) = machine(&json(&["status", "--json"])?, ports.https)?;
         let state = json(&["serve", "status", "--json"])?;
         ensure!(
             state.is_object() || state.is_null(),
             "unknown Tailscale Serve status"
         );
         ensure!(
-            !port_used(&state),
-            "8444 is already in use by Tailscale. Existing settings were left intact."
+            !port_used(&state, ports.https),
+            "Tailscale port {} is already in use. Existing settings were left intact.",
+            ports.https
         );
         let child = Foreground(
             Command::new(cli()?)
-                .args(["serve", "--https=8444", &format!("http://{}", super::LOCAL)])
+                .args([
+                    "serve",
+                    &format!("--https={}", ports.https),
+                    &format!("http://{}", ports.local),
+                ])
                 .stdin(Stdio::null())
                 .spawn()
                 .context("cannot start foreground Tailscale Serve")?,
@@ -148,26 +170,34 @@ mod tests {
     use serde_json::json;
     #[test]
     fn keep_existing_routes() {
-        assert!(!port_used(&json!({"TCP":{"8443":{"HTTPS":true}}})));
-        assert!(port_used(&json!({"Web":{"host.example.ts.net:8444":{}}})));
-        assert!(port_used(
-            &json!({"Foreground":{"id":{"TCP":{"8444":{"HTTPS":true}}}}})
-        ));
-        assert!(port_used(
-            &json!({"AllowFunnel":{"host.example.ts.net:8444":true}})
-        ));
+        for (used, free) in [(8444, 8445), (8445, 8444)] {
+            let authority = format!("host.example.ts.net:{used}");
+            for state in [
+                json!({"Web":{&authority:{}}}),
+                json!({"Foreground":{"id":{"TCP":{used.to_string():{"HTTPS":true}}}}}),
+                json!({"AllowFunnel":{&authority:true}}),
+                json!({"port":used}),
+            ] {
+                assert!(port_used(&state, used));
+                assert!(!port_used(&state, free));
+            }
+        }
     }
     #[test]
     fn derive_private_origin() {
         let mut v = json!({"BackendState":"Running","Self":{"DNSName":"PC.lab.ts.net.","TailscaleIPs":["::1","100.88.1.12"]}});
         assert_eq!(
-            machine(&v).unwrap(),
+            machine(&v, 8444).unwrap(),
             (
                 "100.88.1.12".parse().unwrap(),
                 "https://pc.lab.ts.net:8444".into()
             )
         );
+        assert_eq!(
+            machine(&v, TRIAL.https).unwrap().1,
+            "https://pc.lab.ts.net:8445"
+        );
         v["BackendState"] = json!("Stopped");
-        assert!(machine(&v).is_err());
+        assert!(machine(&v, 8444).is_err());
     }
 }

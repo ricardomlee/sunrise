@@ -90,6 +90,37 @@ device flags. Use only on your own active desktop with a trusted viewer.
 | 游戏 · 60 fps | 60 | 24 |
 | 游戏 · 120 fps | 120 | 45 |
 
+## 15-minute game trial
+
+With a current build, run one of these on your own interactive Windows desktop.
+
+```powershell
+# Local, view only
+.\target\release\sunrise-web.exe --trial
+# Or private Tailscale, with keyboard, mouse and touch
+.\target\release\sunrise-web.exe --trial --tailscale --allow-input
+```
+
+The trial uses loopback TCP 18092, optional private HTTPS 8445, and prefers
+UDP 48125 for WebRTC. It refuses a busy HTTPS port, audio, benchmarks and
+virtual display management. The host stops after 15 minutes including time
+spent waiting for a viewer. Reconnecting or refreshing does not renew it.
+Ctrl+C ends the trial early. The countdown is an estimate, enforced by the
+host. Opening the link starts video. With the input flag, anyone able to
+reach the host with the full link can control the desktop. Keep it private.
+Select **启用控制** to play and press **Esc** to release input.
+
+The trial preselects **游戏 · 120 fps** and enables the WebRTC immediate
+playout hint. While receiving this profile over WebRTC, toggle **串流设置 →
+Canvas 自绘** to compare renderers without reconnecting. The trial starts
+with canvas enabled. Ordinary launches still use native video by default.
+The viewer keeps the native video playing, draws from a clone of the same
+track with a one-frame queue, and falls back to video if the drawing path is
+unavailable, stalls or overloads the main thread. In canvas mode **性能**
+counts draws and measures the synchronous draw call. Actual display time
+remains unknown. For lower bandwidth, choose **游戏 · 60 fps** and
+**应用并重连**. Neither profile changes the desktop refresh rate.
+
 ## Game mode
 
 Build with `scripts/build-web.ps1` and use the same host flags as above.

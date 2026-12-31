@@ -71,7 +71,10 @@ button[aria-pressed=true],#settings[aria-expanded=true]{color:#ffab7c;border-col
 select{font:inherit;background:#101118;color:#fff;border:1px solid #ffffff25;border-radius:8px;padding:7px;max-width:80%}
 .row input{height:18px;padding:0;accent-color:#ffa072;cursor:pointer}
 #gain{width:35px;text-align:right;font-variant-numeric:tabular-nums}
-#recover{flex:none;width:17px}
+#recover,#rtc-fast{flex:none;width:17px}
+#trial{color:#ffba89;font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}
+#rtc-canvas{background:#050505;pointer-events:none}
+@media(max-width:415px){body[data-trial-ms] header{padding:0 9px}body[data-trial-ms] .brand{width:86px}body[data-trial-ms] .connection{gap:6px;font-size:12px}}
 #details{margin-top:6px;padding:10px 0;border-block:1px solid #ffffff16}
 #details .row{min-height:26px;font-variant-numeric:tabular-nums;color:#c5c4d3}
 #details .row span+span{color:#fff}

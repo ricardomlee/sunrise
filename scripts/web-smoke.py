@@ -706,6 +706,91 @@ def test_devices(browser, link, managed=False):
         print("PASS mock devices: PCM stereo, volume, quality request, letterbox, mouse, touch, keys, Esc and blur")
 
 
+def test_trial(browser, host_path, env):
+    """Run alongside the ordinary host, with synthetic frames and no input."""
+    origin = "http://127.0.0.1:18092"
+    host = subprocess.Popen([str(host_path), "--trial"], stdout=subprocess.PIPE, env=env,
+                            encoding="utf-8", errors="replace")
+    try:
+        link = next((line.strip() for line in host.stdout if line.startswith(origin + "/#")), None)
+        assert link, "trial host failed to start"
+        threading.Thread(target=lambda: list(host.stdout), daemon=True).start()
+        remaining = 900001
+        for mode in ("switch", "unsupported", "slow"):
+            page = browser.new_page(viewport={"width": 720, "height": 500})
+            page.set_default_timeout(10000)
+            errors, offers = [], []
+            page.on("pageerror", lambda error: errors.append(error))
+            page.on("request", lambda r: offers.append(1) if r.url.endswith("/offer") else None)
+            if mode == "unsupported":
+                page.add_init_script("Object.defineProperty(window,'MediaStreamTrackProcessor',{value:undefined})")
+            if mode == "slow":
+                page.add_init_script("""{
+                    const draw = CanvasRenderingContext2D.prototype.drawImage;
+                    CanvasRenderingContext2D.prototype.drawImage = function (...args) {
+                        if (this.canvas.id === 'rtc-canvas' && !window.slowDraw) {
+                            window.slowDraw = true;
+                            const until = performance.now() + 145;
+                            while (performance.now() < until) {}
+                        }
+                        return draw.apply(this,args);
+                    };
+                }""")
+            page.goto(link)
+            page.locator("body[data-state=live]").wait_for()
+            assert page.url == origin + "/"
+            assert page.locator("#trial").is_visible() and page.locator("#control").is_hidden()
+            ms = int(page.locator("body").get_attribute("data-trial-ms"))
+            assert 0 < ms < remaining
+            remaining = ms
+            assert page.locator("#quality").input_value() == "game120"
+            canvas = page.locator("#rtc-canvas")
+            toggle = page.locator("#rtc-fast")
+            if mode == "switch":
+                canvas.wait_for()
+                sample = """node => {
+                    const c = document.createElement('canvas');
+                    c.width = 40; c.height = 24;
+                    const ctx = c.getContext('2d');
+                    ctx.drawImage(node, 0, 0, 40, 24);
+                    return Array.from(ctx.getImageData(0,0,40,24).data);
+                }"""
+                before = canvas.evaluate(sample)
+                page.wait_for_timeout(540)
+                after = canvas.evaluate(sample)
+                assert len(set(after)) > 40 and before != after
+                page.locator("#performance").click()
+                page.locator("#perf-transport", has_text="Canvas").wait_for()
+                page.locator("#perf-play-label", has_text="绘制").wait_for()
+                page.locator("#settings").click()
+                toggle.uncheck()
+                canvas.wait_for(state="hidden")
+                page.locator("#perf-play-label", has_text="播放").wait_for()
+                toggle.check()
+                canvas.wait_for()
+                page.locator("#dismiss").click()
+                page.set_viewport_size({"width": 375, "height": 720})
+                assert page.evaluate("document.body.scrollWidth <= 375")
+            else:
+                page.locator("#rtc-fast:not(:checked)").wait_for(state="attached")
+                assert canvas.is_hidden()
+                if mode == "slow":
+                    assert page.evaluate("window.slowDraw")
+            video = page.locator("#video")
+            at = video.evaluate("v => v.currentTime")
+            page.wait_for_timeout(320)
+            assert video.evaluate("v => v.currentTime") > at
+            assert len(offers) == 1 and page.locator("#canvas").is_hidden()
+            with page.expect_response(lambda r: r.url.endswith("/stop") and r.status == 204):
+                page.locator("#stop").click()
+            assert canvas.is_hidden() and not errors
+            page.close()
+            print("PASS trial", mode)
+    finally:
+        host.terminate()
+        host.wait(timeout=8)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("host", type=Path)
@@ -747,6 +832,7 @@ def main():
                 test_devices(browser, link, managed=True)
             if args.recovery:
                 test_recovery(browser, link)
+                test_trial(browser, args.host.resolve(), env)
             browser.close()
     finally:
         host.terminate()
