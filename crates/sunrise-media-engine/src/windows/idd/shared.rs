@@ -16,6 +16,7 @@ pub(super) struct Shared {
     write_lock: IDXGIKeyedMutex,
     reader: IDXGIResource,
     read_lock: IDXGIKeyedMutex,
+    read_held: bool,
 }
 
 impl Shared {
@@ -42,25 +43,50 @@ impl Shared {
             writer,
             read_lock: reader.cast()?,
             reader: reader.cast()?,
+            read_held: false,
         })
     }
 
     pub fn transfer<T>(
-        &self,
+        &mut self,
         draw: impl FnOnce(&ID3D11RenderTargetView),
         consume: impl FnOnce(&IDXGIResource) -> Result<T>,
     ) -> Result<T> {
-        // Initial key zero belongs to the producer. Return to zero only
-        // after the synchronous worker unmaps and unregisters the input.
+        self.draw_and_acquire(draw)?;
+        let result = consume(&self.reader);
+        self.release()?;
+        result
+    }
+
+    pub fn draw_and_acquire(&mut self, draw: impl FnOnce(&ID3D11RenderTargetView)) -> Result<()> {
+        ensure!(!self.read_held, "shared texture is still in use");
         acquire(&self.write_lock, 0)?;
         draw(&self.writer.view);
         unsafe { self.write_lock.ReleaseSync(1)? };
         acquire(&self.read_lock, 1)?;
-        let result = consume(&self.reader);
-        let release = unsafe { self.read_lock.ReleaseSync(0) };
-        let value = result?;
-        release?;
-        Ok(value)
+        self.read_held = true;
+        Ok(())
+    }
+
+    pub fn input(&self) -> Result<ID3D11Texture2D> {
+        ensure!(self.read_held, "shared input is unlocked");
+        Ok(self.reader.cast()?)
+    }
+
+    pub fn release(&mut self) -> Result<()> {
+        ensure!(self.read_held, "double release of shared input");
+        unsafe { self.read_lock.ReleaseSync(0)? };
+        self.read_held = false;
+        Ok(())
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // After an aborted run the encoder has already been destroyed.
+        if self.read_held {
+            let _ = self.release();
+        }
     }
 }
 

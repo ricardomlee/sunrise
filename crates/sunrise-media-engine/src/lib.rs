@@ -11,6 +11,10 @@ mod metrics;
 #[cfg(any(windows, test))]
 mod pipeline;
 #[cfg(any(windows, test))]
+mod retirement;
+#[cfg(any(windows, test))]
+mod trials;
+#[cfg(any(windows, test))]
 mod vdd_protocol;
 #[cfg(any(windows, test))]
 mod verify;
@@ -23,6 +27,7 @@ sunrise-media-engine [--source gpu|window|monitor|dxgi|compare] [--mode serial|p
     [--warmup 60] [--frames 600] [--depth 2] [--verify-ffmpeg PATH]
     [--window-ms 3000] [--present-fps 120] [--presenter flip|blt]
 sunrise-media-engine texture120|swapchain120|shared120|copy120 [--verify-ffmpeg PATH]
+sunrise-media-engine pipeline120 serial|async1|async2 [--verify-ffmpeg PATH]
 sunrise-media-engine iddcx120  (requires an active Sunrise VDD test device)
 sunrise-media-engine --replay FILE.h264 [--frames 600] [--warmup 60]
 
@@ -218,6 +223,37 @@ impl Options {
     }
 }
 
+pub struct Trial {
+    pub mode: &'static str,
+    pub depth: usize,
+    pub verify: Option<PathBuf>,
+}
+
+impl Trial {
+    pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Self> {
+        let (mode, depth) = match args.next().as_deref() {
+            Some("serial") => ("serial", 1),
+            Some("async1") => ("async1", 1),
+            Some("async2") => ("async2", 2),
+            _ => bail!("pipeline120 requires serial, async1 or async2"),
+        };
+        let verify = match (args.next().as_deref(), args.next(), args.next()) {
+            (None, None, None) => None,
+            (Some("--verify-ffmpeg"), Some(path), None)
+                if std::path::Path::new(&path).is_absolute() =>
+            {
+                Some(PathBuf::from(path))
+            }
+            _ => bail!("pipeline120 accepts only --verify-ffmpeg absolute-path"),
+        };
+        Ok(Self {
+            mode,
+            depth,
+            verify,
+        })
+    }
+}
+
 pub fn run_cli() -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
     if matches!(args.peek().map(String::as_str), Some("--help" | "-h")) {
@@ -231,6 +267,17 @@ pub fn run_cli() -> Result<()> {
         return windows::vdd_client::benchmark();
         #[cfg(not(windows))]
         bail!("iddcx120 requires the Windows Sunrise VDD test device");
+    }
+    if args.peek().is_some_and(|s| s == "pipeline120") {
+        args.next();
+        let trial = Trial::parse(args)?;
+        #[cfg(windows)]
+        return windows::pipeline_control(trial);
+        #[cfg(not(windows))]
+        {
+            let _ = (trial.mode, trial.depth, trial.verify);
+            bail!("pipeline120 needs Windows and an NVIDIA GPU");
+        }
     }
     if matches!(
         args.peek().map(String::as_str),

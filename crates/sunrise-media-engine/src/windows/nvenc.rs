@@ -1,12 +1,17 @@
-//! One thread owns the D3D context and the entire NVENC session. Registration
-//! spans the pool lifetime. A mapping, unlike a registration, owns the input
-//! exclusively from encode submission through bitstream consumption.
+//! The producer owns D3D rendering and NVENC submission. A dedicated output
+//! thread may retire independent shared slots in FIFO order. Never release
+//! or recycle an input until its bitstream has been consumed and unmapped.
 use super::{
     clock::{Clock, Event},
     gpu::{Gpu, Surface},
 };
 use crate::{Mode, Options};
-use ::windows::{Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32, core::Interface};
+use ::windows::{
+    Win32::{
+        Graphics::Direct3D11::ID3D11Texture2D, System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
+    },
+    core::Interface,
+};
 use anyhow::{Context, Result, ensure};
 use libloading::os::windows::Library;
 use nvidia_video_codec_sdk::sys::nvEncodeAPI::*;
@@ -135,6 +140,7 @@ impl Drop for Session {
 
 struct Slot {
     input: Option<Surface>,
+    retained: Option<ID3D11Texture2D>,
     registered: Ptr,
     mapped: Ptr,
     output: Ptr,
@@ -153,7 +159,7 @@ impl Slot {
     fn register(
         &self,
         s: &Session,
-        texture: &::windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        texture: &ID3D11Texture2D,
         width: u32,
         height: u32,
     ) -> Result<Ptr> {
@@ -183,11 +189,149 @@ impl Slot {
         if unregister && !self.registered.is_null() {
             call!(s, nvEncUnregisterResource, self.registered)?;
             self.registered = null_mut();
+            self.retained = None;
         }
         Ok(())
     }
+    fn map_and_submit(
+        &mut self,
+        session: &Session,
+        width: u32,
+        height: u32,
+        id: u32,
+    ) -> Result<()> {
+        let mut map = NV_ENC_MAP_INPUT_RESOURCE {
+            version: NV_ENC_MAP_INPUT_RESOURCE_VER,
+            registeredResource: self.registered,
+            ..Default::default()
+        };
+        call!(session, nvEncMapInputResource, &mut map)?;
+        self.mapped = map.mappedResource;
+        let mut params = MaybeUninit::<NV_ENC_PIC_PARAMS>::zeroed();
+        let p = params.as_mut_ptr();
+        unsafe {
+            (*p).version = NV_ENC_PIC_PARAMS_VER;
+            (*p).inputWidth = width;
+            (*p).inputHeight = height;
+            (*p).inputPitch = width; // DirectX does not expose the physical pitch.
+            (*p).frameIdx = id;
+            (*p).inputTimeStamp = u64::from(id) + 1;
+            (*p).inputDuration = 1;
+            (*p).inputBuffer = self.mapped;
+            (*p).outputBitstream = self.output;
+            (*p).completionEvent = self.completion();
+            (*p).bufferFmt = map.mappedBufferFmt;
+            (*p).pictureStruct = NV_ENC_PIC_STRUCT::NV_ENC_PIC_STRUCT_FRAME;
+            if id == 0 {
+                (*p).encodePicFlags = NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_FORCEIDR as u32
+                    | NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_OUTPUT_SPSPPS as u32;
+            }
+        }
+        call!(session, nvEncEncodePicture, p)?;
+        self.pending = true;
+        Ok(())
+    }
+
+    fn collect(
+        &mut self,
+        session: &Session,
+        id: u32,
+        clock: &Clock,
+        unregister: bool,
+        nonblocking: bool,
+        consume: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<(u64, usize, u32)> {
+        ensure!(self.pending, "empty encoder slot");
+        let mut lock = MaybeUninit::<NV_ENC_LOCK_BITSTREAM>::zeroed();
+        let p = lock.as_mut_ptr();
+        unsafe {
+            (*p).version = NV_ENC_LOCK_BITSTREAM_VER;
+            (*p).outputBitstream = self.output;
+            if nonblocking {
+                // doNotWait is bit zero. Do not construct a reference to
+                // the whole output struct before NVENC fills its enums.
+                (*p)._bitfield_1.set(0, 1, 1);
+            }
+        }
+        call!(session, nvEncLockBitstream, p)?;
+        self.pending = false;
+        self.locked = true;
+        let timestamp = clock.now();
+        // The driver owns these bytes and guarantees their validity only
+        // until unlock. The sink cannot retain a reference across release.
+        // The API return is NVENCSTATUS. The separate per-picture hardware
+        // field is an opaque u32. Retain it for diagnostics and validate data.
+        let (bytes, hw_status, result) = unsafe {
+            ensure!(
+                (*p).outputTimeStamp == u64::from(id) + 1,
+                "NVENC timestamp mismatch at {id}"
+            );
+            let n = (*p).bitstreamSizeInBytes as usize;
+            let data = (*p).bitstreamBufferPtr;
+            ensure!(n > 0 && !data.is_null(), "empty bitstream");
+            let packet = std::slice::from_raw_parts(data.cast::<u8>(), n);
+            (n, (*p).hwEncodeStatus, consume(packet))
+        };
+        self.release(session, unregister)?;
+        result.with_context(|| {
+            format!("invalid picture {id} (hwEncodeStatus={hw_status}, bytes={bytes})")
+        })?;
+        Ok((timestamp, bytes, hw_status))
+    }
+
     fn completion(&self) -> Ptr {
         self.event.as_ref().map_or(null_mut(), |e| e.handle().0)
+    }
+}
+
+/// A move-only borrow of a single external-input slot. Its lifetime keeps
+/// the owning session, DLL, output buffer and event alive across both threads.
+pub(super) struct Lane<'s> {
+    session: &'s Session,
+    slot: &'s mut Slot,
+    width: u32,
+    height: u32,
+}
+
+// SAFETY: lanes are disjoint mutable borrows, never shared between threads.
+// Only the producer maps/submits. The FIFO output thread waits/locks/unmaps
+// another slot on the same NVENC session, as supported by the Windows async
+// API. Both D3D11 devices use multithread protection. Session teardown needs
+// exclusive access to the encoder and therefore follows the thread join.
+unsafe impl Send for Lane<'_> {}
+
+impl Lane<'_> {
+    pub fn submit(&mut self, texture: &ID3D11Texture2D, id: u32) -> Result<()> {
+        let slot = &mut self.slot;
+        ensure!(
+            !slot.pending && slot.registered.is_null() && slot.retained.is_none(),
+            "busy shared input"
+        );
+        slot.retained = Some(texture.clone());
+        slot.registered = slot.register(self.session, texture, self.width, self.height)?;
+        slot.map_and_submit(self.session, self.width, self.height, id)
+    }
+
+    pub fn complete(
+        &mut self,
+        id: u32,
+        clock: &Clock,
+        consume: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<(u64, usize, u32)> {
+        ensure!(self.slot.pending, "no shared input submitted");
+        let asynchronous = self.slot.event.is_some();
+        if let Some(event) = &self.slot.event {
+            event.wait()?;
+        }
+        let result = self
+            .slot
+            .collect(self.session, id, clock, true, asynchronous, consume);
+        // A successful wait has consumed the auto-reset event even if lock
+        // fails. Teardown must not wait for that same signal again.
+        if asynchronous {
+            self.slot.pending = false;
+        }
+        result
     }
 }
 
@@ -228,14 +372,46 @@ impl Encoder {
     }
 
     pub fn new(gpu: &Gpu, opt: &Options, mode: Mode) -> Result<Self> {
-        Self::create(gpu, opt, mode, false)
+        Self::create(
+            gpu,
+            opt,
+            mode,
+            false,
+            if mode == Mode::Async { 4 } else { 1 },
+        )
     }
 
     pub(super) fn borrowed(gpu: &Gpu, opt: &Options) -> Result<Self> {
-        Self::create(gpu, opt, Mode::Serial, true)
+        Self::create(gpu, opt, Mode::Serial, true, 1)
     }
 
-    fn create(gpu: &Gpu, opt: &Options, mode: Mode, external: bool) -> Result<Self> {
+    pub(super) fn shared(gpu: &Gpu, opt: &Options, asynchronous: bool) -> Result<Self> {
+        let mode = if asynchronous {
+            Mode::Async
+        } else {
+            Mode::Serial
+        };
+        Self::create(gpu, opt, mode, true, 4)
+    }
+
+    pub(super) fn lanes(&mut self) -> Result<Vec<Lane<'_>>> {
+        ensure!(
+            self.slots.len() == 4 && self.slots.iter().all(|s| s.input.is_none()),
+            "shared lanes require external input"
+        );
+        Ok(self
+            .slots
+            .iter_mut()
+            .map(|slot| Lane {
+                session: &self.session,
+                slot,
+                width: self.width,
+                height: self.height,
+            })
+            .collect())
+    }
+
+    fn create(gpu: &Gpu, opt: &Options, mode: Mode, external: bool, count: usize) -> Result<Self> {
         let mut enc = Self {
             session: Session::new(gpu, opt, mode)?,
             slots: Vec::with_capacity(4),
@@ -244,9 +420,9 @@ impl Encoder {
             height: opt.height,
             registrations: 0,
         };
-        let count = if mode == Mode::Async { 4 } else { 1 };
         for _ in 0..count {
             enc.slots.push(Slot {
+                retained: None,
                 input: (!external)
                     .then(|| gpu.surface(opt.width, opt.height))
                     .transpose()?,
@@ -273,7 +449,7 @@ impl Encoder {
                 )?;
                 slot.event = Some(event);
             }
-            if mode != Mode::Serial {
+            if !external && mode != Mode::Serial {
                 slot.registered = slot.register(
                     &enc.session,
                     &slot.input.as_ref().context("missing pooled input")?.texture,
@@ -311,7 +487,7 @@ impl Encoder {
         &mut self,
         i: usize,
         id: u32,
-        external: Option<&::windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
+        external: Option<&ID3D11Texture2D>,
     ) -> Result<()> {
         let slot = &mut self.slots[i];
         ensure!(!slot.pending && slot.mapped.is_null(), "busy encoder slot");
@@ -326,43 +502,14 @@ impl Encoder {
             slot.registered = slot.register(&self.session, texture, self.width, self.height)?;
             self.registrations += 1;
         }
-        let mut map = NV_ENC_MAP_INPUT_RESOURCE {
-            version: NV_ENC_MAP_INPUT_RESOURCE_VER,
-            registeredResource: slot.registered,
-            ..Default::default()
-        };
-        call!(self.session, nvEncMapInputResource, &mut map)?;
-        slot.mapped = map.mappedResource;
-        let mut params = MaybeUninit::<NV_ENC_PIC_PARAMS>::zeroed();
-        let p = params.as_mut_ptr();
-        unsafe {
-            (*p).version = NV_ENC_PIC_PARAMS_VER;
-            (*p).inputWidth = self.width;
-            (*p).inputHeight = self.height;
-            (*p).inputPitch = self.width; // DirectX does not expose the physical pitch.
-            (*p).frameIdx = id;
-            (*p).inputTimeStamp = u64::from(id) + 1;
-            (*p).inputDuration = 1;
-            (*p).inputBuffer = slot.mapped;
-            (*p).outputBitstream = slot.output;
-            (*p).completionEvent = slot.completion();
-            (*p).bufferFmt = map.mappedBufferFmt;
-            (*p).pictureStruct = NV_ENC_PIC_STRUCT::NV_ENC_PIC_STRUCT_FRAME;
-            if id == 0 {
-                (*p).encodePicFlags = NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_FORCEIDR as u32
-                    | NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_OUTPUT_SPSPPS as u32;
-            }
-        }
-        call!(self.session, nvEncEncodePicture, p)?;
-        slot.pending = true;
-        Ok(())
+        slot.map_and_submit(&self.session, self.width, self.height, id)
     }
 
     // Borrow only for this synchronous operation. The caller tears down
     // this encoder on error before releasing the OS frame.
     pub(super) fn encode_borrowed(
         &mut self,
-        texture: &::windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        texture: &ID3D11Texture2D,
         id: u32,
         clock: &Clock,
         consume: impl FnOnce(&[u8]) -> Result<()>,
@@ -387,38 +534,14 @@ impl Encoder {
         clock: &Clock,
         consume: impl FnOnce(&[u8]) -> Result<()>,
     ) -> Result<(u64, usize, u32)> {
-        let slot = &mut self.slots[i];
-        ensure!(slot.pending, "empty encoder slot");
-        let mut lock = MaybeUninit::<NV_ENC_LOCK_BITSTREAM>::zeroed();
-        let p = lock.as_mut_ptr();
-        unsafe {
-            (*p).version = NV_ENC_LOCK_BITSTREAM_VER;
-            (*p).outputBitstream = slot.output;
-        }
-        call!(self.session, nvEncLockBitstream, p)?;
-        slot.pending = false;
-        slot.locked = true;
-        let timestamp = clock.now();
-        // The driver owns these bytes and guarantees their validity only
-        // until unlock. The sink cannot retain a reference across release.
-        // The API return is NVENCSTATUS. The separate per-picture hardware
-        // field is an opaque u32. Retain it for diagnostics and validate data.
-        let (bytes, hw_status, result) = unsafe {
-            ensure!(
-                (*p).outputTimeStamp == u64::from(id) + 1,
-                "NVENC timestamp mismatch at {id}"
-            );
-            let n = (*p).bitstreamSizeInBytes as usize;
-            let data = (*p).bitstreamBufferPtr;
-            ensure!(n > 0 && !data.is_null(), "empty bitstream");
-            let packet = std::slice::from_raw_parts(data.cast::<u8>(), n);
-            (n, (*p).hwEncodeStatus, consume(packet))
-        };
-        slot.release(&self.session, self.mode == Mode::Serial)?;
-        result.with_context(|| {
-            format!("invalid picture {id} (hwEncodeStatus={hw_status}, bytes={bytes})")
-        })?;
-        Ok((timestamp, bytes, hw_status))
+        self.slots[i].collect(
+            &self.session,
+            id,
+            clock,
+            self.mode == Mode::Serial,
+            false,
+            consume,
+        )
     }
 
     pub fn finish(&self) -> Result<()> {

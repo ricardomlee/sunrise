@@ -172,7 +172,7 @@ fn replace_buffers(gpu: &Gpu, chains: &[IDXGISwapChain1]) -> Result<()> {
     Ok(())
 }
 
-fn draw_tag(gpu: &Gpu, view: &ID3D11RenderTargetView, id: u32) {
+pub(super) fn draw_tag(gpu: &Gpu, view: &ID3D11RenderTargetView, id: u32) {
     let code = verify::tag(id);
     for bit in 0..16 {
         let v = if code & (1 << bit) != 0 { 1.0 } else { 0.0 };
@@ -255,7 +255,7 @@ pub(crate) fn worker_control(origin: Origin, decoder: Option<&Path>) -> Result<(
         };
         let start = clock.now();
         let index = id as usize % 3;
-        let result = if let Some(slot) = shared.get(index) {
+        let result = if let Some(slot) = shared.get_mut(index) {
             slot.transfer(|v| draw(&producer, v), submit)?
         } else {
             let texture: ID3D11Texture2D = unsafe { chains[index].GetBuffer(0)? };

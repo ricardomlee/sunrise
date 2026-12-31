@@ -276,30 +276,29 @@ impl Pacing {
     }
 }
 
-pub fn paced<T>(
-    clock: &Clock,
-    warmup: u32,
-    mut submit: impl FnMut(u32) -> Result<Option<T>>,
-) -> Result<(T, Pacing)> {
-    let timer = unsafe {
-        OwnedHandle::from_raw_handle(
-            CreateWaitableTimerExW(
-                None,
-                None,
-                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                TIMER_ALL_ACCESS.0,
-            )?
-            .0,
-        )
-    };
-    let epoch = clock.now();
-    let mut n = 0;
-    let mut warmup_skips = 0;
-    for id in 0u32.. {
-        let deadline = epoch + tick(n);
-        let remaining = deadline.saturating_sub(clock.now());
-        if remaining > 0 {
-            let handle = ::windows::Win32::Foundation::HANDLE(timer.as_raw_handle());
+pub struct Timer(OwnedHandle);
+impl Timer {
+    pub fn new() -> Result<Self> {
+        let timer = unsafe {
+            OwnedHandle::from_raw_handle(
+                CreateWaitableTimerExW(
+                    None,
+                    None,
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS.0,
+                )?
+                .0,
+            )
+        };
+        Ok(Self(timer))
+    }
+    pub fn wait_until(&self, clock: &Clock, deadline: u64) -> Result<()> {
+        loop {
+            let remaining = deadline.saturating_sub(clock.now());
+            if remaining == 0 {
+                return Ok(());
+            }
+            let handle = ::windows::Win32::Foundation::HANDLE(self.0.as_raw_handle());
             unsafe {
                 SetWaitableTimer(handle, &-(remaining as i64), 0, None, None, false)?;
                 ensure!(
@@ -308,6 +307,21 @@ pub fn paced<T>(
                 );
             }
         }
+    }
+}
+
+pub fn paced<T>(
+    clock: &Clock,
+    warmup: u32,
+    mut submit: impl FnMut(u32) -> Result<Option<T>>,
+) -> Result<(T, Pacing)> {
+    let timer = Timer::new()?;
+    let epoch = clock.now();
+    let mut n = 0;
+    let mut warmup_skips = 0;
+    for id in 0u32.. {
+        let deadline = epoch + tick(n);
+        timer.wait_until(clock, deadline)?;
         let total_skips = n - u64::from(id);
         if id == warmup {
             warmup_skips = total_skips;

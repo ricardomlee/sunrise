@@ -1,7 +1,9 @@
 //! Private ABI between the WDK callbacks and the Rust NVENC worker. Only
 //! aggregate JSON crosses this boundary. One worker lives on one thread.
+mod benchmark;
 mod shared;
 mod swapchain;
+pub(crate) use benchmark::pipeline_control;
 pub(crate) use swapchain::worker_control;
 
 use super::{

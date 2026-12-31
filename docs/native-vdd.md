@@ -11,6 +11,7 @@ experiments leave the Web host and its Parsec display manager unchanged.
 | `swapchain120` | Three unattached DXGI composition chains on the worker's device | Borrowed back buffers, the driver-facing Rust ABI, release on reuse and optional decoded frame order |
 | `shared120` | A second D3D11 device on the worker's GPU | Direct registration of reopened shared textures, including keyed mutex handoff |
 | `copy120` | Same DXGI producer as `swapchain120`, with one explicit GPU copy | Whether a private texture on the worker device works when a back buffer fails registration |
+| `pipeline120` | Four keyed shared textures on two D3D11 devices | Producer occupancy, deadlines and full encode latency with inline or asynchronous output |
 | `iddcx120` | A dedicated Sunrise IddCx output on a supported NVIDIA render adapter | Delivery cadence and acquisition-to-encode times for actual indirect-display frames |
 
 ## Run the off-screen control
@@ -103,6 +104,55 @@ includes drawing, synchronization, optional copy, worker processing and
 release. It omits the final callback because that also tears down the
 encoder and serializes JSON. Its sample count is `frames - 1`.
 
+## Compare blocking and asynchronous NVENC output
+
+Use the same release executable and FFmpeg path as above. Each command
+runs one six-second 1080p120 test after warmup. For repeated measurements,
+rotate the starting mode each round.
+
+```powershell
+& $bench pipeline120 serial --verify-ffmpeg $ffmpeg
+& $bench pipeline120 async1 --verify-ffmpeg $ffmpeg
+& $bench pipeline120 async2 --verify-ffmpeg $ffmpeg
+```
+
+All three use the same producer, four GPU textures, four NVENC output
+buffers, P3 low-latency H.264 settings, and per-frame registration of the
+reopened input. No Sunrise texture copy or readback occurs. Only this
+benchmark owns its inputs for the entire session. It does not use the
+driver ABI or extend the lifetime of any borrowed IddCx surface.
+
+| Mode | Maximum in flight | How the input becomes reusable |
+| --- | ---: | --- |
+| `serial` | 1 | The producer waits for the bitstream and releases the input inline |
+| `async1` | 1 | The output thread waits for the NVENC event, locks the completed bitstream, then releases the input |
+| `async2` | 2 | As above, with one more frame permitted while the previous output is pending |
+
+The output thread processes submissions in order. Each slot retains the
+texture and keyed mutex until unlock, unmap and unregister complete.
+The ring drains before sampling and before encoder shutdown. A burst of
+96 warmup frames exercises overlap. With FFmpeg enabled, all 96 tags
+must decode in order. Only the warmup bitstream is retained for decoding.
+
+The measured interval has 720 slots on an absolute QPC schedule.
+`timer_skips` counts elapsed periods missed before admission, including
+time spent blocked in serial mode. `busy_skips` counts due inputs
+rejected by the in-flight limit. These two counts and `frames` must add
+to 720. `window_fps` divides accepted and retired frames by six seconds
+or the actual time through the last release, whichever is longer.
+
+* `producer_occupied` measures elapsed time in a producer iteration
+  through the output handoff or inline completion. It is not CPU time.
+* `producer_to_bitstream` and `producer_to_return` start immediately
+  before drawing. They end at bitstream lock and keyed mutex release,
+  respectively, including time spent waiting on the output thread.
+* `service_over_budget` counts frames taking more than 1/120 s from
+  drawing to release. `deadline_misses` includes late starts by measuring
+  from the scheduled tick. Both counts apply only to completed frames.
+* `overlap_frames` counts measured frames started before their predecessor
+  released its input. `warmup_overlap` reports the same for the burst.
+  A shorter producer iteration alone does not imply lower video latency.
+
 ## Build the unsigned lab driver
 
 Use an x64 VS 2022 Developer PowerShell with Windows SDK 10.0.26100.0.
@@ -178,7 +228,9 @@ scanout are outside this measurement. A single input is in flight. The
 design pays registration on each image rather than retaining the OS's
 swap-chain resources across acquisitions.
 
-All cases sample about six seconds after warmup (eight frames by default).
+All cases sample about six seconds after warmup. The following fields
+describe the synchronous worker and texture controls. See above for
+the separate fixed-window measurements in `pipeline120`.
 The 120 Hz budget is 8.333 ms per frame. The timer uses one local QPC clock.
 `acquire_to_bitstream` ends at successful NVENC bitstream lock.
 `acquire_to_retire` includes bitstream checks and resource cleanup, before
