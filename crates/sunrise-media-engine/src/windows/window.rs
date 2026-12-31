@@ -314,6 +314,21 @@ impl Capture {
         self.replaced.get()
     }
 
+    // Drop queued pictures at the phase boundary. Only compare WGC
+    // timestamps with one another, never against our local start time.
+    pub fn clear_pending(&self, mut after: u64) -> Result<u64> {
+        for _ in 0..POOL_SIZE {
+            match self.pool.TryGetNextFrame() {
+                Ok(frame) => {
+                    after = after.max(u64::try_from(frame.SystemRelativeTime()?.Duration)?);
+                    frame.Close()?;
+                }
+                Err(e) if e.code().is_ok() => break,
+                Err(e) => return Err(e).context("clear WGC frame pool"),
+            }
+        }
+        Ok(after)
+    }
     pub fn acquire(
         &self,
         gpu: &Gpu,

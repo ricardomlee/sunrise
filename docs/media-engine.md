@@ -90,10 +90,9 @@ sampling interval but can straddle a frame boundary.
 
 ## Interpret the output
 
-Warmup is drained separately. Source timestamps before the sample interval
-are discarded. A monotonic QPC time base is used throughout. The reported
-times are observed wall time, including scheduling. They are not GPU kernel
-timings. Repeat trials with the same display rate, adapter and machine load.
+Warmup is drained separately. Queued WGC surfaces are returned at the phase
+boundary and new compositor timestamps must advance. Local timings use QPC
+and include scheduling. They are not GPU kernel timings. Repeat trials with the same display rate, adapter and machine load.
 
 * `result.completed_fps` counts completion intervals. `over_frame_budget`
   counts source-to-bitstream latencies above the requested frame period.
@@ -101,6 +100,12 @@ timings. Repeat trials with the same display rate, adapter and machine load.
 * `result.ms.source_to_bitstream` starts at the WGC compositor timestamp
   or immediately before an offscreen draw. It ends when the bitstream
   is locked. `acquire_to_bitstream` excludes the WGC delivery delay.
+  If any compositor timestamp is ahead of local acquisition, both
+  source-based latency distributions and `over_frame_budget` are null for
+  the entire run. Inspect `result.source_ahead_frames` and
+  `result.max_source_lead_ms` for the discrepancy. Local latency,
+  `acquire_over_frame_budget` and cadence remain valid. The tool never
+  substitutes a zero latency for such a timestamp.
 * `source_to_acquire`, `draw_or_copy_enqueue`, `register_map_submit`,
   `submit_to_lock` and `consume_release` separate the stages. Queued GPU
   work can finish in a later stage. Percentiles cannot be added together.

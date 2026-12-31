@@ -24,6 +24,7 @@ struct Run<'a> {
     capture: Option<Capture>,
     depth: usize,
     copy: bool,
+    last_source: u64,
     verification: Vec<u8>,
     watchdog: Option<&'a window::Watchdog>,
 }
@@ -70,6 +71,9 @@ impl Run<'_> {
     }
 
     fn measure(&mut self, first: usize, count: usize, window_ms: Option<u32>) -> Result<Samples> {
+        if let Some(cap) = &self.capture {
+            self.last_source = cap.clear_pending(self.last_source)?;
+        }
         let mut q = Pipeline::new(count, self.depth);
         let mut frames = Vec::with_capacity(count);
         let mut skipped = 0;
@@ -82,9 +86,8 @@ impl Run<'_> {
             .map(Capture::counts)
             .unwrap_or_default();
         let start = self.clock.now();
-        let mut after = start;
         let deadline = window_ms.map(|ms| start + u64::from(ms) * 10_000);
-        let mut progress = after;
+        let mut progress = start;
         while q.step() != Step::Done {
             if self.retire_next(&q)? {
                 let i = q.received % self.encoder.len();
@@ -117,7 +120,7 @@ impl Run<'_> {
             let id = (first + q.sent) as u32;
             let dst = self.encoder.input(i)?;
             let mut frame = if let Some(cap) = &self.capture {
-                let Some(f) = cap.acquire(self.gpu, dst, &self.clock, after)? else {
+                let Some(f) = cap.acquire(self.gpu, dst, &self.clock, self.last_source)? else {
                     skipped += 1;
                     ensure!(
                         self.clock.now() - progress < 50_000_000,
@@ -137,7 +140,7 @@ impl Run<'_> {
                     ..Default::default()
                 }
             };
-            after = frame.source;
+            self.last_source = frame.source;
             self.encoder.submit(i, id)?;
             frame.submitted = self.clock.now();
             frames.push(frame);
@@ -185,6 +188,7 @@ fn benchmark(opt: &Options, gpu: &Gpu, mode: Mode) -> Result<()> {
         capture,
         depth,
         copy: mode == Mode::Serial,
+        last_source: 0,
         verification: Vec::new(),
         watchdog: watchdog.as_ref(),
     };
@@ -214,7 +218,18 @@ fn benchmark(opt: &Options, gpu: &Gpu, mode: Mode) -> Result<()> {
     let over = sample
         .frames
         .iter()
-        .filter(|f| f.locked - f.source > budget)
+        .all(|f| f.source <= f.acquired)
+        .then(|| {
+            sample
+                .frames
+                .iter()
+                .filter(|f| f.locked - f.source > budget)
+                .count()
+        });
+    let acquire_over = sample
+        .frames
+        .iter()
+        .filter(|f| f.locked - f.acquired > budget)
         .count();
     let copied = if mode == Mode::Serial {
         sample.frames.iter().map(|f| f.bytes as u64).sum()
@@ -232,6 +247,7 @@ fn benchmark(opt: &Options, gpu: &Gpu, mode: Mode) -> Result<()> {
             "elapsed_ms":sample.elapsed_ticks as f64/10_000.,"frame_cap":opt.frames,"window_ms":opt.window_ms,
             "presents":sample.counts.presents,"occluded":sample.counts.occluded,"wgc_notifications":sample.counts.notifications,
             "wgc_replaced":sample.replaced,"wgc_skipped":sample.skipped,"wgc_short_interval":short_interval,
+            "acquire_over_frame_budget":acquire_over,
             "warmup_decoded":opt.verify.as_ref().map(|_|verify::COUNT),"over_frame_budget":over,"result":results,
         })
     );

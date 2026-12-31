@@ -59,16 +59,24 @@ pub struct Frame {
 #[cfg(any(windows, test))]
 pub fn summary(frames: &[Frame]) -> anyhow::Result<Value> {
     anyhow::ensure!(frames.len() >= 2, "not enough frames");
-    for f in frames {
+    for (i, f) in frames.iter().enumerate() {
+        anyhow::ensure!(f.bytes != 0, "empty frame {i}");
+        anyhow::ensure!(f.source != 0, "missing source timestamp at frame {i}");
         anyhow::ensure!(
-            0 < f.source
-                && f.source <= f.acquired
-                && f.acquired <= f.ready
-                && f.ready <= f.submitted
-                && f.submitted <= f.locked
-                && f.locked <= f.released
-                && f.bytes != 0,
-            "invalid timestamp or empty frame"
+            f.acquired > 0 && f.acquired <= f.ready,
+            "acquire/copy clock reversed at frame {i}"
+        );
+        anyhow::ensure!(
+            f.ready <= f.submitted,
+            "copy/submit clock reversed at frame {i}"
+        );
+        anyhow::ensure!(
+            f.submitted <= f.locked,
+            "submit/lock clock reversed at frame {i}"
+        );
+        anyhow::ensure!(
+            f.locked <= f.released,
+            "lock/release clock reversed at frame {i}"
         );
     }
     anyhow::ensure!(
@@ -78,6 +86,17 @@ pub fn summary(frames: &[Frame]) -> anyhow::Result<Value> {
         "duplicated or reordered output"
     );
     let ms = |field: fn(&Frame) -> u64| distribution(frames.iter().map(field).collect(), 10_000.);
+    // WGC supplies a compositor timestamp. A timestamp later than the
+    // local acquisition cannot describe a causal interval. Never clamp it
+    // to zero, wrap unsigned subtraction or discard the entire run.
+    let ahead = frames.iter().filter(|f| f.source > f.acquired).count();
+    let max_lead = frames
+        .iter()
+        .map(|f| f.source.saturating_sub(f.acquired))
+        .max()
+        .unwrap();
+    let source_to_acquire = (ahead == 0).then(|| ms(|f| f.acquired - f.source));
+    let source_to_bitstream = (ahead == 0).then(|| ms(|f| f.locked - f.source));
     let elapsed = frames.last().unwrap().released - frames[0].released;
     anyhow::ensure!(elapsed > 0, "empty sample interval");
     let bytes = frames.iter().map(|f| f.bytes as u64).sum::<u64>();
@@ -87,15 +106,17 @@ pub fn summary(frames: &[Frame]) -> anyhow::Result<Value> {
     }
     Ok(json!({
         "hw_status_counts":hardware,
+        "source_ahead_frames":ahead,
+        "max_source_lead_ms":max_lead as f64/10_000.,
         "frames":frames.len(), "bytes":bytes,
         "completed_fps":(frames.len()-1) as f64 * 10_000_000. / elapsed as f64,
         "ms":{
-            "source_to_acquire":ms(|f|f.acquired-f.source),
+            "source_to_acquire":source_to_acquire,
             "draw_or_copy_enqueue":ms(|f|f.ready-f.acquired),
             "register_map_submit":ms(|f|f.submitted-f.ready),
             "submit_to_lock":ms(|f|f.locked-f.submitted),
             "consume_release":ms(|f|f.released-f.locked),
-            "source_to_bitstream":ms(|f|f.locked-f.source),
+            "source_to_bitstream":source_to_bitstream,
             "acquire_to_bitstream":ms(|f|f.locked-f.acquired),
             "source_gap":distribution(frames.windows(2).map(|p|p[1].source-p[0].source).collect(),10_000.),
             "completion_gap":distribution(frames.windows(2).map(|p|p[1].released-p[0].released).collect(),10_000.),
@@ -132,6 +153,20 @@ mod tests {
         assert_eq!(d["ms"]["source_gap"]["p50"], 10.);
         assert_eq!(d["ms"]["source_to_bitstream"]["p95"], 3.);
         assert_eq!(d["ms"]["acquire_to_bitstream"]["p99"], 2.);
+    }
+    #[test]
+    fn reports_clock_lead_without_inventing_capture_latency() {
+        let late = Frame {
+            source: 145_001,
+            ..sample(100_001)
+        };
+        let d = summary(&[sample(1), late]).unwrap();
+        assert_eq!(d["source_ahead_frames"], 1);
+        assert_eq!(d["max_source_lead_ms"], 3.5);
+        assert!(d["ms"]["source_to_bitstream"].is_null());
+        assert!(d["ms"]["source_to_acquire"].is_null());
+        assert_eq!(d["ms"]["acquire_to_bitstream"]["p99"], 2.);
+        assert_eq!(d["completed_fps"], 100.);
     }
     #[test]
     fn rejects_duplicate_and_invalid_clock() {
