@@ -15,6 +15,7 @@ const USAGE: &str = "\
 sunrise-media-engine [--source gpu|window] [--mode serial|pooled|async|all]
     [--width 1920] [--height 1080] [--fps 120] [--mbps 24]
     [--warmup 60] [--frames 600] [--depth 2] [--verify-ffmpeg PATH]
+    [--window-ms 3000]
 sunrise-media-engine --replay FILE.h264 [--frames 600] [--warmup 60]
 
 gpu renders into encoder surfaces as fast as possible. window captures only
@@ -45,6 +46,7 @@ struct Options {
     depth: usize,
     replay: Option<PathBuf>,
     verify: Option<PathBuf>,
+    window_ms: Option<u32>,
 }
 
 impl Options {
@@ -61,6 +63,7 @@ impl Options {
             depth: 2,
             replay: None,
             verify: None,
+            window_ms: None,
         };
         let mut hardware = false;
         while let Some(flag) = args.next() {
@@ -91,6 +94,7 @@ impl Options {
                 "--height" => opt.height = v.parse()?,
                 "--fps" => opt.fps = v.parse()?,
                 "--mbps" => opt.mbps = v.parse()?,
+                "--window-ms" => opt.window_ms = Some(v.parse()?),
                 "--frames" => opt.frames = v.parse()?,
                 "--warmup" => opt.warmup = v.parse()?,
                 "--depth" => opt.depth = v.parse()?,
@@ -116,6 +120,12 @@ impl Options {
             "invalid frame count"
         );
         ensure!((1..=4).contains(&opt.depth), "depth must be 1..4");
+        if let Some(limit) = opt.window_ms {
+            ensure!(
+                opt.source == Source::Window && (100..=300_000).contains(&limit),
+                "--window-ms requires window source and 100..300000 ms"
+            );
+        }
         if let Some(path) = &opt.verify {
             ensure!(
                 path.is_absolute() && opt.warmup >= 8,
@@ -149,6 +159,8 @@ mod tests {
     fn rejects_invalid_workloads() {
         for args in [
             "--height 721",
+            "--window-ms 2000",
+            "--source window --window-ms 0",
             "--depth 0",
             "--depth 5",
             "--frames 1",

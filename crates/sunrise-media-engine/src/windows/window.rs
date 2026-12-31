@@ -12,7 +12,7 @@ use ::windows::{
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
     },
     Win32::{
-        Foundation::{HINSTANCE, HWND},
+        Foundation::{DXGI_STATUS_OCCLUDED, HINSTANCE, HWND},
         Graphics::{
             Direct3D11::ID3D11Texture2D,
             Dxgi::{Common::*, *},
@@ -64,6 +64,7 @@ fn animate(
     width: u32,
     height: u32,
     stop: &AtomicBool,
+    activity: &Activity,
     tx: mpsc::SyncSender<GraphicsCaptureItem>,
 ) -> Result<()> {
     let _apartment = Apartment::enter()?;
@@ -126,10 +127,30 @@ fn animate(
             ensure!(IsWindow(Some(window.0)).as_bool(), "test window closed");
         }
         gpu.draw(&view, width, height, id);
-        unsafe { chain.Present(1, DXGI_PRESENT(0)).ok()? };
+        let status = unsafe { chain.Present(1, DXGI_PRESENT(0)) };
+        status.ok()?;
+        if status == DXGI_STATUS_OCCLUDED {
+            activity.occluded.fetch_add(1, Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(10));
+        } else {
+            activity.presents.fetch_add(1, Ordering::Relaxed);
+        }
         id += 1;
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct Activity {
+    presents: AtomicU64,
+    occluded: AtomicU64,
+    notifications: AtomicU64,
+}
+#[derive(Default, Clone, Copy)]
+pub struct Counts {
+    pub presents: u64,
+    pub occluded: u64,
+    pub notifications: u64,
 }
 
 struct Presenter {
@@ -137,11 +158,11 @@ struct Presenter {
     task: Option<JoinHandle<Result<()>>>,
 }
 impl Presenter {
-    fn start(w: u32, h: u32) -> Result<(Self, GraphicsCaptureItem)> {
+    fn start(w: u32, h: u32, activity: Arc<Activity>) -> Result<(Self, GraphicsCaptureItem)> {
         let (tx, rx) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
-        let task = thread::spawn(move || animate(w, h, &stopping, tx));
+        let task = thread::spawn(move || animate(w, h, &stopping, &activity, tx));
         let mut presenter = Self {
             stop,
             task: Some(task),
@@ -215,6 +236,7 @@ pub struct Capture {
     pool: Direct3D11CaptureFramePool,
     token: i64,
     available: Arc<Event>,
+    activity: Arc<Activity>,
     replaced: std::cell::Cell<u64>,
     width: i32,
     height: i32,
@@ -225,7 +247,8 @@ impl Capture {
     pub fn start(gpu: &Gpu, w: u32, h: u32) -> Result<Self> {
         ensure!(GraphicsCaptureSession::IsSupported()?, "WGC unsupported");
         eprintln!("window: start presenter");
-        let (presenter, item) = Presenter::start(w, h)?;
+        let activity = Arc::new(Activity::default());
+        let (presenter, item) = Presenter::start(w, h, activity.clone())?;
         let size = item.Size()?;
         ensure!(
             size.Width == w as i32 && size.Height == h as i32,
@@ -252,15 +275,20 @@ impl Capture {
         // on the encoder or leave an outstanding surface during shutdown.
         let available = Arc::new(Event::new()?);
         let signal = available.clone();
+        let events = activity.clone();
         let token = pool.FrameArrived(&TypedEventHandler::<
             Direct3D11CaptureFramePool,
             IInspectable,
-        >::new(move |_, _| signal.signal()))?;
+        >::new(move |_, _| {
+            events.notifications.fetch_add(1, Ordering::Relaxed);
+            signal.signal()
+        }))?;
         let cap = Self {
             session,
             pool,
             token,
             available,
+            activity,
             replaced: std::cell::Cell::new(0),
             width: size.Width,
             height: size.Height,
@@ -274,6 +302,13 @@ impl Capture {
 
     pub fn event(&self) -> &Event {
         &self.available
+    }
+    pub fn counts(&self) -> Counts {
+        Counts {
+            presents: self.activity.presents.load(Ordering::Relaxed),
+            occluded: self.activity.occluded.load(Ordering::Relaxed),
+            notifications: self.activity.notifications.load(Ordering::Relaxed),
+        }
     }
     pub fn replaced(&self) -> u64 {
         self.replaced.get()

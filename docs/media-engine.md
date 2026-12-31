@@ -15,7 +15,7 @@ toolkit, virtual screen, RDP session or NVIDIA SDK installation is needed.
 cargo build --locked --release -p sunrise-media-engine
 $bench = ".\target\release\sunrise-media-engine.exe"
 & $bench --source gpu --mode all --warmup 60 --frames 600
-& $bench --source window --mode all --warmup 60 --frames 600
+& $bench --source window --mode all --warmup 8 --window-ms 3000 --frames 600
 & $bench --source gpu --mode async --depth 1
 & $bench --source gpu --mode async --depth 4
 ```
@@ -52,7 +52,8 @@ $ffmpeg = (Get-Command ffmpeg.exe -CommandType Application).Source
   event. The owner drains at most two available surfaces, copies the newest
   one on the GPU and returns both before submitting to NVENC. No captured
   surface is retained by the callback. The display, compositor and WGC can
-  limit the observed frame rate. A 120 fps time base does not create 120 distinct frames per second.
+  limit the observed frame rate. A 120 fps time base does not create 120
+  distinct frames per second.
   Setup and teardown milestones go to stderr, outside the measured loop.
   A stalled event wait fails after five seconds. If a graphics call hangs,
   a watchdog checks completion counts every ten seconds and exits this
@@ -70,6 +71,22 @@ Every mode maps the input for NVENC on each submission and unmaps after
 completion. No mapped texture is reused by D3D11. The consumer cannot retain
 a borrowed packet after unlock. Driver-internal format conversion, copies
 and driver allocations are outside the benchmark's accounting.
+
+## Time-limited window samples
+
+For an unknown or slow display, `--window-ms` sets a wall-time target per
+mode. The benchmark stops accepting pictures once a completion reaches the
+target (minimum two completions) or `--frames` is reached. It then drains
+accepted work. Startup, warmup, teardown and optional decoding are separate.
+Use `elapsed_ms` and `result.frames` for the actual sample size. With fewer
+than 100 samples the nearest-rank P99 is the maximum and is not a stable
+tail estimate.
+
+Compare successful non-occluded Present calls (`presents`), occlusion status
+returns (`occluded`), callback counts (`wgc_notifications`), WGC timestamp
+spacing (`result.ms.source_gap`) and completed pictures. Present calls and
+callbacks are not proof of physical scanout. These counters use the same
+sampling interval but can straddle a frame boundary.
 
 ## Interpret the output
 

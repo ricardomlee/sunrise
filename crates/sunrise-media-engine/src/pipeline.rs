@@ -38,6 +38,11 @@ impl Pipeline {
             Step::Either
         }
     }
+    /// Close admission without losing any accepted work.
+    pub fn drain(&mut self) {
+        self.total = self.sent;
+    }
+
     pub fn submitted(&mut self) {
         debug_assert!(matches!(self.step(), Step::Submit | Step::Either));
         self.sent += 1;
@@ -52,6 +57,24 @@ impl Pipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn time_limit_stops_admission_and_retires_every_submission() {
+        for depth in 1..=4 {
+            let mut q = Pipeline::new(500, depth);
+            for _ in 0..depth {
+                q.submitted();
+            }
+            q.retired();
+            q.drain();
+            for _ in 1..depth {
+                assert_eq!(q.step(), Step::Retire);
+                q.retired();
+            }
+            assert_eq!(q.step(), Step::Done);
+            assert_eq!(q.received, depth);
+        }
+    }
+
     #[test]
     fn never_recycles_in_flight_and_drains_in_order() {
         for depth in 1..=4 {

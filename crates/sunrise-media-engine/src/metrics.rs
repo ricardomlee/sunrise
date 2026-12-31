@@ -97,6 +97,7 @@ pub fn summary(frames: &[Frame]) -> anyhow::Result<Value> {
             "consume_release":ms(|f|f.released-f.locked),
             "source_to_bitstream":ms(|f|f.locked-f.source),
             "acquire_to_bitstream":ms(|f|f.locked-f.acquired),
+            "source_gap":distribution(frames.windows(2).map(|p|p[1].source-p[0].source).collect(),10_000.),
             "completion_gap":distribution(frames.windows(2).map(|p|p[1].released-p[0].released).collect(),10_000.),
         }
     }))
@@ -128,6 +129,7 @@ mod tests {
         let d = summary(&[sample(1), sample(100001), sample(200001)]).unwrap();
         assert_eq!(d["completed_fps"], 100.);
         assert_eq!(d["hw_status_counts"]["2"], 3);
+        assert_eq!(d["ms"]["source_gap"]["p50"], 10.);
         assert_eq!(d["ms"]["source_to_bitstream"]["p95"], 3.);
         assert_eq!(d["ms"]["acquire_to_bitstream"]["p99"], 2.);
     }

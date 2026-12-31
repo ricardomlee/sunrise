@@ -35,6 +35,8 @@ struct Samples {
     skipped: u64,
     registrations: usize,
     allocations: u64,
+    elapsed_ticks: u64,
+    counts: window::Counts,
 }
 
 impl Run<'_> {
@@ -67,14 +69,21 @@ impl Run<'_> {
         }
     }
 
-    fn measure(&mut self, first: usize, count: usize) -> Result<Samples> {
+    fn measure(&mut self, first: usize, count: usize, window_ms: Option<u32>) -> Result<Samples> {
         let mut q = Pipeline::new(count, self.depth);
         let mut frames = Vec::with_capacity(count);
         let mut skipped = 0;
         let registrations = self.encoder.registrations;
         let replaced = self.capture.as_ref().map_or(0, Capture::replaced);
         let allocations = metrics::allocations();
-        let mut after = self.clock.now();
+        let before = self
+            .capture
+            .as_ref()
+            .map(Capture::counts)
+            .unwrap_or_default();
+        let start = self.clock.now();
+        let mut after = start;
+        let deadline = window_ms.map(|ms| start + u64::from(ms) * 10_000);
         let mut progress = after;
         while q.step() != Step::Done {
             if self.retire_next(&q)? {
@@ -96,6 +105,9 @@ impl Run<'_> {
                 frame.released = self.clock.now();
                 progress = frame.released;
                 q.retired();
+                if q.received >= 2 && deadline.is_some_and(|end| progress >= end) {
+                    q.drain();
+                }
                 if let Some(watchdog) = self.watchdog {
                     watchdog.progress(first + q.received);
                 }
@@ -131,8 +143,19 @@ impl Run<'_> {
             frames.push(frame);
             q.submitted();
         }
+        let end = self
+            .capture
+            .as_ref()
+            .map(Capture::counts)
+            .unwrap_or_default();
         Ok(Samples {
             frames,
+            elapsed_ticks: progress - start,
+            counts: window::Counts {
+                presents: end.presents - before.presents,
+                occluded: end.occluded - before.occluded,
+                notifications: end.notifications - before.notifications,
+            },
             peak: q.peak,
             skipped,
             replaced: self.capture.as_ref().map_or(0, Capture::replaced) - replaced,
@@ -170,11 +193,11 @@ fn benchmark(opt: &Options, gpu: &Gpu, mode: Mode) -> Result<()> {
     if watchdog.is_some() {
         eprintln!("window: warmup");
     }
-    run.measure(0, opt.warmup)?;
+    run.measure(0, opt.warmup, None)?;
     if watchdog.is_some() {
         eprintln!("window: measure");
     }
-    let sample = run.measure(opt.warmup, opt.frames)?;
+    let sample = run.measure(opt.warmup, opt.frames, opt.window_ms)?;
     let short_interval = run.capture.take().map(|cap| cap.requested_short_interval);
     if watchdog.is_some() {
         eprintln!("window: flush encoder");
@@ -206,6 +229,8 @@ fn benchmark(opt: &Options, gpu: &Gpu, mode: Mode) -> Result<()> {
             "mbps_target":opt.mbps,"warmup":opt.warmup,"depth":depth,"in_flight_peak":sample.peak,
             "registered_at_setup":setup_registrations,"registrations_in_run":sample.registrations,
             "owner_rust_allocations":sample.allocations,"bitstream_copy_bytes":copied,
+            "elapsed_ms":sample.elapsed_ticks as f64/10_000.,"frame_cap":opt.frames,"window_ms":opt.window_ms,
+            "presents":sample.counts.presents,"occluded":sample.counts.occluded,"wgc_notifications":sample.counts.notifications,
             "wgc_replaced":sample.replaced,"wgc_skipped":sample.skipped,"wgc_short_interval":short_interval,
             "warmup_decoded":opt.verify.as_ref().map(|_|verify::COUNT),"over_frame_budget":over,"result":results,
         })
