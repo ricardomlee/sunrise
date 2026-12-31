@@ -250,6 +250,10 @@ def check_performance(page, transport, already_open=False):
         page.locator("#perf-" + name, has_text="ms").wait_for(timeout=4000)
     unit = "帧" if transport == "WebCodecs" else "ms"
     page.locator("#perf-buffer", has_text=unit).wait_for(timeout=4000)
+    if transport == "WebRTC":
+        page.locator("#perf-submit", has_text="ms").wait_for(timeout=4500)
+    else:
+        assert not page.locator("#perf-submit").is_visible()
     assert page.locator("#perf-ice").is_visible() == (transport == "WebRTC")
     assert page.locator("#control").is_hidden()
     assert page.locator("#sound").is_hidden()

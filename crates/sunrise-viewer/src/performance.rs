@@ -44,6 +44,7 @@ fn us(s: &str) -> Option<f64> {
 #[derive(Default)]
 struct Playback {
     decode: Mean,
+    before_composition: Mean,
     render: Mean,
     skipped: u32,
     max_queue: u32,
@@ -116,9 +117,11 @@ impl Session {
             if http {
                 "画布绘制"
             } else {
-                "预计显示等待"
+                "提交 → 预计显示"
             },
         );
+        show("perf-submit-label", !http);
+        show("perf-submit", !http);
         text(
             "perf-skip-label",
             if http {
@@ -141,6 +144,7 @@ impl Session {
             "perf-buffer",
             "perf-decode",
             "perf-render",
+            "perf-submit",
             "perf-probe",
             "perf-skip",
         ] {
@@ -154,20 +158,24 @@ impl Session {
                 let Some(s) = weak.upgrade() else { return };
                 s.callback_id.take();
                 if let Some(display) = number(&meta, "expectedDisplayTime") {
-                    if let Some(present) = number(&meta, "presentationTime") {
-                        s.playback.borrow_mut().render.add(display - present);
+                    let paint = Paint {
+                        at: display,
+                        received: number(&meta, "receiveTime"),
+                        decode: number(&meta, "processingDuration").map(|seconds| seconds * 1000.),
+                        render_start: number(&meta, "presentationTime"),
+                    };
+                    let mut playback = s.playback.borrow_mut();
+                    if let Some((before, after)) = paint.composition_split() {
+                        playback.before_composition.add(before);
+                        playback.render.add(after);
+                    } else if paint.received.is_none() {
+                        // Some browsers omit receiveTime but still expose rendering.
+                        if let Some(present) = paint.render_start {
+                            playback.render.add(display - present);
+                        }
                     }
                     if let Some(stamp) = number(&meta, "rtpTimestamp") {
-                        s.probes.borrow_mut().present(
-                            stamp as u64,
-                            Paint {
-                                at: display,
-                                received: number(&meta, "receiveTime"),
-                                decode: number(&meta, "processingDuration")
-                                    .map(|seconds| seconds * 1000.),
-                                render_start: number(&meta, "presentationTime"),
-                            },
-                        );
+                        s.probes.borrow_mut().present(stamp as u64, paint);
                     }
                 }
                 s.watch();
@@ -511,6 +519,7 @@ impl Remote {
             text("perf-buffer", &format!("{} 帧", playback.max_queue));
             s.skips(Some(playback.skipped));
         } else {
+            ms("perf-submit", playback.before_composition.value());
             s.collect(&link.peer);
         }
     }

@@ -68,7 +68,7 @@ def host_link(process, counts):
     return item
 
 
-def trial(browser, link, source, fps, route, seconds):
+def trial(browser, link, source, fps, route, seconds, playout):
     # The normal signed-in browser is never used. Record only numeric probe
     # ids and counters, never credentials, video payloads or input events.
     page = browser.new_page(viewport={"width": 1920, "height": 1080})
@@ -101,6 +101,8 @@ def trial(browser, link, source, fps, route, seconds):
     page.on("pageerror", lambda _: faults.append(True))
     stage = "open viewer"
     try:
+        if playout:
+            page.add_init_script(path=Path(__file__).with_name("rtc-playout.js"))
         page.goto(origin)
         page.locator("#settings").click()
         page.locator("#quality").select_option(f"game{fps}")
@@ -161,10 +163,13 @@ def trial(browser, link, source, fps, route, seconds):
             if (Number.isFinite(n)) plays.push(n);
           }).observe(el, {childList:true});
         }""")
+        if playout:
+            page.evaluate("startRtcSample()")
         recording = True
         stage = "measure"
         page.wait_for_timeout(seconds * 1000)
         recording = False
+        rtc = page.evaluate("endRtcSample()") if playout else None
         plays = page.evaluate("plays.slice()")
         page.wait_for_timeout(1800)
         rows = [row for key, row in page.evaluate("Array.from(samples)") if key in probes]
@@ -184,7 +189,13 @@ def trial(browser, link, source, fps, route, seconds):
                       play_fps=round(statistics.mean(plays), 2),
                       skipped=sum(int(x[-1]) for x in intervals),
                       latency_ms=summary)
-        if not rows:
+        if rtc:
+            result.update(playout=playout, rtc=rtc)
+            if rtc["negotiated"] != (playout == "immediate"):
+                result["failure"] = "playout extension negotiation mismatch"
+            elif not rtc["ms"]["total"]:
+                result["failure"] = "no valid presentation samples"
+        if not rows and not rtc:
             result["failure"] = "no matching samples"
         stage = "stop host session"
         with page.expect_response(lambda r: r.url == origin+"/stop" and r.status == 204):
@@ -206,6 +217,8 @@ def main():
     parser.add_argument("--seconds", type=int, default=30)
     parser.add_argument("--fps", type=int, choices=(60, 120), help="isolate a single game rate")
     parser.add_argument("--route", choices=("WebCodecs", "WebRTC"), help="isolate one playback path")
+    parser.add_argument("--rtc-playout", choices=("baseline", "immediate"),
+                        help="WebRTC only: measure all callbacks, with or without the RTP hint")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--gpu", type=Path, help="60 frames of 1080p raw I420, offscreen")
     mode.add_argument("--window", type=Path, help="same input, show and capture our own popup")
@@ -216,8 +229,14 @@ def main():
         parser.error("expected 6..60 seconds")
     if args.replay and args.fps == 120:
         parser.error("replay sanity test uses the 60 fps profile")
+    if args.rtc_playout:
+        if args.route == "WebCodecs":
+            parser.error("--rtc-playout requires WebRTC")
+        args.route = "WebRTC"
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("SUNRISE_")}
     command = [str(args.host.resolve(strict=True))]
+    if args.rtc_playout == "immediate":
+        command.append("--rtc-immediate")
     browser_path = str(args.chrome.resolve(strict=True))
     with tempfile.TemporaryDirectory(dir="target") as tmp:
         if args.replay:
@@ -256,7 +275,8 @@ def main():
                             if args.route and route != args.route:
                                 continue
                             try:
-                                report = trial(browser, link, source, fps, route, args.seconds)
+                                report = trial(browser, link, source, fps, route, args.seconds,
+                                               args.rtc_playout)
                             except Exception as exc:
                                 # No Playwright stack traces containing private URLs or key values.
                                 reason = str(exc) if type(exc) in (RuntimeError, ValueError) else type(exc).__name__

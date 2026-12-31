@@ -11,6 +11,7 @@ use str0m::{
     change::SdpOffer,
     media::{MediaKind, MediaTime},
     net::{Protocol, Receive},
+    rtp::Extension,
 };
 use tokio::net::UdpSocket;
 
@@ -21,7 +22,7 @@ fn allowed(local: IpAddr, peer: IpAddr) -> bool {
     matches!(peer,IpAddr::V4(ip) if super::tailnet(ip))
 }
 
-pub fn accept(addr: SocketAddr, sdp: &str) -> Result<(Rtc, String)> {
+pub fn accept(addr: SocketAddr, sdp: &str, immediate: bool) -> Result<(Rtc, String)> {
     let mut descriptions = sdp.lines().filter(|l| l.starts_with("m="));
     ensure!(
         descriptions
@@ -32,11 +33,15 @@ pub fn accept(addr: SocketAddr, sdp: &str) -> Result<(Rtc, String)> {
         "expected a single receive-only video transceiver"
     );
     let offer = SdpOffer::from_sdp_string(sdp)?;
-    let mut rtc = RtcConfig::new()
+    let mut config = RtcConfig::new()
         .set_ice_lite(true)
         .clear_codecs()
-        .enable_h264(true)
-        .build(Instant::now());
+        .enable_h264(true);
+    if immediate {
+        // Local preference only. The SDP API negotiates the peer's actual ID.
+        config = config.set_extension(5, Extension::PlayoutDelay);
+    }
+    let mut rtc = config.build(Instant::now());
     rtc.add_local_candidate(Candidate::host(addr, "udp")?)
         .context("unusable WebRTC address")?;
     let answer = rtc.sdp_api().accept_offer(offer)?.to_sdp_string();
@@ -86,7 +91,14 @@ pub async fn run(mut rtc: Rtc, socket: UdpSocket, source: Stream) -> Result<()> 
                             .find(|p| p.spec().format.packetization_mode == Some(1))
                             .context("H264 mode 1 not negotiated")?
                             .pt();
-                        track = Some((m.mid, pt));
+                        let immediate = source.stats.game
+                            && rtc
+                                .media(m.mid)
+                                .and_then(|media| {
+                                    media.remote_extmap().id_of(Extension::PlayoutDelay)
+                                })
+                                .is_some();
+                        track = Some((m.mid, pt, immediate));
                     }
                     Event::Connected => tracing::info!("WebRTC connected"),
                     Event::KeyframeRequest(_) => {
@@ -121,11 +133,17 @@ pub async fn run(mut rtc: Rtc, socket: UdpSocket, source: Stream) -> Result<()> 
             frame=async {feed.as_mut().unwrap().frames.recv().await}, if feed.is_some()=>{
                 let frame=frame.context("capture worker stopped")??;
                 let now=Instant::now();
-                let (mid,pt)=track.context("no track")?;
+                let (mid,pt,immediate)=track.context("no track")?;
                 // Use the exact 32-bit RTP timestamp the browser sees for this access unit.
                 let ticks=(now.duration_since(start).as_micros()*90/1000) as u64;
                 source.stats.meter.record(frame.timing, frame.ready, u64::from(ticks as u32));
-                rtc.writer(mid).context("missing writer")?.write(pt,now,MediaTime::from_90khz(ticks),frame.data)?;
+                let mut writer=rtc.writer(mid).context("missing writer")?;
+                if immediate {
+                    // Request no smoothing, including after an IDR or a lost first packet.
+                    let zero = MediaTime::from_hundredths(0);
+                    writer = writer.playout_delay(zero, zero);
+                }
+                writer.write(pt,now,MediaTime::from_90khz(ticks),frame.data)?;
                 deadline=now+Duration::from_secs(10);
             }
             _=tokio::time::sleep_until(timeout.min(deadline).into())=>{
@@ -160,7 +178,7 @@ mod tests {
             "m=video 9\na=recvonly\nm=audio 9",
             "m=video 9\na=sendonly",
         ] {
-            assert!(accept("127.0.0.1:1234".parse().unwrap(), sdp).is_err());
+            assert!(accept("127.0.0.1:1234".parse().unwrap(), sdp, false).is_err());
         }
     }
 }
@@ -175,6 +193,12 @@ mod rtc_smoke {
     #[ignore = "set SUNRISE_H264_PATH to an inspected Annex B file"]
     async fn udp_round_trip() -> Result<()> {
         str0m::crypto::from_feature_flags().install_process_default();
+        round_trip(false, true).await?;
+        round_trip(true, false).await?;
+        round_trip(true, true).await
+    }
+
+    async fn round_trip(immediate: bool, supports_delay: bool) -> Result<()> {
         let occupied = UdpSocket::bind("127.0.0.1:0").await?;
         let host =
             crate::media_socket(std::net::Ipv4Addr::LOCALHOST, occupied.local_addr()?.port())
@@ -182,10 +206,11 @@ mod rtc_smoke {
         assert_ne!(host.local_addr()?, occupied.local_addr()?);
         let viewer = UdpSocket::bind("127.0.0.1:0").await?;
         let local = viewer.local_addr()?;
-        let mut peer = RtcConfig::new()
-            .clear_codecs()
-            .enable_h264(true)
-            .build(Instant::now());
+        let mut config = RtcConfig::new().clear_codecs().enable_h264(true);
+        if supports_delay {
+            config = config.set_extension(7, Extension::PlayoutDelay);
+        }
+        let mut peer = config.build(Instant::now());
         peer.add_local_candidate(Candidate::host(local, "udp")?)
             .unwrap();
         let mut negotiation = peer.sdp_api();
@@ -198,17 +223,23 @@ mod rtc_smoke {
             .filter(|l| !l.starts_with("a=candidate:") && *l != "a=end-of-candidates")
             .map(|s| format!("{s}\r\n"))
             .collect::<String>();
-        let (rtc, answer) = accept(host.local_addr()?, &sdp)?;
+        let (rtc, answer) = accept(host.local_addr()?, &sdp, immediate)?;
+        let negotiated = immediate && supports_delay;
+        assert_eq!(
+            answer
+                .contains("a=extmap:7 http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"),
+            negotiated
+        );
         peer.sdp_api()
             .accept_answer(pending, SdpAnswer::from_sdp_string(&answer)?)?;
         tokio::select! {
-            result=run(rtc,host,Stream::new(crate::video::Source::File,Default::default()))=>{result?;bail!("host exited before 30 frames");}
-            result=read_frames(peer,viewer)=>result,
+            result=run(rtc,host,Stream::new(crate::video::Source::File,crate::video::Quality::Game60))=>{result?;bail!("host exited before 30 frames");}
+            result=read_frames(peer,viewer,negotiated)=>result,
             _=tokio::time::sleep(Duration::from_secs(8))=>bail!("loopback timeout"),
         }
     }
 
-    async fn read_frames(mut peer: Rtc, viewer: UdpSocket) -> Result<()> {
+    async fn read_frames(mut peer: Rtc, viewer: UdpSocket, negotiated: bool) -> Result<()> {
         let mut bytes = Vec::new();
         let mut frames = 0;
         let mut buffer = [0u8; 4096];
@@ -218,6 +249,9 @@ mod rtc_smoke {
                     viewer.send_to(&p.contents, p.destination).await?;
                 }
                 Output::Event(Event::MediaData(d)) => {
+                    let expected = negotiated.then(|| MediaTime::from_hundredths(0));
+                    assert_eq!(d.ext_vals.play_delay_min, expected);
+                    assert_eq!(d.ext_vals.play_delay_max, expected);
                     bytes.extend_from_slice(&d.data);
                     frames += 1;
                 }

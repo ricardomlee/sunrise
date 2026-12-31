@@ -74,6 +74,20 @@ pub struct Paint {
     pub render_start: Option<f64>,
 }
 
+impl Paint {
+    /// Two endpoints in the same browser clock, both from this frame.
+    /// The first leg already contains decode. getStats jitter starts at
+    /// the first packet, so it must never be subtracted from this span.
+    pub fn composition_split(self) -> Option<(f64, f64)> {
+        let received = self.received?;
+        let submitted = self.render_start?;
+        let before = submitted - received;
+        let after = self.at - submitted;
+        (received >= 0. && before >= 0. && after >= 0. && (before + after).is_finite())
+            .then_some((before, after))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Trace {
     pub id: u32,

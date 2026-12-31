@@ -125,6 +125,7 @@ struct Options {
     remote: bool,
     audio: bool,
     input: bool,
+    rtc_immediate: bool,
     mode: Mode,
 }
 
@@ -136,6 +137,7 @@ impl Options {
                 "--tailscale" => opts.remote = true,
                 "--audio" => opts.audio = true,
                 "--allow-input" => opts.input = true,
+                "--rtc-immediate" => opts.rtc_immediate = true,
                 "--bench-gpu"
                 | "--bench-window"
                 | "--parsec"
@@ -157,7 +159,7 @@ impl Options {
                     };
                 }
                 _ => anyhow::bail!(
-                    "usage: sunrise-web [--tailscale] [--audio] [--allow-input] [--parsec | --manage-parsec] | --check-parsec | --probe-parsec | --check-managed-parsec | --probe-managed-parsec | --bench-gpu | --bench-window"
+                    "usage: sunrise-web [--rtc-immediate] [--tailscale] [--audio] [--allow-input] [--parsec | --manage-parsec] | --check-parsec | --probe-parsec | --check-managed-parsec | --probe-managed-parsec | --bench-gpu | --bench-window"
                 ),
             }
         }
@@ -335,6 +337,7 @@ async fn offer(
             .local_addr()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
         &sdp,
+        host.options.rtc_immediate && stream.stats.game,
     )
     .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
     let id = host.start(
@@ -508,6 +511,9 @@ mod tests {
         for flag in ["--bench-gpu", "--bench-window"] {
             let mode = Options::parse([flag.into()].into_iter()).unwrap().mode;
             assert!(mode.benchmark() && !mode.diagnostic());
+            let opts = Options::parse([flag.into(), "--rtc-immediate".into()].into_iter()).unwrap();
+            assert!(opts.rtc_immediate && opts.mode == mode);
+            assert!(!opts.remote && !opts.audio && !opts.input);
             for other in [
                 "--tailscale",
                 "--allow-input",

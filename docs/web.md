@@ -130,6 +130,13 @@ Selecting game mode never grants input or sound.
   encoding, keeping reference frames intact. Game mode requests a zero
   WebRTC jitter buffer target where supported. The browser determines actual
   buffering. Automatic WebCodecs fallback keeps the same game preset.
+  The host flag `--rtc-immediate` additionally offers the negotiated
+  [RTP playout delay extension](https://webrtc.googlesource.com/src/+/refs/heads/main/docs/native-code/rtp-hdrext/playout-delay/README.md)
+  in game mode. When the receiver supports it, each video frame requests
+  a 0–0 ms playout range. This asks the receiver to minimize smoothing.
+  The browser may still queue pictures, and jitter can cause more drops.
+  The switch is off by default and does not affect other profiles, change
+  browser settings or grant remote access. An unsupported peer still plays.
   Under load the viewer can skip painting stale decoded images. It still
   decodes the H.264 reference chain and closes each frame.
 - Every five seconds the game path logs encoded fps, the rate of frames
@@ -152,7 +159,7 @@ means a measurement is unavailable or still warming up.
 | 编码均值 / 峰值 | Mean and maximum native encoder call time over the interval. FFmpeg exposes only the combined source call time because it can prefeed several inputs. |
 | 主机排队 / 主机跳采 | Time from encoder return to dequeue by the video transport, and game ticks skipped while its one-frame channel was full. |
 | 控制 / ICE 往返 | Round trip over the authenticated companion WebSocket and the selected WebRTC candidate pair when available. The two can take different paths. |
-| WebRTC | Mean jitter buffer residence and decode time from separate interval counters, estimated wait from compositor submission to expected display, and dropped frames. |
+| WebRTC | 收齐 → 提交合成 spans receipt of the last packet through submission for composition, including decode. 提交 → 预计显示 spans submission through estimated display. The jitter and decode rows use separate receiver counters and overlap these intervals. |
 | WebCodecs | Peak decoder queue at submission, time from submission to output callback, synchronous canvas draw time and skipped paints. |
 
 **探测往返** sends a marker without injecting input. With control enabled,
@@ -211,15 +218,53 @@ at the poll (including future values), and `missing_stamp` counts absent or
 zero values. These three categories use callback time and are disjoint.
 Here freshness means delivery of a texture, not evidence of changed pixels.
 The first sampled frame can precede a visible response to a game action.
-When no probe matches, keep the frame rates and report the trial as failed.
+When no probe matches, the ordinary probe test keeps the frame rates and reports failure.
 
-Each duration array reports [count, median, nearest-rank p95] in ms for
+Each `latency_ms` array reports [count, median, nearest-rank p95] in ms for
 exactly matched probes after warmup. Separate percentiles do not add up.
 Compare matched counts against requests: compositor coalescing can hide
 frames, especially at 120 fps. Read play_fps as the browser playback counter,
 not panel refresh. For a software-only transport check, replace the clip
 options with --replay and an inspected local Annex B stream. This uses the
 normal local file server on port 18091, without GPU timing.
+
+#### WebRTC playout comparison
+
+Use the same 60 fps clip and the same browser in four fresh processes.
+Run the baseline, the immediate mode twice, then the baseline again.
+
+```powershell
+foreach ($playout in 'baseline', 'immediate', 'immediate', 'baseline') {
+    python scripts/web-latency.py $hostExe --chrome $browser --ffmpeg $ffmpeg --window $clip --fps 60 --seconds 30 --rtc-playout $playout
+}
+```
+
+Both modes request a zero receiver jitter buffer target where available.
+Only `immediate` enables `--rtc-immediate`. The benchmark checks the actual
+SDP answer and fails on unnegotiated hints or a fallback to WebCodecs.
+The extra JavaScript collector runs only in the isolated benchmark tab.
+A playout comparison can still report valid browser samples with zero
+matched probes. In that case no probe round trip is available.
+
+- `latency_ms.client` retains the exact marker matches and the original
+  [count, median, p95] format. There can be far fewer probes than frames.
+- `rtc.ms` uses **[count, mean, median, p95]** per series, in milliseconds.
+  `all` measures receive to predicted display on all callbacks with both
+  timestamps. `total` uses only frames with a consistent split. On each
+  such frame, `total = to_submit + display` and `to_submit = decode + other`.
+  `decode` is the browser's processingDuration. `other` can include both
+  pre-decode and post-decode waits. `gap` is the spacing between estimated
+  display times. A missed callback is distinct from a dropped frame.
+- `rtc.inbound` uses differences between two getStats snapshots. Jitter
+  buffer residence starts at the **first** packet, while the per-frame
+  measurement starts at the **last**. Assembly, jitter buffer residence
+  and processing overlap. Never sum their averages or subtract them from
+  a matched frame. Missing browser counters remain null.
+
+See [video callback metadata](https://developer.mozilla.org/en-US/docs/Web/API/HTMLVideoElement/requestVideoFrameCallback)
+and [inbound WebRTC statistics](https://www.w3.org/TR/webrtc-stats/).
+
+#### Route sampling
 
 With `--tailscale`, a visible panel samples local `tailscale status --json` at
 most every ten seconds per stream. The peer comes from the outgoing media

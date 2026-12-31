@@ -3,6 +3,35 @@ mod samples;
 use samples::*;
 
 #[test]
+fn composition_uses_one_frame_without_double_counting_decode() {
+    let frame = Paint {
+        at: 135.0,
+        received: Some(100.0),
+        render_start: Some(118.5),
+        decode: Some(0.3),
+    };
+    assert_eq!(frame.composition_split(), Some((18.5, 16.5)));
+    for render_start in [None, Some(98.0), Some(136.0), Some(f64::NAN)] {
+        assert_eq!(
+            Paint {
+                render_start,
+                ..frame
+            }
+            .composition_split(),
+            None
+        );
+    }
+    assert_eq!(
+        Paint {
+            received: None,
+            ..frame
+        }
+        .composition_split(),
+        None
+    );
+}
+
+#[test]
 fn counters_have_separate_denominators_and_reset_on_track_change() {
     let a = Inbound {
         ssrc: Some(1.),
