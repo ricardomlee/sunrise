@@ -1,0 +1,191 @@
+mod clock;
+mod gpu;
+mod nvenc;
+mod window;
+
+use crate::{
+    Mode, Options, Source,
+    metrics::{self, Frame},
+    pipeline::{Pipeline, Step},
+};
+use anyhow::{Context, Result, ensure};
+use clock::{Clock, wait_any};
+use gpu::Gpu;
+use nvenc::Encoder;
+use serde_json::json;
+use window::{Apartment, Capture};
+
+struct Run<'a> {
+    opt: &'a Options,
+    gpu: &'a Gpu,
+    clock: Clock,
+    encoder: Encoder,
+    capture: Option<Capture>,
+    depth: usize,
+}
+
+struct Samples {
+    frames: Vec<Frame>,
+    peak: usize,
+    replaced: u64,
+    skipped: u64,
+    registrations: usize,
+    allocations: u64,
+}
+
+impl Run<'_> {
+    // Consume exactly one signal. Always prefer an already-complete output
+    // over more work, including when no new WGC frames arrive.
+    fn retire_next(&self, q: &Pipeline) -> Result<bool> {
+        let event = self.encoder.event(q.received % self.encoder.len());
+        match q.step() {
+            Step::Done => unreachable!(),
+            Step::Retire => {
+                if let Some(e) = event {
+                    e.wait()?;
+                }
+                Ok(true)
+            }
+            Step::Submit => {
+                if let Some(cap) = &self.capture {
+                    cap.event().wait()?;
+                }
+                Ok(false)
+            }
+            Step::Either => {
+                let done = event.context("overlap needs async encoder")?;
+                if let Some(cap) = &self.capture {
+                    Ok(wait_any(&[done.handle(), cap.event().handle()])? == 0)
+                } else {
+                    done.poll()
+                }
+            }
+        }
+    }
+
+    fn measure(&mut self, first: usize, count: usize) -> Result<Samples> {
+        let mut q = Pipeline::new(count, self.depth);
+        let mut frames = Vec::with_capacity(count);
+        let mut skipped = 0;
+        let registrations = self.encoder.registrations;
+        let replaced = self.capture.as_ref().map_or(0, Capture::replaced);
+        let allocations = metrics::allocations();
+        let mut after = self.clock.now();
+        let mut progress = after;
+        while q.step() != Step::Done {
+            if self.retire_next(&q)? {
+                let i = q.received % self.encoder.len();
+                let (locked, bytes) =
+                    self.encoder
+                        .retire(i, (first + q.received) as u32, &self.clock)?;
+                let frame: &mut Frame = &mut frames[q.received];
+                frame.locked = locked;
+                frame.bytes = bytes;
+                frame.released = self.clock.now();
+                progress = frame.released;
+                q.retired();
+                continue;
+            }
+            let i = q.sent % self.encoder.len();
+            let id = (first + q.sent) as u32;
+            let dst = self.encoder.input(i)?;
+            let mut frame = if let Some(cap) = &self.capture {
+                let Some(f) = cap.acquire(self.gpu, dst, &self.clock, after)? else {
+                    skipped += 1;
+                    ensure!(
+                        self.clock.now() - progress < 50_000_000,
+                        "no fresh WGC frame for 5 seconds"
+                    );
+                    continue;
+                };
+                f
+            } else {
+                let source = self.clock.now();
+                self.gpu
+                    .draw(&dst.view, self.opt.width, self.opt.height, id);
+                Frame {
+                    source,
+                    acquired: source,
+                    ready: self.clock.now(),
+                    ..Default::default()
+                }
+            };
+            after = frame.source;
+            self.encoder.submit(i, id)?;
+            frame.submitted = self.clock.now();
+            frames.push(frame);
+            q.submitted();
+        }
+        Ok(Samples {
+            frames,
+            peak: q.peak,
+            skipped,
+            replaced: self.capture.as_ref().map_or(0, Capture::replaced) - replaced,
+            registrations: self.encoder.registrations - registrations,
+            allocations: metrics::allocations() - allocations,
+        })
+    }
+}
+
+fn benchmark(opt: &Options, gpu: &Gpu, mode: Mode) -> Result<()> {
+    let encoder = Encoder::new(gpu, opt, mode)?;
+    let setup_registrations = encoder.registrations;
+    let capture = match opt.source {
+        Source::Gpu => None,
+        Source::Window => Some(Capture::start(gpu, opt.width, opt.height)?),
+    };
+    let depth = if mode == Mode::Async { opt.depth } else { 1 };
+    let mut run = Run {
+        opt,
+        gpu,
+        encoder,
+        clock: Clock::new()?,
+        capture,
+        depth,
+    };
+    // Warmup has an independent drain. No pending samples or stale WGC
+    // timestamps can leak across the measurement boundary.
+    run.measure(0, opt.warmup)?;
+    let sample = run.measure(opt.warmup, opt.frames)?;
+    run.encoder.finish()?;
+    let short_interval = run.capture.take().map(|cap| cap.requested_short_interval);
+    let results = metrics::summary(&sample.frames)?;
+    let budget = 10_000_000_u64 / u64::from(opt.fps);
+    let over = sample
+        .frames
+        .iter()
+        .filter(|f| f.locked - f.source > budget)
+        .count();
+    let copied = if mode == Mode::Serial {
+        sample.frames.iter().map(|f| f.bytes as u64).sum()
+    } else {
+        0
+    };
+    println!(
+        "{}",
+        json!({
+            "benchmark":"d3d11_nvenc","adapter":gpu.name,"source":format!("{:?}",opt.source).to_lowercase(),
+            "mode":format!("{mode:?}").to_lowercase(),"width":opt.width,"height":opt.height,"fps_timebase":opt.fps,
+            "mbps_target":opt.mbps,"warmup":opt.warmup,"depth":depth,"in_flight_peak":sample.peak,
+            "registered_at_setup":setup_registrations,"registrations_in_run":sample.registrations,
+            "owner_rust_allocations":sample.allocations,"bitstream_copy_bytes":copied,
+            "wgc_replaced":sample.replaced,"wgc_skipped":sample.skipped,"wgc_short_interval":short_interval,
+            "over_frame_budget":over,"result":results,
+        })
+    );
+    Ok(())
+}
+
+pub fn run(opt: &Options) -> Result<()> {
+    let _apartment = if opt.source == Source::Window {
+        Some(Apartment::enter()?)
+    } else {
+        None
+    };
+    let gpu = Gpu::new(opt.source == Source::Window)?;
+    for &mode in opt.modes {
+        benchmark(opt, &gpu, mode)
+            .with_context(|| format!("{:?} {mode:?} benchmark", opt.source))?;
+    }
+    Ok(())
+}

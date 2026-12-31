@@ -1,0 +1,25 @@
+[package]
+name = "sunrise-media-engine"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+# Use the raw D3D11 ABI only. Skip SDK import-library linkage and resolve
+# the API from the system driver at runtime. No CUDA toolkit is needed.
+nvidia-video-codec-sdk = { version = "=0.4.0", features = ["ci-check"] }
+libloading = "0.8"
+windows = { version = "0.62", features = [
+  "Foundation", "Graphics_Capture", "Graphics_DirectX_Direct3D11",
+  "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Security",
+  "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Performance",
+  "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture",
+  "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"
+] }

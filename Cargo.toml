@@ -2,6 +2,7 @@
 members = [
     "crates/sunrise-config",
     "crates/sunrise-daemon",
+    "crates/sunrise-media-engine",
     "crates/sunrise-protocol",
     "crates/sunrise-web",
     "crates/sunrise-viewer",

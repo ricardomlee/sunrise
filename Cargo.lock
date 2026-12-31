@@ -434,6 +434,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cudarc"
+version = "0.16.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17200eb07e7d85a243aa1bf4569a7aa998385ba98d14833973a817a63cc86e92"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "curve25519-dalek"
 version = "4.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1167,6 +1176,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nvidia-video-codec-sdk"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b150dfc88653e761947906dfc0ea14af16ae366cfc55122caab94381761605a"
+dependencies = [
+ "cudarc",
+ "lazy_static",
+]
+
+[[package]]
 name = "oid-registry"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1887,6 +1906,17 @@ dependencies = [
  "windows",
  "windows-capture",
  "x509-parser 0.17.0",
+]
+
+[[package]]
+name = "sunrise-media-engine"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libloading",
+ "nvidia-video-codec-sdk",
+ "serde_json",
+ "windows",
 ]
 
 [[package]]

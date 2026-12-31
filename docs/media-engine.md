@@ -1,0 +1,93 @@
+# D3D11 capture and NVENC benchmark
+
+This standalone executable isolates the time from a new picture to a readable
+H.264 access unit. It does not start the host, connect to a client, change
+display settings, record a screen or write video. The existing Web and
+Moonlight paths are unchanged.
+
+## Run on Windows x64
+
+Use a release build and an NVIDIA GPU with a Windows driver supporting the
+NVENC 12.1 API. The executable loads nvEncodeAPI64.dll from System32. No CUDA
+toolkit, virtual screen, RDP session or NVIDIA SDK installation is needed.
+
+```powershell
+cargo build --locked --release -p sunrise-media-engine
+$bench = ".\target\release\sunrise-media-engine.exe"
+& $bench --source gpu --mode all --warmup 60 --frames 600
+& $bench --source window --mode all --warmup 60 --frames 600
+& $bench --source gpu --mode async --depth 1
+& $bench --source gpu --mode async --depth 4
+```
+
+The default is 1920×1080, H.264 P3 ultra-low-latency, 120 fps time base,
+24 Mbit/s CBR, one frame of VBV, one-second GOP, no B frames, lookahead or
+multipass. Use `--width`, `--height`, `--fps`, `--mbps` for other workloads.
+Every run checks the initial SPS, PPS and IDR, hardware status, non-empty
+outputs, timestamps and completion order. Failures exit nonzero. Each
+successful mode prints one JSON line after draining and flushing.
+
+* `gpu` draws moving tiles straight into each encoder input on the first
+  NVIDIA DXGI adapter. Unpaced, it measures available throughput and
+  submit-to-output time under load. The CPU never reads the raw pixels.
+* `window` needs an interactive desktop. A separate D3D11 device presents
+  the same pattern in a visible, non-activating test window at vsync. WGC
+  captures only that window with the cursor disabled. It keeps the freshest
+  pending frame. A single GPU copy releases each acquired WGC surface before
+  encoding. The display, compositor and WGC can limit the observed frame
+  rate. A 120 fps time base does not create 120 distinct frames per second.
+
+| Mode | D3D11 registration | Completion | H.264 sink |
+| --- | --- | --- | --- |
+| serial | Per frame | Blocking | Copy to a fresh Vec |
+| pooled | Once | Blocking | Borrow while locked |
+| async | Four pre-registered slots | FIFO events, 1–4 in flight, default 2 | Borrow while locked |
+
+The serial control reproduces the registration, wait and copy costs in this
+harness. It is not an end-to-end measurement of an older Web build.
+Every mode maps the input for NVENC on each submission and unmaps after
+completion. No mapped texture is reused by D3D11. The consumer cannot retain
+a borrowed packet after unlock. Driver-internal format conversion, copies
+and driver allocations are outside the benchmark's accounting.
+
+## Interpret the output
+
+Warmup is drained separately. Source timestamps before the sample interval
+are discarded. A monotonic QPC time base is used throughout. The reported
+times are observed wall time, including scheduling. They are not GPU kernel
+timings. Repeat trials with the same display rate, adapter and machine load.
+
+* `result.completed_fps` counts completion intervals. `over_frame_budget`
+  counts source-to-bitstream latencies above the requested frame period.
+  Compare P99 and throughput together when choosing the smallest useful depth.
+* `result.ms.source_to_bitstream` starts at the WGC compositor timestamp
+  or immediately before an offscreen draw. It ends when the bitstream
+  is locked. `acquire_to_bitstream` excludes the WGC delivery delay.
+* `source_to_acquire`, `draw_or_copy_enqueue`, `register_map_submit`,
+  `submit_to_lock` and `consume_release` separate the stages. Queued GPU
+  work can finish in a later stage. Percentiles cannot be added together.
+* `in_flight_peak`, `wgc_replaced` (newest frame won) and `wgc_skipped`
+  (stale or empty wakeups) help identify backlog. `wgc_short_interval`
+  reports whether Windows accepted the minimum interval request.
+* `registrations_in_run`, `bitstream_copy_bytes` and
+  `owner_rust_allocations` count measured work only. Allocation counts cover
+  the owner thread's Rust allocator, excluding setup, the presenter, WGC
+  callback, system allocations, the driver and JSON reporting.
+
+## CPU control
+
+On any OS, `--replay` compares copying and borrowing compressed access units.
+It expects Annex B H.264 with AUDs. Parsing and file I/O are outside the
+timed loop. A borrowed slice is passed to an opaque sink without scanning
+its payload. The numbers include timer overhead and say nothing about
+capture speed, GPU throughput or network latency.
+
+```sh
+ffmpeg -f lavfi -i testsrc2=size=1920x1080:rate=120 -frames:v 240 \
+  -pix_fmt yuv420p -c:v libx264 -threads 4 -preset ultrafast -tune zerolatency \
+  -b:v 24M -maxrate 24M -bufsize 2M \
+  -x264-params keyint=120:min-keyint=120:scenecut=0:repeat-headers=1:aud=1 \
+  -f h264 -y target/engine-replay.h264
+cargo run --locked --release -p sunrise-media-engine -- \
+  --replay target/engine-replay.h264 --frames 120000 --warmup 1200
+```

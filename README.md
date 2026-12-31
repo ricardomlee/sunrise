@@ -15,6 +15,11 @@ On a signed-in local Windows console, Sunrise can
 [create a Parsec display on demand](docs/web.md#on-demand-parsec-virtual-display)
 or [capture an existing virtual display](docs/web.md#viewing-an-existing-parsec-virtual-display).
 
+## Media engine benchmark
+
+[Measure GPU capture and H.264 encoding](docs/media-engine.md) in isolation on Windows.
+The benchmark runs without a browser, a GameStream client or a listening socket.
+
 ## Agent Quickstart
 
 If you are an automated coding agent, start with [`AGENTS.md`](AGENTS.md) and [`docs/agent-runbook.md`](docs/agent-runbook.md).
