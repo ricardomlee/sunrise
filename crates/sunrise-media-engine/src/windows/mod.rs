@@ -1,5 +1,6 @@
 mod capture;
 mod clock;
+mod direct;
 mod display;
 mod dxgi;
 mod gpu;
@@ -17,6 +18,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use capture::Capture;
 use clock::{Clock, wait_any};
+pub(crate) use direct::texture_control;
 use display::{Composition, Display};
 use gpu::Gpu;
 use nvenc::Encoder;

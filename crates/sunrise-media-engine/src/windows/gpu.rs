@@ -1,3 +1,4 @@
+use ::windows::Win32::Foundation::LUID;
 use ::windows::{
     Win32::{
         Foundation::{HMODULE, RECT},
@@ -26,6 +27,10 @@ pub struct Surface {
 
 impl Gpu {
     pub fn new(shared: bool) -> Result<Self> {
+        Self::for_adapter(shared, None)
+    }
+
+    pub fn for_adapter(shared: bool, selected: Option<LUID>) -> Result<Self> {
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory1()?;
             for index in 0.. {
@@ -35,7 +40,7 @@ impl Gpu {
                     Err(e) => return Err(e.into()),
                 };
                 let desc = adapter.GetDesc1()?;
-                if desc.VendorId != 0x10de {
+                if desc.VendorId != 0x10de || selected.is_some_and(|id| id != desc.AdapterLuid) {
                     continue;
                 }
                 let name = String::from_utf16_lossy(&desc.Description)

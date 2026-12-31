@@ -134,7 +134,7 @@ impl Drop for Session {
 }
 
 struct Slot {
-    input: Surface,
+    input: Option<Surface>,
     registered: Ptr,
     mapped: Ptr,
     output: Ptr,
@@ -150,11 +150,17 @@ fn event_params(event: &Event) -> NV_ENC_EVENT_PARAMS {
     }
 }
 impl Slot {
-    fn register(&mut self, s: &Session, width: u32, height: u32) -> Result<()> {
+    fn register(
+        &self,
+        s: &Session,
+        texture: &::windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        width: u32,
+        height: u32,
+    ) -> Result<Ptr> {
         let mut r = NV_ENC_REGISTER_RESOURCE {
             version: NV_ENC_REGISTER_RESOURCE_VER,
             resourceType: NV_ENC_INPUT_RESOURCE_TYPE::NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX,
-            resourceToRegister: self.input.texture.as_raw(),
+            resourceToRegister: texture.as_raw(),
             width,
             height,
             bufferFormat: FORMAT,
@@ -162,8 +168,8 @@ impl Slot {
             ..Default::default()
         };
         call!(s, nvEncRegisterResource, &mut r)?;
-        self.registered = r.registeredResource;
-        Ok(())
+        ensure!(!r.registeredResource.is_null(), "empty NVENC registration");
+        Ok(r.registeredResource)
     }
     fn release(&mut self, s: &Session, unregister: bool) -> Result<()> {
         if self.locked {
@@ -197,6 +203,14 @@ pub struct Encoder {
 
 impl Encoder {
     pub fn new(gpu: &Gpu, opt: &Options, mode: Mode) -> Result<Self> {
+        Self::create(gpu, opt, mode, false)
+    }
+
+    pub(super) fn borrowed(gpu: &Gpu, opt: &Options) -> Result<Self> {
+        Self::create(gpu, opt, Mode::Serial, true)
+    }
+
+    fn create(gpu: &Gpu, opt: &Options, mode: Mode, external: bool) -> Result<Self> {
         let mut enc = Self {
             session: Session::new(gpu, opt, mode)?,
             slots: Vec::with_capacity(4),
@@ -208,7 +222,9 @@ impl Encoder {
         let count = if mode == Mode::Async { 4 } else { 1 };
         for _ in 0..count {
             enc.slots.push(Slot {
-                input: gpu.surface(opt.width, opt.height)?,
+                input: (!external)
+                    .then(|| gpu.surface(opt.width, opt.height))
+                    .transpose()?,
                 registered: null_mut(),
                 mapped: null_mut(),
                 output: null_mut(),
@@ -233,7 +249,12 @@ impl Encoder {
                 slot.event = Some(event);
             }
             if mode != Mode::Serial {
-                slot.register(&enc.session, opt.width, opt.height)?;
+                slot.registered = slot.register(
+                    &enc.session,
+                    &slot.input.as_ref().context("missing pooled input")?.texture,
+                    opt.width,
+                    opt.height,
+                )?;
                 enc.registrations += 1;
             }
         }
@@ -252,14 +273,32 @@ impl Encoder {
             slot.mapped.is_null() && !slot.pending,
             "attempted to overwrite NVENC input"
         );
-        Ok(&slot.input)
+        slot.input
+            .as_ref()
+            .context("no internal input for borrowed encoder")
     }
 
     pub fn submit(&mut self, i: usize, id: u32) -> Result<()> {
+        self.submit_input(i, id, None)
+    }
+
+    fn submit_input(
+        &mut self,
+        i: usize,
+        id: u32,
+        external: Option<&::windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
+    ) -> Result<()> {
         let slot = &mut self.slots[i];
         ensure!(!slot.pending && slot.mapped.is_null(), "busy encoder slot");
+        ensure!(
+            external.is_some() == slot.input.is_none(),
+            "input ownership mismatch"
+        );
         if self.mode == Mode::Serial {
-            slot.register(&self.session, self.width, self.height)?;
+            let texture = external
+                .or_else(|| slot.input.as_ref().map(|input| &input.texture))
+                .context("missing direct input")?;
+            slot.registered = slot.register(&self.session, texture, self.width, self.height)?;
             self.registrations += 1;
         }
         let mut map = NV_ENC_MAP_INPUT_RESOURCE {
@@ -294,6 +333,27 @@ impl Encoder {
         Ok(())
     }
 
+    // Borrow only for this synchronous operation. The caller tears down
+    // this encoder on error before releasing the OS frame.
+    pub(super) fn encode_borrowed(
+        &mut self,
+        texture: &::windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        id: u32,
+        clock: &Clock,
+        consume: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<(u64, u64, usize)> {
+        self.submit_input(0, id, Some(texture))?;
+        let submitted = clock.now();
+        let (locked, n, _) = self.retire(0, id, clock, consume)?;
+        ensure!(
+            self.slots[0].registered.is_null()
+                && self.slots[0].mapped.is_null()
+                && !self.slots[0].locked,
+            "borrowed input retained"
+        );
+        Ok((submitted, locked, n))
+    }
+
     // Called in submission order, after the corresponding async event if any.
     pub fn retire(
         &mut self,
@@ -310,8 +370,8 @@ impl Encoder {
             (*p).version = NV_ENC_LOCK_BITSTREAM_VER;
             (*p).outputBitstream = slot.output;
         }
-        slot.pending = false;
         call!(self.session, nvEncLockBitstream, p)?;
+        slot.pending = false;
         slot.locked = true;
         let timestamp = clock.now();
         // The driver owns these bytes and guarantees their validity only
@@ -361,6 +421,9 @@ impl Drop for Encoder {
         let s = &self.session;
         for slot in &mut self.slots {
             if slot.pending {
+                if slot.event.is_none() {
+                    continue;
+                }
                 if let Some(event) = &slot.event {
                     // Leave a timed-out mapping to session teardown. Never
                     // return it to D3D while the encoder may still own it.
