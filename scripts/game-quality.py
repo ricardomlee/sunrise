@@ -57,7 +57,33 @@ def score(ffmpeg, reference, packet, fps, frames, vmaf):
         return result
 
 
-def run(ffmpeg, bench, clip, vmaf=False):
+def match_rate(encode, baseline, initial, rate):
+    # Fix P2. Select the closest P3 by size alone, before scoring either.
+    best, goal = initial, len(baseline)
+    current = rate * 1000
+    low, high = current * 3 // 4, current * 5 // 4
+    packet = initial
+    tried = set()
+    for _ in range(5):
+        if abs(len(best) - goal) / goal <= .003:
+            break
+        tried.add(current)
+        if len(packet) > goal:
+            high = current
+        else:
+            low = current
+        current = round(current * goal / len(packet))
+        if not low < current < high or current in tried:
+            current = (low + high) // 2
+        if current in tried:
+            break
+        packet = encode("p3", current)
+        if abs(len(packet) - goal) < abs(len(best) - goal):
+            best = packet
+    return best
+
+
+def run(ffmpeg, bench, clip, vmaf=False, match=False):
     frames, remainder = divmod(clip.stat().st_size, I420)
     if remainder or not 60 <= frames <= 120 or not clip.is_file():
         raise ValueError("expected 60 to 120 whole 1920x1080 I420 frames")
@@ -70,26 +96,38 @@ def run(ffmpeg, bench, clip, vmaf=False):
     for fps, rate in RATES:
         reference = ["-f", "rawvideo", "-pixel_format", "yuv420p", "-video_size",
                      "1920x1080", "-framerate", str(fps), "-i", str(clip.resolve())]
-        rows = []
-        for preset in (["p3", "p2"] if fps == 120 else ["p2", "p3"]):
+        probes = []
+
+        def encode(preset, kbps):
             # Explicit byte pipes also work in Windows PowerShell 5.1.
             with sp.Popen([*common, *reference, "-vf",
                            "scale=in_range=tv:in_color_matrix=bt601:out_range=pc,format=bgra",
                            "-f", "rawvideo", "pipe:1"], stdout=sp.PIPE) as raw:
                 try:
-                    data = sp.run([bench, "quality", preset, str(fps), str(rate), str(frames)],
+                    data = sp.run([bench, "quality", preset, str(fps), f"{kbps}k", str(frames)],
                                   stdin=raw.stdout, stdout=sp.PIPE, check=True, timeout=60).stdout
                 finally:
                     raw.stdout.close()
-                    if raw.wait(timeout=10):
-                        raise RuntimeError("BGRA conversion failed")
-            row = dict(preset=preset, bytes=len(data), mbps=round(len(data)*8*fps/frames/1e6, 5))
+                if raw.wait(timeout=10) or not data:
+                    raise RuntimeError("BGRA conversion or encode failed")
+            probes.append((preset, kbps, len(data)))
+            return data
+
+        order = ["p3", "p2"] if fps == 120 else ["p2", "p3"]
+        streams = {p: encode(p, rate * 1000) for p in order}
+        if match:
+            streams["p3"] = match_rate(encode, streams["p2"], streams["p3"], rate)
+        rows = []
+        for preset, data in streams.items():
+            kbps = next(k for p, k, n in probes if p == preset and n == len(data))
+            row = dict(preset=preset, target_kbps=kbps, bytes=len(data),
+                       mbps=round(len(data)*8*fps/frames/1e6, 5))
             row.update(score(common, reference, data, fps, frames, vmaf))
             rows.append(row)
         p2, p3 = sorted(rows, key=lambda r: r["preset"])
         delta = (p2["bytes"] / p3["bytes"] - 1) * 100
         print(json.dumps(dict(sha256=digest.hexdigest(), frames=frames, fps=fps, target=rate,
-                              p2=p2, p3=p3, rate_delta_pct=round(delta, 3),
+                              p2=p2, p3=p3, encodes=len(probes), rate_delta_pct=round(delta, 3),
                               within_2pct=abs(delta) <= 2), allow_nan=False), flush=True)
 
 
@@ -100,5 +138,7 @@ if __name__ == "__main__":
     parser.add_argument("--bench", type=Path,
                         default=Path("target/release/sunrise-media-engine.exe"))
     parser.add_argument("--vmaf", action="store_true")
+    parser.add_argument("--match", action="store_true",
+                        help="Tune P3 to the actual P2 byte count in up to five extra encodes")
     args = parser.parse_args()
-    run(args.ffmpeg, args.bench, args.clip, args.vmaf)
+    run(args.ffmpeg, args.bench, args.clip, args.vmaf, args.match)

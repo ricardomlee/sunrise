@@ -85,7 +85,8 @@ impl Run {
         );
         let opt = Options::parse(std::iter::empty())?;
         ensure!(
-            (opt.width, opt.height, opt.fps, opt.mbps) == (WIDTH, HEIGHT, HZ as u32, 24),
+            (opt.width, opt.height, opt.fps, opt.bitrate / 1_000_000)
+                == (WIDTH, HEIGHT, HZ as u32, 24),
             "unexpected encoder defaults"
         );
         let encoder = Encoder::borrowed(gpu, &opt)?;

@@ -348,7 +348,7 @@ fn benchmark(
             "remote_session":display.map(|d|d.remote),"dwm":dwm,"dxgi":dxgi,
             "session_display":power::state(),"presenter":live.then(||format!("{:?}",opt.presenter).to_lowercase()),
             "mode":format!("{mode:?}").to_lowercase(),"width":opt.width,"height":opt.height,"fps_timebase":opt.fps,
-            "mbps_target":opt.mbps,"warmup":opt.warmup,"depth":depth,"in_flight_peak":sample.peak,
+            "mbps_target":opt.bitrate / 1_000_000,"warmup":opt.warmup,"depth":depth,"in_flight_peak":sample.peak,
             "registered_at_setup":setup_registrations,"registrations_in_run":sample.registrations,
             "owner_rust_allocations":sample.allocations,"bitstream_copy_bytes":copied,
             "elapsed_ms":sample.elapsed_ticks as f64/10_000.,"frame_cap":opt.frames,"window_ms":opt.window_ms,

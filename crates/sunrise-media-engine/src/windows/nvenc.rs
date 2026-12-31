@@ -115,7 +115,7 @@ impl Session {
         cfg.frameIntervalP = 1;
         let rc = &mut cfg.rcParams;
         rc.rateControlMode = NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CBR;
-        rc.averageBitRate = opt.mbps * 1_000_000;
+        rc.averageBitRate = opt.bitrate;
         rc.maxBitRate = rc.averageBitRate;
         rc.vbvBufferSize = rc.averageBitRate / opt.fps;
         rc.vbvInitialDelay = rc.vbvBufferSize;
@@ -633,9 +633,7 @@ pub struct BgraEncoder {
 impl BgraEncoder {
     pub fn game(texture: &ID3D11Texture2D, fps: u32, bitrate: u32) -> Result<Self> {
         ensure!(
-            matches!(fps, 60 | 120)
-                && (1_000_000..=100_000_000).contains(&bitrate)
-                && bitrate % 1_000_000 == 0,
+            matches!(fps, 60 | 120) && (1_000_000..=100_000_000).contains(&bitrate),
             "unsupported game rate"
         );
         let mut desc = Default::default();
@@ -644,7 +642,7 @@ impl BgraEncoder {
             width: desc.Width,
             height: desc.Height,
             fps,
-            mbps: bitrate / 1_000_000,
+            bitrate,
             preset: Preset::P2,
             ..Default::default()
         };

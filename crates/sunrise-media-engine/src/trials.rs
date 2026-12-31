@@ -203,7 +203,13 @@ mod tests {
                 .unwrap();
                 assert_eq!((t.opt.preset, t.opt.input), (preset, input));
                 assert_eq!(
-                    (t.depth, t.opt.width, t.opt.height, t.opt.fps, t.opt.mbps),
+                    (
+                        t.depth,
+                        t.opt.width,
+                        t.opt.height,
+                        t.opt.fps,
+                        t.opt.bitrate / 1_000_000
+                    ),
                     (2, 3840, 2160, 144, 115)
                 );
                 assert!(t.compute && t.sample_gpu);
@@ -254,7 +260,12 @@ mod tests {
                 );
                 assert_eq!((t.profile, t.mode, t.depth), (profile, mode, depth));
                 assert_eq!(
-                    (t.opt.width, t.opt.height, t.opt.fps, t.opt.mbps),
+                    (
+                        t.opt.width,
+                        t.opt.height,
+                        t.opt.fps,
+                        t.opt.bitrate / 1_000_000
+                    ),
                     (width, height, rate, mbps)
                 );
             }

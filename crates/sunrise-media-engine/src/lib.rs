@@ -34,7 +34,7 @@ sunrise-media-engine [--source gpu|window|monitor|dxgi|compare] [--mode serial|p
 sunrise-media-engine texture120|swapchain120|shared120|copy120 [--verify-ffmpeg PATH]
 sunrise-media-engine pipeline 1080p120|1440p165|1440p240|4k120|4k144 serial|async1|async2
     [--preset p1|p2|p3] [--input bgra|nv12] [--gpu-load compute] [--sample-gpu] [--verify-ffmpeg PATH]
-sunrise-media-engine quality p2|p3 60|120 MBPS FRAMES  (raw BGRA 1080p stdin -> Annex B stdout)
+sunrise-media-engine quality p2|p3 60|120 MBPS|KBPSk FRAMES  (raw BGRA 1080p stdin -> Annex B stdout)
 sunrise-media-engine pipeline120 serial|async1|async2 [--verify-ffmpeg PATH]
 sunrise-media-engine iddcx120  (requires an active Sunrise VDD test device)
 sunrise-media-engine --replay FILE.h264 [--frames 600] [--warmup 60]
@@ -104,7 +104,7 @@ struct Options {
     width: u32,
     height: u32,
     fps: u32,
-    mbps: u32,
+    bitrate: u32,
     preset: Preset,
     input: Input,
     warmup: usize,
@@ -126,7 +126,7 @@ impl Default for Options {
             width: 1920,
             height: 1080,
             fps: 120,
-            mbps: 24,
+            bitrate: 24_000_000,
             preset: Preset::default(),
             input: Input::default(),
             warmup: 60,
@@ -182,7 +182,12 @@ impl Options {
                 "--width" => opt.width = v.parse()?,
                 "--height" => opt.height = v.parse()?,
                 "--fps" => opt.fps = v.parse()?,
-                "--mbps" => opt.mbps = v.parse()?,
+                "--mbps" => {
+                    opt.bitrate = v
+                        .parse::<u32>()?
+                        .checked_mul(1_000_000)
+                        .context("bitrate overflow")?
+                }
                 "--present-fps" => opt.present_fps = Some(v.parse()?),
                 "--presenter" => {
                     explicit_presenter = true;
@@ -229,7 +234,7 @@ impl Options {
             );
         }
         ensure!(
-            (1..=480).contains(&opt.fps) && (1..=500).contains(&opt.mbps),
+            (1..=480).contains(&opt.fps) && (1_000_000..=500_000_000).contains(&opt.bitrate),
             "invalid fps or bitrate"
         );
         ensure!(
@@ -339,7 +344,7 @@ impl Trial {
                 width,
                 height,
                 fps,
-                mbps,
+                bitrate: mbps * 1_000_000,
                 verify,
                 ..Options::parse(std::iter::empty())?
             },
@@ -354,11 +359,19 @@ fn quality_args(mut args: impl Iterator<Item = String>) -> Result<Options> {
         _ => bail!("expected p2 or p3"),
     };
     let fps = args.next().context("missing fps")?.parse()?;
-    let mbps = args.next().context("missing Mbps")?.parse()?;
+    let rate = args.next().context("missing Mbps")?;
+    let (digits, scale) = match rate.strip_suffix('k') {
+        Some(kbps) => (kbps, 1000),
+        None => (rate.as_str(), 1_000_000),
+    };
+    let bitrate = digits
+        .parse::<u32>()?
+        .checked_mul(scale)
+        .context("bitrate overflow")?;
     let frames = args.next().context("missing frame count")?.parse()?;
     ensure!(
         matches!(fps, 60 | 120)
-            && (1..=100).contains(&mbps)
+            && (1_000_000..=100_000_000).contains(&bitrate)
             && (2..=600).contains(&frames)
             && args.next().is_none(),
         "invalid quality workload"
@@ -366,7 +379,7 @@ fn quality_args(mut args: impl Iterator<Item = String>) -> Result<Options> {
     Ok(Options {
         preset,
         fps,
-        mbps,
+        bitrate,
         frames,
         ..Default::default()
     })
@@ -458,12 +471,17 @@ mod tests {
         let parse = |s: &str| quality_args(s.split_whitespace().map(String::from));
         let a = parse("p2 60 24 120").unwrap();
         let b = parse("p3 120 45 60").unwrap();
+        assert_eq!(b.bitrate, 45_000_000);
+        assert_eq!(parse("p3 60 23245k 60").unwrap().bitrate, 23_245_000);
         assert_eq!(
             (a.width, a.height, a.input, a.preset, b.preset),
             (1920, 1080, Input::Bgra, Preset::P2, Preset::P3)
         );
         for bad in [
             "p1 60 24 60",
+            "p3 60 999k 60",
+            "p3 60 100001k 60",
+            "p2 60 4294967295k 60",
             "p2 60 24 601",
             "p2 60 24 1",
             "p2 30 24 60",

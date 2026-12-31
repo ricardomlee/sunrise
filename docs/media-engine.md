@@ -242,3 +242,9 @@ flags an absolute byte difference above 2% relative to P3. The 60/24 and
 plays twice as fast for the 120 Hz test. There is no motion interpolation or
 frame duplication. The 60/8 test stresses rate control. These are offline
 compression scores, independent of render throughput, transport and display.
+
+For an equal-output-rate control add `--match`. P2 stays at the nominal rate.
+The script tries at most five additional P3 rates within ±25% of the target,
+stops when the size error is within 0.3% of P2 and scores only the closest
+candidate. Selection never uses picture scores. Check actual rates even
+when matching is enabled, as rate control can plateau or undershoot.

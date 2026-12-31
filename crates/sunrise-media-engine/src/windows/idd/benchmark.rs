@@ -223,7 +223,7 @@ pub(crate) fn pipeline_control(trial: Trial) -> Result<()> {
     report["profile"] = json!(trial.profile);
     report["width"] = json!(opt.width);
     report["height"] = json!(opt.height);
-    report["target_mbps"] = json!(opt.mbps);
+    report["target_mbps"] = json!(opt.bitrate / 1_000_000);
     report["target_fps"] = json!(opt.fps);
     report["depth"] = json!(trial.depth);
     report["gpu_copies_per_frame"] = json!(0);
