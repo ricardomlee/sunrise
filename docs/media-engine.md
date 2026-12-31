@@ -48,10 +48,15 @@ $ffmpeg = (Get-Command ffmpeg.exe -CommandType Application).Source
   submit-to-output time under load. The CPU never reads the raw pixels.
 * `window` needs an interactive desktop. A separate D3D11 device presents
   the same pattern in a visible, non-activating test window at vsync. WGC
-  captures only that window with the cursor disabled. It keeps the freshest
-  pending frame. A single GPU copy releases each acquired WGC surface before
-  encoding. The display, compositor and WGC can limit the observed frame
-  rate. A 120 fps time base does not create 120 distinct frames per second.
+  captures only that window with the cursor disabled. The callback signals an
+  event. The owner drains at most two available surfaces, copies the newest
+  one on the GPU and returns both before submitting to NVENC. No captured
+  surface is retained by the callback. The display, compositor and WGC can
+  limit the observed frame rate. A 120 fps time base does not create 120 distinct frames per second.
+  Setup and teardown milestones go to stderr, outside the measured loop.
+  A stalled event wait fails after five seconds. If a graphics call hangs,
+  a watchdog checks completion counts every ten seconds and exits this
+  benchmark with code 2 on no progress. It never stops other processes.
 
 | Mode | D3D11 registration | Completion | H.264 sink |
 | --- | --- | --- | --- |

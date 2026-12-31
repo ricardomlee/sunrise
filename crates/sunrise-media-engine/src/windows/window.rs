@@ -28,11 +28,12 @@ use ::windows::{
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 pub struct Apartment;
@@ -75,8 +76,8 @@ fn animate(
             w!("STATIC"),
             w!("Sunrise GPU benchmark"),
             WS_POPUP,
-            0,
-            0,
+            24,
+            24,
             width as i32,
             height as i32,
             None,
@@ -98,6 +99,7 @@ fn animate(
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
         ..Default::default()
     };
+    eprintln!("window: create swap chain");
     let chain = unsafe {
         gpu.factory
             .CreateSwapChainForHwnd(&gpu.device, window.0, &desc, None, None)?
@@ -105,6 +107,7 @@ fn animate(
     let target = unsafe { chain.GetBuffer::<ID3D11Texture2D>(0)? };
     let view = gpu.view(&target)?;
     let interop: IGraphicsCaptureItemInterop = factory::<GraphicsCaptureItem, _>()?;
+    eprintln!("window: create capture item");
     let item: GraphicsCaptureItem = unsafe {
         let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
         interop.CreateForWindow(window.0)?
@@ -143,9 +146,10 @@ impl Presenter {
             stop,
             task: Some(task),
         };
-        match rx.recv() {
+        match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(item) => Ok((presenter, item)),
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Timeout) => bail!("test window setup timed out"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 presenter.join()?;
                 bail!("test window failed to start")
             }
@@ -166,17 +170,52 @@ impl Drop for Presenter {
     }
 }
 
-struct Latest {
-    frame: Mutex<Option<::windows::core::Result<Direct3D11CaptureFrame>>>,
-    available: Event,
-    replaced: AtomicU64,
+const POOL_SIZE: i32 = 2;
+
+// The input or completion event wait can time out, but a stalled graphics
+// call (including Close/Present) cannot. Limit this standalone benchmark's
+// lifetime without touching any other process or detaching a stuck window.
+pub struct Watchdog {
+    completed: Arc<AtomicU64>,
+    _stop: mpsc::Sender<()>,
+}
+
+impl Watchdog {
+    pub fn start() -> Self {
+        let (tx, rx) = mpsc::channel();
+        let completed = Arc::new(AtomicU64::new(0));
+        let count = completed.clone();
+        thread::spawn(move || {
+            let mut last = 0;
+            while let Err(mpsc::RecvTimeoutError::Timeout) =
+                rx.recv_timeout(Duration::from_secs(10))
+            {
+                let current = count.load(Ordering::Relaxed);
+                if current == last {
+                    eprintln!(
+                        "window: no completion for 10s, {current} frames completed including warmup"
+                    );
+                    std::process::exit(2);
+                }
+                last = current;
+            }
+        });
+        Self {
+            completed,
+            _stop: tx,
+        }
+    }
+    pub fn progress(&self, n: usize) {
+        self.completed.store(n as u64, Ordering::Relaxed);
+    }
 }
 
 pub struct Capture {
     session: GraphicsCaptureSession,
     pool: Direct3D11CaptureFramePool,
     token: i64,
-    latest: Arc<Latest>,
+    available: Arc<Event>,
+    replaced: std::cell::Cell<u64>,
     width: i32,
     height: i32,
     pub requested_short_interval: bool,
@@ -185,6 +224,7 @@ pub struct Capture {
 impl Capture {
     pub fn start(gpu: &Gpu, w: u32, h: u32) -> Result<Self> {
         ensure!(GraphicsCaptureSession::IsSupported()?, "WGC unsupported");
+        eprintln!("window: start presenter");
         let (presenter, item) = Presenter::start(w, h)?;
         let size = item.Size()?;
         ensure!(
@@ -196,10 +236,11 @@ impl Capture {
         let device: IDirect3DDevice = unsafe {
             CreateDirect3D11DeviceFromDXGIDevice(&gpu.device.cast::<IDXGIDevice>()?)?.cast()?
         };
+        eprintln!("window: create frame pool");
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            3,
+            POOL_SIZE,
             size,
         )?;
         let session = pool.CreateCaptureSession(&item)?;
@@ -207,47 +248,35 @@ impl Capture {
         let requested_short_interval = session
             .SetMinUpdateInterval(TimeSpan { Duration: 10_000 })
             .is_ok();
-        let latest = Arc::new(Latest {
-            frame: Mutex::new(None),
-            available: Event::new()?,
-            replaced: AtomicU64::new(0),
-        });
-        let queue = latest.clone();
+        // Never check out a frame in the callback. A callback cannot block
+        // on the encoder or leave an outstanding surface during shutdown.
+        let available = Arc::new(Event::new()?);
+        let signal = available.clone();
         let token = pool.FrameArrived(&TypedEventHandler::<
             Direct3D11CaptureFramePool,
             IInspectable,
-        >::new(move |sender, _| {
-            let frame = sender.ok()?.TryGetNextFrame();
-            if matches!(&frame, Err(e) if e.code().is_ok()) {
-                return Ok(());
-            }
-            // No GPU submission, waiting or encoding under this lock.
-            let old = queue.frame.lock().unwrap().replace(frame);
-            if let Some(Ok(old)) = old {
-                queue.replaced.fetch_add(1, Ordering::Relaxed);
-                let _ = old.Close();
-            }
-            queue.available.signal()
-        }))?;
+        >::new(move |_, _| signal.signal()))?;
         let cap = Self {
             session,
             pool,
             token,
-            latest,
+            available,
+            replaced: std::cell::Cell::new(0),
             width: size.Width,
             height: size.Height,
             requested_short_interval,
             _presenter: presenter,
         };
+        eprintln!("window: start capture");
         cap.session.StartCapture()?;
         Ok(cap)
     }
 
     pub fn event(&self) -> &Event {
-        &self.latest.available
+        &self.available
     }
     pub fn replaced(&self) -> u64 {
-        self.latest.replaced.load(Ordering::Relaxed)
+        self.replaced.get()
     }
 
     pub fn acquire(
@@ -257,10 +286,22 @@ impl Capture {
         clock: &Clock,
         after: u64,
     ) -> Result<Option<Frame>> {
-        let Some(frame) = self.latest.frame.lock().unwrap().take() else {
-            return Ok(None);
-        };
-        let frame = frame.context("WGC frame")?;
+        // Auto-reset notifications can coalesce. Drain at most one pool,
+        // keeping only the newest available surface and never waiting for it.
+        let mut newest = None;
+        for _ in 0..POOL_SIZE {
+            let next = match self.pool.TryGetNextFrame() {
+                Ok(frame) => frame,
+                // WinRT returns a null interface with S_OK if the pool is empty.
+                Err(e) if e.code().is_ok() => break,
+                Err(e) => return Err(e).context("acquire WGC frame"),
+            };
+            if let Some(older) = newest.replace(next) {
+                older.Close()?;
+                self.replaced.set(self.replaced.get() + 1);
+            }
+        }
+        let Some(frame) = newest else { return Ok(None) };
         let acquired = clock.now();
         let source = u64::try_from(frame.SystemRelativeTime()?.Duration)?;
         if source <= after {
@@ -298,9 +339,11 @@ impl Capture {
 }
 impl Drop for Capture {
     fn drop(&mut self) {
+        eprintln!("window: close pool");
         let _ = self.pool.RemoveFrameArrived(self.token);
-        let _ = self.session.Close();
-        self.latest.frame.lock().unwrap().take();
         let _ = self.pool.Close();
+        eprintln!("window: close session");
+        let _ = self.session.Close();
+        eprintln!("window: stop presenter");
     }
 }

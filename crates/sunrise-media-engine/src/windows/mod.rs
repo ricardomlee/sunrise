@@ -25,6 +25,7 @@ struct Run<'a> {
     depth: usize,
     copy: bool,
     verification: Vec<u8>,
+    watchdog: Option<&'a window::Watchdog>,
 }
 
 struct Samples {
@@ -95,6 +96,9 @@ impl Run<'_> {
                 frame.released = self.clock.now();
                 progress = frame.released;
                 q.retired();
+                if let Some(watchdog) = self.watchdog {
+                    watchdog.progress(first + q.received);
+                }
                 continue;
             }
             let i = q.sent % self.encoder.len();
@@ -139,6 +143,10 @@ impl Run<'_> {
 }
 
 fn benchmark(opt: &Options, gpu: &Gpu, mode: Mode) -> Result<()> {
+    let watchdog = (opt.source == Source::Window).then(window::Watchdog::start);
+    if watchdog.is_some() {
+        eprintln!("window: initialize {mode:?} encoder");
+    }
     let encoder = Encoder::new(gpu, opt, mode)?;
     let setup_registrations = encoder.registrations;
     let capture = match opt.source {
@@ -155,13 +163,26 @@ fn benchmark(opt: &Options, gpu: &Gpu, mode: Mode) -> Result<()> {
         depth,
         copy: mode == Mode::Serial,
         verification: Vec::new(),
+        watchdog: watchdog.as_ref(),
     };
     // Warmup has an independent drain. No pending samples or stale WGC
     // timestamps can leak across the measurement boundary.
+    if watchdog.is_some() {
+        eprintln!("window: warmup");
+    }
     run.measure(0, opt.warmup)?;
+    if watchdog.is_some() {
+        eprintln!("window: measure");
+    }
     let sample = run.measure(opt.warmup, opt.frames)?;
-    run.encoder.finish()?;
     let short_interval = run.capture.take().map(|cap| cap.requested_short_interval);
+    if watchdog.is_some() {
+        eprintln!("window: flush encoder");
+    }
+    run.encoder.finish()?;
+    if watchdog.is_some() {
+        eprintln!("window: validate output");
+    }
     if let Some(path) = &opt.verify {
         verify::decode(path, &run.verification)?;
     }
