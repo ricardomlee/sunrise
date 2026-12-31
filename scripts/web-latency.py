@@ -11,7 +11,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import TimeoutError as PlaywrightTimeout, sync_playwright
 
 FIELDS = ["total", "wait", "capture", "encode", "queue", "residual", "client", "decode", "render"]
 
@@ -87,6 +87,7 @@ def trial(browser, link, source, fps, route, seconds):
     page.on("response", response)
     page.on("websocket", socket)
     page.on("pageerror", lambda _: faults.append(True))
+    stage = "open viewer"
     try:
         page.goto(origin)
         page.locator("#settings").click()
@@ -97,7 +98,9 @@ def trial(browser, link, source, fps, route, seconds):
             page.locator("#web-only").check()
         page.locator("#key").fill(token)
         page.locator("#connect").click()
+        stage = "first picture"
         page.locator("body[data-state=live]").wait_for(timeout=20000)
+        stage = "companion telemetry"
         page.locator("#performance").click()
         page.locator("#perf-path", has_text="本机").wait_for()
         expected = ("frames" if route == "WebCodecs" else "offer",
@@ -116,6 +119,7 @@ def trial(browser, link, source, fps, route, seconds):
           }).observe(el, {attributes:true, attributeFilter:["data-trace"]});
         }""")
         page.wait_for_timeout(3000)
+        stage = "validate playback"
         if source != "replay" and not page.locator("#metrics").inner_text().startswith("1920 × 1080"):
             raise RuntimeError("unexpected dimensions")
         if page.locator("#perf-transport").inner_text() != route:
@@ -146,6 +150,7 @@ def trial(browser, link, source, fps, route, seconds):
           }).observe(el, {childList:true});
         }""")
         recording = True
+        stage = "measure"
         page.wait_for_timeout(seconds * 1000)
         recording = False
         plays = page.evaluate("plays.slice()")
@@ -166,10 +171,15 @@ def trial(browser, link, source, fps, route, seconds):
                       play_fps=round(statistics.mean(plays), 2),
                       skipped=sum(int(x[-1]) for x in intervals),
                       latency_ms=summary)
+        stage = "stop host session"
         with page.expect_response(lambda r: r.url == origin+"/stop" and r.status == 204):
             page.locator("#stop").click()
         page.wait_for_timeout(500)
         return result
+    except PlaywrightTimeout:
+        # Never print request URLs, credentials, page text or desktop data.
+        raise RuntimeError(f"timeout at {stage} (sessions={len(sessions)}, "
+                           f"errors={len(faults)}, probes={len(probes)})") from None
     finally:
         page.close()
 
@@ -179,6 +189,8 @@ def main():
     parser.add_argument("host", type=Path)
     parser.add_argument("--chrome", required=True, type=Path)
     parser.add_argument("--seconds", type=int, default=30)
+    parser.add_argument("--fps", type=int, choices=(60, 120), help="isolate a single game rate")
+    parser.add_argument("--route", choices=("WebCodecs", "WebRTC"), help="isolate one playback path")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--gpu", type=Path, help="60 frames of 1080p raw I420, offscreen")
     mode.add_argument("--window", type=Path, help="same input, show and capture our own popup")
@@ -187,6 +199,8 @@ def main():
     args = parser.parse_args()
     if not 6 <= args.seconds <= 60:
         parser.error("expected 6..60 seconds")
+    if args.replay and args.fps == 120:
+        parser.error("replay sanity test uses the 60 fps profile")
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("SUNRISE_")}
     command = [str(args.host.resolve(strict=True))]
     browser_path = str(args.chrome.resolve(strict=True))
@@ -217,10 +231,14 @@ def main():
                           "--disable-features=WebRtcHideLocalIpsWithMdns"])
                 try:
                     for fps in ([60] if args.replay else [60, 120]):
+                        if args.fps and fps != args.fps:
+                            continue
                         routes = ["WebCodecs", "WebRTC"]
                         if fps == 120:
                             routes.reverse()
                         for route in routes:
+                            if args.route and route != args.route:
+                                continue
                             try:
                                 report = trial(browser, link, source, fps, route, args.seconds)
                                 print(json.dumps(report, allow_nan=False), flush=True)

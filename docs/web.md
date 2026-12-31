@@ -198,6 +198,8 @@ on normal exit. The benchmark flags accept only loopback, game profiles
 and read-only playback, using ephemeral ports. Neither mode opens a monitor
 capture if the test source fails. The headless browser tries each transport
 at 60 and 120 fps. A fallback fails the trial rather than changing labels.
+For a single case, append e.g. `--fps 120 --route WebRTC`. Each invocation
+starts a fresh host and browser, so incomplete cases can be tested separately.
 
 Each duration array reports [count, median, nearest-rank p95] in ms for
 exactly matched probes after warmup. Separate percentiles do not add up.
