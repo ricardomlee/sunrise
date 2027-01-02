@@ -274,15 +274,9 @@ WebSocket heartbeat, probe total, wait for a new picture, capture,
 encode, host queue, and render duration. Missing measurements are null.
 All durations in these rows are microseconds.
 
-For an Edge scheduling comparison, after playback starts, use a separate
-non-elevated PowerShell 7 console off the captured screen. Run
-`./scripts/Start-SunriseEdge.ps1 -Benchmark -Seconds 100` once.
-This follows the existing headless browser and its renderer replacements.
-The script verifies the game host, Python harness, Playwright driver and
-isolated Edge instance. It never launches a second window in this mode.
-Keep the game, driver host scheduling, address family and browser flags
-fixed between runs. Record the actual intervention interval. Compare
-individual draw gaps as well as one-second frame counts.
+When comparing browser scheduling, keep the game, driver, host scheduling,
+address family and browser flags fixed. Compare individual draw gaps and
+one-second frame counts in the trace.
 
 For a continuous half hour followed by five page reconnects and six
 automatic recoveries, substitute `--seconds 1810 --reconnect 5` and keep

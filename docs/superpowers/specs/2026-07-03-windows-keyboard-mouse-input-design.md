@@ -92,16 +92,11 @@ Verification commands:
 cargo test -p sunrise-daemon
 cargo test --workspace
 cargo build -p sunrise-daemon
-powershell.exe -ExecutionPolicy Bypass -File .\scripts\moonlight-smoke.ps1 `
-  -ResetConfig `
-  -SkipBuild `
-  -BuildTargetDir target\rebuild-capture `
-  -VideoSource qsv `
-  -CaptureBackend wgc `
-  -RunStream `
-  -StreamSeconds 35 `
-  -VideoStabilitySeconds 8
 ```
+
+For a live check, use [QSV capture](../../gamestream.md#windows-capture-smoke-test)
+with `SUNRISE_CAPTURE_BACKEND=wgc`, then [pair Moonlight](../../gamestream.md#test-with-moonlight)
+and check playback while sending input.
 
 The Moonlight regression confirms that adding the input subscriber does not consume or
 interfere with video control events.

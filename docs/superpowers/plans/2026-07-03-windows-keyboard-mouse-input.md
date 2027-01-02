@@ -452,22 +452,10 @@ Expected: formatting succeeds, all non-ignored tests pass, and the default Windo
 
 - [ ] **Step 3: Run real Moonlight video regression**
 
-Run:
-
-```powershell
-powershell.exe -ExecutionPolicy Bypass -File .\scripts\moonlight-smoke.ps1 `
-  -ResetConfig `
-  -SkipBuild `
-  -DaemonPath target\rebuild-input\debug\sunrise-daemon.exe `
-  -VideoSource qsv `
-  -CaptureBackend wgc `
-  -RunStream `
-  -StreamSeconds 35 `
-  -VideoStabilitySeconds 8
-```
-
-Expected: pairing completes, Desktop is listed, Moonlight reaches video decode, and the stream
-remains stable for eight seconds.
+Use the [QSV capture commands](../../gamestream.md#windows-capture-smoke-test)
+with `SUNRISE_CAPTURE_BACKEND=wgc`. Follow the [Moonlight pairing steps](../../gamestream.md#test-with-moonlight)
+against that running daemon. Verify that Desktop is listed, video decodes
+and playback stays stable for eight seconds while sending input.
 
 - [ ] **Step 4: Commit and push**
 

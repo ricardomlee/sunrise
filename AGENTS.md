@@ -27,31 +27,16 @@ The browser host build and playback checks are in [the Web guide](docs/web.md#re
 
 ## Optional GameStream compatibility daemon
 
-Local compatibility check:
+Build and test the compatibility daemon separately when changing it.
 
 ```powershell
-.\scripts\agent-check.ps1
+cargo test --locked -p sunrise-daemon
+cargo build --locked -p sunrise-daemon
 ```
 
-Real Moonlight stream check, when Moonlight is installed:
-
-```powershell
-.\scripts\agent-check.ps1 -MoonlightSmoke
-```
-
-QSV live capture check:
-
-```powershell
-.\scripts\agent-check.ps1 -CaptureWindows -MoonlightSmoke -VideoSource qsv -CaptureBackend wgc
-```
-
-Useful diagnostics:
-
-```powershell
-cargo run -p sunrise-daemon -- h264-inspect --input target\moonlight-smoke\qsv-preflight.h264 --require-idr --require-parameter-sets
-cargo run -p sunrise-daemon -- video-rtp-inspect --dump-dir target\moonlight-smoke\video-rtp-dump --require-complete-frame
-cargo run -p sunrise-daemon -- control-replay --dump-dir target\moonlight-smoke\control-dump --require-input
-```
+The [GameStream guide](docs/gamestream.md) covers QSV and NVENC capture,
+[Moonlight pairing](docs/gamestream.md#test-with-moonlight) and
+[offline diagnostics](docs/gamestream.md#stream-diagnostics).
 
 Common boundaries:
 

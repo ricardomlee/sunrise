@@ -7,14 +7,13 @@ apply to that executable. Run commands from the repository root.
 
 For browser sessions, follow the [Web host guide](web.md).
 For compatibility diagnostics, see the [agent runbook](agent-runbook.md)
-and [repository instructions](../AGENTS.md). Run
-`.\scripts\agent-check.ps1` for workspace tests and a daemon build.
-Add `-MoonlightSmoke` to test with a locally installed Moonlight client.
+and [repository instructions](../AGENTS.md).
 
 ## Build
 
 ```powershell
-cargo build -p sunrise-daemon
+cargo test --locked -p sunrise-daemon
+cargo build --locked -p sunrise-daemon
 ```
 
 ## Run
@@ -69,85 +68,37 @@ The response describes one placeholder app.
 - AppTitle: `Desktop`
 - IsHdrSupported: `0`
 
-## Automated Moonlight Smoke Test
+## Stream diagnostics
 
-On Windows with Moonlight installed:
+Start with an Annex B H.264 file you already have, or generate one with
+the [Windows capture commands](#windows-capture-smoke-test). Check that the
+stream includes an IDR frame and the required SPS/PPS parameter sets.
 
 ```powershell
-.\scripts\moonlight-smoke.ps1
+cargo run --locked -p sunrise-daemon -- h264-inspect --input target\capture-smoke\capture.h264 --require-idr --require-parameter-sets
 ```
 
-The script builds sunrise, starts the daemon with a test PIN, runs the real Moonlight CLI to pair with `127.0.0.1`, then runs `Moonlight.exe list 127.0.0.1 --csv --verbose` and checks that `Desktop` is returned. It also probes `/launch`, sends RTSP `OPTIONS`, `DESCRIBE`, `SETUP`, and `PLAY` requests using Moonlight-compatible close-after-response TCP transactions, sends UDP pings, and verifies that video/audio RTP packets are returned.
-
-To reset the smoke-only config and run a real Moonlight stream long enough to verify video decode:
+For an optional local [Moonlight test](#test-with-moonlight), run the daemon
+in a separate terminal. The following example uses the file above and records
+video and control packets. Use a fresh directory for each run. Control dumps
+contain session keys and input data. Keep all captures private.
 
 ```powershell
-.\scripts\moonlight-smoke.ps1 -ResetConfig -RunStream
+$env:SUNRISE_BIND_IP = "127.0.0.1"
+$env:SUNRISE_VIDEO_SOURCE = "annex-b"
+$env:SUNRISE_H264_PATH = "target\capture-smoke\capture.h264"
+$env:SUNRISE_VIDEO_RTP_DUMP_DIR = "target\video-rtp-dumps\run-1"
+$env:SUNRISE_CONTROL_DUMP_DIR = "target\control-dumps\run-1"
+cargo run --locked -p sunrise-daemon -- --config target\sunrise-test.toml
 ```
 
-The stream smoke waits for Moonlight's real RTSP handshake, audio/video stream startup, and video decoder initialization. It also fails if Moonlight reports audio decrypt errors.
-
-To capture and replay the encrypted ENet control channel after the stream smoke:
-
-```powershell
-.\scripts\moonlight-smoke.ps1 -ResetConfig -RunStream -ReplayControlDump
-```
-
-The replay step writes packets under `target\moonlight-smoke\control-dump`, decrypts them with the session RI key, and prints a summary such as `control replay: packets=92 decrypted=92 inputs=2 failures=0`. To make the smoke fail unless at least one supported keyboard or mouse input event was decoded:
+Connect Moonlight to `127.0.0.1`, start Desktop and send a test input.
+Stop the daemon and close that terminal to clear the session variables.
+Inspect the recorded packets from the repository root.
 
 ```powershell
-.\scripts\moonlight-smoke.ps1 -ResetConfig -RunStream -ReplayControlDump -RequireControlInput
-```
-
-You can also replay an existing dump directly:
-
-```powershell
-cargo run -p sunrise-daemon -- control-replay --dump-dir target\moonlight-smoke\control-dump --require-input
-```
-
-To capture and inspect the outgoing video RTP packets from the same real Moonlight stream:
-
-```powershell
-.\scripts\moonlight-smoke.ps1 -ResetConfig -RunStream -InspectVideoRtpDump
-```
-
-The inspect step writes packets under `target\moonlight-smoke\video-rtp-dump`, parses the RTP and NV video headers, and prints a summary such as `video RTP inspect: packets=239 frames=239 complete_frames=239 sequence_gaps=0 failures=0`. To make the smoke fail unless at least one complete video frame was sent:
-
-```powershell
-.\scripts\moonlight-smoke.ps1 -ResetConfig -RunStream -InspectVideoRtpDump -RequireVideoRtp
-```
-
-You can also inspect an existing video RTP dump directly:
-
-```powershell
-cargo run -p sunrise-daemon -- video-rtp-inspect --dump-dir target\moonlight-smoke\video-rtp-dump --require-complete-frame
-```
-
-For live QSV/NVENC runs, the smoke script can also inspect the encoded H.264 preflight file before Moonlight connects:
-
-```powershell
-.\scripts\moonlight-smoke.ps1 -ResetConfig -VideoSource qsv -CaptureBackend wgc -RunStream -InspectH264Preflight -RequireH264Idr -RequireH264ParameterSets
-```
-
-The H.264 inspect step checks Annex B frames, NAL unit types, IDR frames, and whether SPS/PPS are available by the first IDR frame. You can run it directly on any encoded output:
-
-```powershell
-cargo run -p sunrise-daemon -- h264-inspect --input target\capture-smoke\qsv.h264 --require-idr --require-parameter-sets
-```
-
-To run the same stream smoke with Windows WASAPI loopback audio instead of synthetic Opus silence:
-
-```powershell
-.\scripts\moonlight-smoke.ps1 -ResetConfig -RunStream -UseWasapiAudio
-```
-
-The smoke config uses a dedicated `sunrise-smoke` host name so Moonlight's local certificate cache does not collide with real hosts or previous experiments using the Windows computer name.
-
-The smoke test uses local `ffmpeg.exe` to generate `target\moonlight-smoke\testsrc.h264`. To use your own Annex B H.264 elementary stream when running the daemon manually:
-
-```powershell
-$env:SUNRISE_H264_PATH = "C:\path\to\sample.h264"
-cargo run -p sunrise-daemon
+cargo run --locked -p sunrise-daemon -- video-rtp-inspect --dump-dir target\video-rtp-dumps\run-1 --require-complete-frame
+cargo run --locked -p sunrise-daemon -- control-replay --dump-dir target\control-dumps\run-1 --require-input
 ```
 
 ## Windows Capture Smoke Test
@@ -261,21 +212,15 @@ cargo run -p sunrise-daemon --features native-nvenc
 
 On headless systems, run `capture-list` first. If the Parsec VDD output is not the primary monitor, set `SUNRISE_CAPTURE_MONITOR` to that one-based monitor index. If the VDD is exposed through a non-NVIDIA adapter, DXGI capture may still work but zero-copy NVENC may need a later cross-adapter copy path.
 
-If your Moonlight install is in a different location:
-
-```powershell
-.\scripts\moonlight-smoke.ps1 -MoonlightPath "C:\Path\To\Moonlight.exe"
-```
-
 ## Test With Moonlight
 
-1. Start sunrise:
+1. Keep the daemon running if you started it for [stream diagnostics](#stream-diagnostics) or live capture. Otherwise start it from the repository root.
 
    ```powershell
-   cargo run -p sunrise-daemon
+   cargo run --locked -p sunrise-daemon
    ```
 
-2. Find the Windows host IP address on your LAN.
+2. Use `127.0.0.1` for a local test or the Windows host's LAN address for a separate client.
 3. In Moonlight, manually add that IP address.
 4. Start pairing from Moonlight.
 5. When sunrise prints a terminal prompt, type the PIN shown by Moonlight and press Enter.

@@ -579,33 +579,10 @@ after 350 ms without a new report. Changing input source, losing focus or
 ending a control lease releases the controller. Reconnects require an
 explicit **启用控制**. Keyboard and mouse remain available in either mode.
 
-### Optional isolated Edge viewer on Windows
-
-Run `./scripts/Start-SunriseEdge.ps1 -LoopbackV6` from an ordinary
-PowerShell 7 terminal for the local IPv6 host. Omit `-LoopbackV6` for
-IPv4. For an existing Tailscale host run the script on the viewing PC
-with `-TailnetHost` followed by just the host's full `.ts.net` DNS name.
-Use `-Trial` for the trial port. Check the destination before pasting
-the private link in the viewer. Keep the link out of command arguments.
-Do not open a viewer on the same display that is being captured. Use
-the [headless game test](native-vdd.md#dedicated-game-benchmark) on a
-single-display host.
-
-The script starts Edge with a separate profile in the temporary directory
-(`Sunrise-Edge-Viewer`) and requests InPrivate mode. Keep this instance for
-Sunrise only. At launch the script requests early Dawn and DirectX
-capability queries to avoid a second GPU process during playback.
-This applies only when the script starts the viewer. Benchmark mode
-follows a running browser whose flags are chosen by the test harness.
-Its non-extension renderer children, including spares, receive
-High priority for up to 600 seconds by default. Use `-Seconds` to change
-the duration or `-WhatIf` to preview the target. The broker, GPU and
-other browser instances keep their original scheduling. High priority
-can compete with games and other workloads. This is an opt-in experiment.
-Leave the terminal running until the timer expires or close the dedicated
-viewer. The script restores surviving processes it changed on normal
-exit. Force-killing the script skips cleanup. Close the isolated instance
-in that case. The dedicated profile directory may remain on disk.
+On a single-display host, use the [headless game test](native-vdd.md#dedicated-game-benchmark)
+to avoid capturing the viewer itself. On a separate viewing PC, open the
+private link in your browser. Keep it out of command arguments. For an Edge
+startup pause, see the [isolated browser comparison](#a-single-long-frame-about-two-minutes-after-opening-edge).
 
 ## Opt in on the host
 
