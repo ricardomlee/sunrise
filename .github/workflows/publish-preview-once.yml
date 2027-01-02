@@ -6,7 +6,7 @@ on:
 permissions: {}
 jobs:
   publish:
-    if: github.repository == 'ricardomlee/sunrise' && github.event.before == '7a31e5e7d9c78ee9eefe5e41b763a95801caaf18' && github.run_attempt == 1
+    if: github.repository == 'ricardomlee/sunrise' && github.event.before == '316c3ead7632142fc8844261f923e73b5019a248' && github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -14,9 +14,11 @@ jobs:
     steps:
       - name: Verify the exact unsigned preview without executing it
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 --proto '=https' -H 'Accept: application/vnd.github.raw+json' 'https://api.github.com/repos/ricardomlee/sunrise/git/blobs/a242e1ec8860bc97ea9a5d56c641694dd313c71f' -o 'Sunrise-0.1.0-windows-x64-vdd-0.3.0.1-unsigned-preview.zip'
+          gh api -H 'Accept: application/vnd.github.raw+json' '/repos/ricardomlee/sunrise/git/blobs/a242e1ec8860bc97ea9a5d56c641694dd313c71f' > 'Sunrise-0.1.0-windows-x64-vdd-0.3.0.1-unsigned-preview.zip'
           printf '%s  %s\n' 'F89FDA6F0424935A47047A7A7BD6592EC2C91D0522A4BF4144B5D77AEEFF1D21' 'Sunrise-0.1.0-windows-x64-vdd-0.3.0.1-unsigned-preview.zip' > 'Sunrise-0.1.0-windows-x64-vdd-0.3.0.1-unsigned-preview.zip.sha256'
           sha256sum --check 'Sunrise-0.1.0-windows-x64-vdd-0.3.0.1-unsigned-preview.zip.sha256'
           cat > release.md <<'RELEASE_NOTES'
