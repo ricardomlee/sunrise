@@ -1,7 +1,7 @@
 # Run in a VS x64 Developer PowerShell with Windows SDK 10.0.26100.
 # Build only. No system-wide WDK, device setup, certificate or boot changes.
 [CmdletBinding()]
-param([string]$WdkPackage, [switch]$RestoreWdk, [switch]$VerifyInf)
+param([string]$WdkPackage, [switch]$RestoreWdk, [switch]$VerifyInf, [switch]$Catalog)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
@@ -37,6 +37,13 @@ $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $WdkPac
 try {
     foreach ($entry in $archive.Entries) {
         $name = $entry.FullName
+        if ($Catalog -and $name.StartsWith("c/bin/$kit/x86/") -and
+            ($entry.Name -in @('Inf2Cat.exe','WindowsProtectedFiles.xml') -or
+             $entry.Name -like 'Microsoft.UniversalStore.HardwareWorkflow.*.dll')) {
+            [IO.Directory]::CreateDirectory($tmp) | Out-Null
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry,(Join-Path $tmp $entry.Name))
+            continue
+        }
         if ($VerifyInf -and ($name.Replace('//','/') -eq "c/tools/$kit/x64/infverif.exe" -or
                              $name -eq "c/build/$kit/bin/x64/infverif.dll")) {
             [IO.Directory]::CreateDirectory($tmp) | Out-Null
@@ -57,9 +64,11 @@ try {
 } finally { $archive.Dispose() }
 
 Push-Location $root
+$savedFlags = $env:CARGO_ENCODED_RUSTFLAGS
 try {
     $triple = 'x86_64-pc-windows-msvc'
-    $target = Join-Path $root 'target'
+    $target = Join-Path $root 'target\vdd-build'
+    $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$env:USERPROFILE=/build","--remap-path-prefix=$root=/sunrise") -join [char]31
     cargo rustc --release --locked --target $triple --target-dir $target -p sunrise-media-engine --features driver-allocator --lib --crate-type staticlib
     if ($LASTEXITCODE) {throw 'Rust static library build failed'}
     $rust = Join-Path $target "$triple\release\sunrise_media_engine.lib"
@@ -74,9 +83,10 @@ try {
     cl.exe @flags "$src\Driver.cpp"
     if ($LASTEXITCODE) { throw 'WDK callback compilation failed' }
     $libs = @("$c\Lib\wdf\umdf\x64\2.33\WdfDriverStubUm.lib","$c\Lib\$kit\um\x64\iddcx\1.2\IddCxStub.lib",
-              'ntdll.lib','kernel32.lib','userenv.lib','ws2_32.lib','dbghelp.lib','advapi32.lib','ole32.lib',
+              'ntdll.lib','kernel32.lib','avrt.lib','userenv.lib','ws2_32.lib','dbghelp.lib','advapi32.lib','ole32.lib',
               'user32.lib','gdi32.lib','d3d11.lib','d3dcompiler.lib','dxgi.lib','cfgmgr32.lib','runtimeobject.lib','powrprof.lib','dwmapi.lib')
-    link.exe /NOLOGO /DLL /MACHINE:X64 /SUBSYSTEM:WINDOWS /INCLUDE:FxDriverEntryUm /OPT:REF /OPT:ICF /GUARD:CF /DYNAMICBASE /NXCOMPAT "/OUT:$dll" $obj $rust @libs
+    $versionResource=& "$PSScriptRoot\build-version.ps1" -FileName SunriseVdd.dll -OutputDirectory $tmp
+    link.exe /NOLOGO /DLL /MACHINE:X64 /SUBSYSTEM:WINDOWS /INCLUDE:FxDriverEntryUm /OPT:REF /OPT:ICF /GUARD:CF /DYNAMICBASE /NXCOMPAT "/OUT:$dll" $obj $rust $versionResource @libs
     if ($LASTEXITCODE) { throw 'UMDF link failed' }
     $exports = dumpbin.exe /nologo /exports $dll
     if ($LASTEXITCODE -or -not ($exports -match '\bFxDriverEntryUm\b')) {throw 'Missing UMDF entry point'}
@@ -88,8 +98,17 @@ try {
     }
     Copy-Item -LiteralPath $dll -Destination $out -Force
     Copy-Item -LiteralPath "$src\SunriseVdd.inf" -Destination $out -Force
+    if ($Catalog) {
+        $stage=Join-Path $tmp 'package'
+        New-Item -ItemType Directory -Path $stage | Out-Null
+        Copy-Item -LiteralPath "$out\SunriseVdd.inf","$out\SunriseVdd.dll" -Destination $stage
+        & "$tmp\Inf2Cat.exe" "/driver:$stage" /os:10_X64 /uselocaltime
+        if ($LASTEXITCODE -or !(Test-Path "$stage\SunriseVdd.cat")) {throw 'Inf2Cat failed'}
+        Copy-Item -LiteralPath "$stage\SunriseVdd.cat" -Destination "$out\SunriseVdd.cat" -Force
+    }
     Write-Output "Unsigned x64 UMDF build passed. FxDriverEntryUm present. DLL bytes $((Get-Item -LiteralPath $dll).Length)"
 } finally {
+    $env:CARGO_ENCODED_RUSTFLAGS = $savedFlags
     Pop-Location
     if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
 }

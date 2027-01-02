@@ -34,7 +34,8 @@ def check_status(path, want, token, origin=ORIGIN, body=b""):
 
 def test_viewer(browser, link):
     key = link.split("#")[1]
-    for path in ["/offer", "/frames", "/stop"]:
+    check_status("/frames", 404, key)
+    for path in ["/offer", "/stop"]:
         check_status(path, 401, "")
         check_status(path, 403, key, "https://untrusted.invalid")
         check_status(path, 401, "0" * 48)
@@ -44,6 +45,7 @@ def test_viewer(browser, link):
     page.on("pageerror", lambda error: errors.append(error))
     page.goto(ORIGIN)
     page.locator("#connect").wait_for()
+    assert not page.locator("#web-only, #mode-choice, #canvas").count()
     # Decode the embedded artwork under the viewer's content security policy.
     page.locator(".brand").evaluate("image => image.decode()")
     page.evaluate("""async () => {
@@ -66,11 +68,11 @@ def test_viewer(browser, link):
     assert page.url == ORIGIN + "/"
     assert page.locator("#source").inner_text() == "测试视频"
     assert "640 × 360" in page.locator("#metrics").inner_text()
-    check_status("/frames", 409, key)
+    check_status("/offer", 409, key, body=b"invalid")
     check_status("/stop", 204, key, body=b"wrong-session")
-    check_status("/frames", 409, key)
+    check_status("/offer", 409, key, body=b"invalid")
     page.screenshot(path=str(OUT / "view.png"))
-    source = "#canvas" if page.locator("#canvas").is_visible() else "#video"
+    source = "#video"
     sample = """node => {
         const c = document.createElement('canvas');
         c.width = 80; c.height = 45;
@@ -161,62 +163,135 @@ def test_late_reply(browser, link):
     print("PASS reconnect before the old session id arrives")
 
 
+def test_desktop_quality(browser, link):
+    """Test the real viewer's display negotiation without desktop access."""
+    for width, height, dpr, expected in [
+            (1280, 720, 1, "1280x720"), (1280, 800, 1.25, "1600x1000"),
+            (1280, 720, 1.5, "1920x1080"), (2560, 1600, 1, "2560x1600"), (1920,1080,2,"3840x2160")]:
+        page = browser.new_page(viewport={"width": 900, "height": 615},
+                                screen={"width": width, "height": height},
+                                device_scale_factor=dpr)
+        page.set_default_timeout(6000)
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+
+        def desktop(route):
+            reply = route.fetch()
+            route.fulfill(response=reply, body=reply.text().replace(
+                'id="app"', 'id="app" data-vdd data-desktop', 1))
+
+        page.route(ORIGIN + "/", desktop)
+        page.route("**/offer", lambda route: route.fulfill(status=423))
+        page.goto(ORIGIN)
+        page.locator("#connect").wait_for()
+        page.locator("#settings").click()
+        assert page.locator("#quality").input_value() == "detail60"
+        assert page.locator("#resolution").input_value() == "auto"
+        assert page.locator("#net-cap").input_value() == "0"
+        assert page.locator("#pref-balanced").is_checked()
+        assert expected.replace("x", " × ") in page.locator("#resolution-auto").inner_text()
+        assert page.locator("#rtc-fast").is_checked()
+        if dpr == 1.5:
+            page.locator("#panel").screenshot(path=str(OUT / "desktop-settings.png"))
+            assert page.locator("#details").is_hidden() and page.locator("#tab-manage").is_hidden()
+            page.locator("#tab-settings").press("ArrowRight")
+            assert page.locator("#tab-info").get_attribute("aria-selected") == "true"
+            assert page.locator("#screen-size").is_visible() and page.locator("#quality").is_hidden()
+            page.locator("#tab-info").press("ArrowRight")
+            assert page.locator("#tab-settings").get_attribute("aria-selected") == "true"
+        page.locator("#dismiss").click()
+        page.locator("#key").fill(link)
+
+        def negotiate(profile, size, cap="0", preference="balanced", hz=None):
+            with page.expect_request("**/offer") as sent:
+                page.locator("#connect").click()
+            headers = sent.value.headers
+            assert headers["x-sunrise-quality"] == profile
+            assert headers.get("x-sunrise-resolution") == size
+            assert headers["x-sunrise-hz"] in ("60","75","90","120","144","165")
+            if hz:
+                assert headers["x-sunrise-hz"] == hz
+            assert headers["x-sunrise-limit"] == cap
+            assert headers["x-sunrise-preference"] == preference
+            page.locator("#hint", has_text="Windows 会话已断开").wait_for()
+
+        negotiate("detail60", expected)
+        if dpr == 1.5:
+            page.locator("#settings").click()
+            page.locator("#resolution").select_option("1280x720")
+            page.locator("#net-cap").select_option("12")
+            page.locator("#pref-stable").check()
+            assert "缓慢提速" in page.locator("#pref-hint").inner_text()
+            assert "12 Mbps" in page.locator("#profile-info").inner_text()
+            page.locator("#dismiss").click()
+            negotiate("detail60", "1280x720", "12", "stable")
+            page.reload()
+            page.locator("#key").fill(link)
+            page.locator("#settings").click()
+            assert page.locator("#net-cap").input_value() == "12"
+            assert page.locator("#pref-stable").is_checked()
+            page.locator("#pref-quality").check()
+            assert "恢复画面细节" in page.locator("#pref-hint").inner_text()
+            page.locator("#pref-balanced").check()
+            page.locator("#net-cap").select_option("0")
+            page.locator("#capture-path").select_option("game")
+            page.locator("#stream-fps").select_option("120")
+            page.locator("#refresh").select_option("60")
+            page.locator("#resolution").select_option("2560x1600")
+            assert page.locator("#resolution-row").is_visible()
+            page.locator("#dismiss").click()
+            negotiate("game120", "2560x1600", hz="60")
+            page.locator("#settings").click()
+            page.locator("#refresh").select_option("144")
+            page.locator("#stream-fps").select_option("60")
+            assert "WGC" in page.locator("#profile-info").inner_text()
+            assert page.locator("#resolution option").count() == 17
+            assert page.locator("#refresh option").count() == 7
+            page.locator("#dismiss").click()
+            negotiate("game60", "2560x1600", hz="144")
+            assert page.evaluate("!localStorage.length")
+        assert not errors, errors
+        page.close()
+    print("PASS desktop defaults, physical screen fit, manual size, video cap and direct profile")
+
+
 def test_session_errors(browser, link):
     # Stub only the authenticated signaling replies. No Windows API on CI.
     page = browser.new_page()
     errors = []
     page.on("pageerror", lambda error: errors.append(error))
-    page.route("**/offer", lambda r: r.fulfill(status=423))
-    page.route("**/frames", lambda r: r.fulfill(status=423))
-    page.goto(link)
-    page.locator("#hint", has_text="Windows 会话已断开").wait_for(timeout=6000)
-    assert page.locator("#key").is_hidden()
-    page.unroute("**/offer")
-    page.unroute("**/frames")
-    page.route("**/offer", lambda r: r.fulfill(status=424))
-    page.route("**/frames", lambda r: r.fulfill(status=424))
-    page.locator("#connect").click()
-    page.locator("#hint", has_text="Parsec 虚拟屏已不可用").wait_for(timeout=6000)
-    page.locator("#web-only").check()
-    page.locator("#connect").click()
-    page.locator("#hint", has_text="Parsec 虚拟屏已不可用").wait_for(timeout=6000)
-    assert page.locator("#key").is_hidden()
-    page.locator("#web-only").uncheck()
-    page.unroute("**/offer")
-    page.unroute("**/frames")
-    page.route("**/offer", lambda r: r.fulfill(status=503))
-    page.route("**/stop", lambda r: r.fulfill(status=204))
-    for code, message in [(2, "首帧"), (3, "停止输出"), (4, "H.264"), (5, "超时"),
-                          (6, "过慢"), (1, "释放"), (7, "Windows 会话已断开"),
-                          (8, "Parsec 虚拟屏已不可用"), (9, "无法创建或维持虚拟屏")]:
-        terminal = bytes(4) + bytes([code]) + bytes(11)
-        page.route("**/frames", lambda r: r.fulfill(
-            status=200, headers={"x-sunrise-session": "mock"},
-            content_type="application/octet-stream", body=terminal), times=1)
+    attempts = []
+    page.on("request", lambda r: attempts.append(r.url.rsplit("/", 1)[-1])
+            if r.url.endswith(("/offer", "/frames")) else None)
+    page.goto(ORIGIN)
+    page.locator("#key").fill(link)
+    for status, message in [(423, "Windows 会话已断开"), (424, "Parsec 虚拟屏已不可用"),
+                            (503, "无法绑定 UDP 端口"), (422, "拒绝了视频协商")]:
+        page.route("**/offer", lambda route: route.fulfill(status=status), times=1)
         page.locator("#connect").click()
         page.locator("#hint", has_text=message).wait_for(timeout=6000)
         assert page.locator("#key").is_hidden()
+    assert attempts == ["offer"] * 4, attempts
     page.close()
     assert not errors, errors
-    print("PASS disconnected session, terminal codes and in-memory reconnect")
+    print("PASS terminal session and negotiation errors without a second transport")
 
 
 def test_display_labels(browser, link):
-    # Leave the real local H.264 response body and session lease intact.
+    # Leave the real WebRTC answer and session lease intact.
     # Only simulate Windows' source metadata, changing it on reconnect.
     page = browser.new_page()
     page.add_init_script("""{
         const send = window.fetch.bind(window);
         window.fetch = async (request, ...args) => {
             const r = await send(request, ...args);
-            if (!r.ok || !request.url?.endsWith('/frames')) return r;
+            if (!r.ok || !request.url?.endsWith('/offer')) return r;
             const headers = new Headers(r.headers);
             headers.set('x-sunrise-source', window.testSource);
             return new Response(r.body, {status: r.status, headers});
         };
     }""")
     page.goto(ORIGIN)
-    page.locator("#web-only").check()
     page.locator("#key").fill(link)
     for source, label in [("rdp", "RDP 桌面"), ("parsec", "Parsec 虚拟屏"),
                           ("parsec-managed", "按需虚拟屏")]:
@@ -234,12 +309,11 @@ def test_display_labels(browser, link):
     print("PASS RDP warning and Parsec source label after reconnect (simulated metadata)")
 
 
-def check_performance(page, transport, already_open=False):
-    """Use the real loopback lease, matching WebRTC and WebCodecs frame keys."""
-    if not already_open:
-        assert page.locator("#telemetry").is_hidden()
-        page.locator("#performance").click()
-    page.locator("#perf-transport", has_text=transport).wait_for(timeout=4000)
+def check_performance(page):
+    """Use real WebRTC RTP timestamps for playback and probe measurements."""
+    assert page.locator("#telemetry").is_hidden()
+    page.locator("#performance").click()
+    page.locator("#perf-transport", has_text="WebRTC").wait_for(timeout=4000)
     assert page.locator("#telemetry").evaluate("el => getComputedStyle(el).pointerEvents") == "none"
     page.locator("#perf-path", has_text="本机").wait_for(timeout=5000)
     page.locator("#perf-probe", has_text="ms").wait_for(timeout=8500)
@@ -250,17 +324,13 @@ def check_performance(page, transport, already_open=False):
         assert float(page.locator("#perf-" + name).inner_text()) > 0
     for name in ["decode", "render", "queue", "rtt"]:
         page.locator("#perf-" + name, has_text="ms").wait_for(timeout=4000)
-    unit = "帧" if transport == "WebCodecs" else "ms"
-    page.locator("#perf-buffer", has_text=unit).wait_for(timeout=4000)
-    if transport == "WebRTC":
-        page.locator("#perf-submit", has_text="ms").wait_for(timeout=4500)
-    else:
-        assert not page.locator("#perf-submit").is_visible()
-    assert page.locator("#perf-ice").is_visible() == (transport == "WebRTC")
+    page.locator("#perf-buffer", has_text="ms").wait_for(timeout=4000)
+    page.locator("#perf-submit", has_text="ms").wait_for(timeout=4500)
+    assert page.locator("#perf-ice").is_visible()
     assert page.locator("#control").is_hidden()
     assert page.locator("#sound").is_hidden()
-    page.screenshot(path=str(OUT / f"performance-{transport}.png"))
-    print(f"PASS {transport} frame-matched probe, interval counters and read-only diagnostics")
+    page.screenshot(path=str(OUT / "performance-WebRTC.png"))
+    print("PASS WebRTC frame-matched probe, interval counters and read-only diagnostics")
 
 
 def test_recovery(browser, link):
@@ -273,11 +343,12 @@ def test_recovery(browser, link):
                 if req.url.endswith("/stop") else None)
         page.on("pageerror", lambda error: errors.append(error))
         page.add_init_script("""window.RTCPeerConnection = class extends window.RTCPeerConnection {
-            constructor(...args) { super(...args); window.testPeer = this; }
+            constructor(...args) { super(...args); window.testPeer = this;
+                window.peers = (window.peers || 0) + 1; }
         }""")
 
         def record(response):
-            if response.status == 200 and response.url.endswith(("/offer", "/frames")):
+            if response.status == 200 and response.url.endswith("/offer"):
                 sessions.append(response.headers["x-sunrise-session"])
                 profiles.append(response.request.headers.get("x-sunrise-quality"))
 
@@ -294,7 +365,7 @@ def test_recovery(browser, link):
         page.locator("#metrics", has_text="WebRTC").wait_for(timeout=12000)
         page.wait_for_timeout(1200)
         if kind == "closed":
-            check_performance(page, "WebRTC")
+            check_performance(page)
             assert page.evaluate("""() => {
                 const receiver = window.testPeer.getReceivers()[0];
                 return !('jitterBufferTarget' in receiver) || receiver.jitterBufferTarget === 0;
@@ -304,60 +375,40 @@ def test_recovery(browser, link):
             # Stop only this synthetic session on the local host. The browser
             # gets no close notification and must notice the missing frames.
             check_status("/stop", 204, key, body=sessions[-1].encode())
-        page.locator("#metrics", has_text="WebCodecs").wait_for(timeout=14000)
-        assert stops == ["1"], stops
-        assert page.locator("#canvas").is_visible()
-        assert len(sessions) == 2 and sessions[0] != sessions[1]
-        assert profiles == (["game120"] if kind == "closed" else ["host"]) * 2, profiles
+        def recovered(n):
+            page.wait_for_function("""n => window.peers === n && testPeer.connectionState === 'connected' &&
+                document.body.dataset.state === 'live' && document.querySelector('#metrics').textContent.includes('WebRTC')
+            """, arg=n, timeout=14000)
+            assert len(set(sessions)) == n and len(sessions) == n
+            assert stops == ["1"] * (n - 1), stops
+            assert profiles == (["game120"] if kind == "closed" else ["host"]) * n, profiles
+            assert page.locator("#attempts").inner_text() == str(n - 1)
+        recovered(2)
         if kind == "closed":
-            check_performance(page, "WebCodecs", already_open=True)
-        check_status("/stop", 204, key, body=sessions[-1].encode())
-        page.locator("#hint", has_text="正在重试").wait_for(timeout=5000)
-        assert page.locator("#telemetry").is_hidden()
-        if kind == "closed":
-            page.locator("#stop").click()
-            page.wait_for_timeout(3200)
-            assert len(sessions) == 2 and page.locator("#app").get_attribute("data-state") == "idle"
+            # A second loss can still be recovered. A third must not spin.
+            page.evaluate("testPeer.close()")
+            recovered(3)
+            page.evaluate("testPeer.close()")
+            page.locator("#hint", has_text="连接已关闭").wait_for(timeout=6000)
+            page.wait_for_timeout(950)
+            assert len(sessions) == 3
         else:
-            page.locator("body[data-state=live]").wait_for(timeout=9000)
-            assert len(sessions) == 3 and page.locator("#canvas").is_visible()
-            with page.expect_response(lambda r: r.url.endswith("/stop") and r.status == 204):
-                page.locator("#stop").click()
+            # Stop while the previous lease is still being returned.
+            page.evaluate("""() => {
+                const send = window.fetch.bind(window);
+                window.fetch = async (req,...args) => {
+                    if (req.url?.endsWith('/stop')) await new Promise(r=>setTimeout(r,900));
+                    return send(req,...args);
+                };
+                testPeer.close();
+            }""")
+            page.locator("body[data-state=starting]").wait_for(timeout=6000)
+            page.locator("#stop").click()
+            page.wait_for_timeout(1600)
+            assert len(sessions) == 2 and page.locator("#app").get_attribute("data-state") == "idle"
         page.close()
         assert not errors, errors
-    print("PASS live RTC close, silent stall, WebCodecs retry and stop during recovery")
-
-
-def test_web_only(browser, link):
-    page = browser.new_page()
-    paths, sessions, errors = [], [], []
-    page.on("pageerror", lambda error: errors.append(error))
-
-    def record(response):
-        if response.url.endswith(("/offer", "/frames")):
-            paths.append(response.url.rsplit("/", 1)[-1])
-            if response.status == 200:
-                sessions.append(response.headers["x-sunrise-session"])
-
-    page.on("response", record)
-    page.goto(ORIGIN)
-    page.locator("#web-only").check()
-    page.locator("#key").fill(link)
-    page.locator("#connect").click()
-    page.locator("#metrics", has_text="WebCodecs").wait_for(timeout=8000)
-    # Disrupt the HTTP stream three times. Two automatic retries are allowed.
-    for _ in range(3):
-        check_status("/stop", 204, link.split("#")[1], body=sessions[-1].encode())
-        if len(sessions) < 3:
-            page.locator("#hint", has_text="正在重试").wait_for(timeout=5000)
-            page.wait_for_selector("body[data-state=live]", timeout=10000)
-    page.wait_for_selector("body[data-state=idle]", timeout=5000)
-    page.wait_for_timeout(3200)
-    assert paths == ["frames"] * 3, paths
-    assert page.locator("#web-only").is_checked()
-    assert not errors, errors
-    page.close()
-    print("PASS manual WebCodecs mode and bounded retry budget")
+    print("PASS RTC-only close, silent stall, bounded retries and stop during recovery")
 
 
 def test_policy(browser, link):
@@ -366,9 +417,14 @@ def test_policy(browser, link):
     page.goto(ORIGIN)
     results = page.evaluate("""async token => {
         const auth = {Authorization:'Bearer '+token};
-        const bad = await fetch('/frames',{method:'POST',headers:{...auth,'x-sunrise-quality':'bogus'}});
-        const video = await fetch('/frames',{method:'POST',headers:auth});
+        const peer = new RTCPeerConnection();
+        peer.addTransceiver('video', {direction:'recvonly'});
+        const offer = await peer.createOffer();
+        await peer.setLocalDescription(offer);
+        const bad = await fetch('/offer',{method:'POST',headers:{...auth,'x-sunrise-quality':'bogus'},body:offer.sdp});
+        const video = await fetch('/offer',{method:'POST',headers:auth,body:offer.sdp});
         const id = video.headers.get('x-sunrise-session');
+        await peer.setRemoteDescription({type:'answer',sdp:await video.text()});
         const take = ws => new Promise(resolve=>{
             const timer=setTimeout(()=>resolve('timeout'),4000);
             ws.onmessage=e=>{clearTimeout(timer);resolve(e.data)};
@@ -390,7 +446,7 @@ def test_policy(browser, link):
         const audio=await command('audio on');
         const revoked=take(socket);
         await fetch('/stop',{method:'POST',headers:auth,body:id});
-        await video.body.cancel();
+        peer.close();
         return [bad.status,wrong,stale,mode,second,control,audio,await revoked];
     }""", link.split("#")[1])
     assert results == [400, "closed", "closed", "ready 0 0", "closed", "denied", "denied", "closed"], results
@@ -406,25 +462,27 @@ def test_companion(browser, link):
     page.on("pageerror", lambda e: errors.append(str(e)))
 
     def record(response):
-        if response.status == 200 and response.url.endswith("/frames"):
+        if response.status == 200 and response.url.endswith("/offer"):
             sessions.append(response.headers["x-sunrise-session"])
 
     page.on("response", record)
     page.goto(ORIGIN)
-    page.locator("#web-only").check()
     page.locator("#key").fill(link)
     page.locator("#connect").click()
     page.locator("body[data-state=live]").wait_for(timeout=8000)
     page.locator("#settings").click()
+    page.locator("#tab-info").click()
     page.locator("#rate", has_text="Mbps").wait_for(timeout=6000)
     assert float(page.locator("#rate").inner_text().split()[0]) > 0
     assert page.locator("#rtt").inner_text().endswith("ms")
+    assert page.locator("#quality").is_hidden()
+    page.locator("#tab-settings").click()
     assert page.locator("#quality").is_disabled()
     assert not page.locator("#control").is_visible()
     assert not page.locator("#sound").is_visible()
     page.locator("#recover").uncheck()
     page.locator("#dismiss").click()
-    check_performance(page, "WebCodecs")
+    check_performance(page)
     page.locator("#full").click()
     page.locator("#stage:fullscreen").wait_for()
     assert page.locator("#telemetry").is_visible()
@@ -434,7 +492,7 @@ def test_companion(browser, link):
     page.locator("#stage:fullscreen").wait_for(state="detached")
     assert page.locator("#performance").get_attribute("aria-pressed") == "false"
     check_status("/stop", 204, link.split("#")[1], body=sessions[0].encode())
-    page.locator("body[data-state=idle]").wait_for(timeout=5000)
+    page.locator("body[data-state=idle]").wait_for(timeout=8000)
     page.wait_for_timeout(1500)
     assert len(sessions) == 1 and not errors, errors
     page.locator("#change").click()
@@ -443,17 +501,317 @@ def test_companion(browser, link):
     print("PASS authenticated telemetry, read-only UI, recovery opt-out and changing a link")
 
 
-def test_devices(browser, link, managed=False):
+def test_desktop_inputs(page, events, wire):
+    """Drive the real WASM viewer with a synthetic controller, lock API and host."""
+    page.evaluate("""() => {
+        window.pads = [];
+        window.unlocks = 0;
+        Object.defineProperty(navigator, 'getGamepads', {value: () => {
+            if (window.blockPad) throw new DOMException("blocked", "SecurityError");
+            return window.pads;
+        }});
+        Object.defineProperty(navigator, 'keyboard', {value: {
+            lock: () => window.deny ? Promise.reject(new Error("denied")) :
+                window.defer ? new Promise(resolve => window.finishLock = resolve) : Promise.resolve(),
+            unlock: () => ++window.unlocks
+        }});
+    }""")
+    page.locator("#control").click()
+    page.locator("#keys").click(timeout=4000)
+    assert page.locator("#xpad").is_hidden() and page.locator("#key-capture").is_hidden()
+    page.locator("#pad-status", has_text="尚未检测到").wait_for(timeout=2000)
+    page.locator("#keys-panel").dispatch_event("wheel", {"deltaY": 120, "bubbles": True})
+    for w, h in [(320, 568), (667, 375), (844, 390), (1080, 760)]:
+        page.set_viewport_size({"width": w, "height": h})
+        assert page.locator("#keys-panel").evaluate("""p => {
+            const panel = p.getBoundingClientRect(), stage = document.getElementById('stage').getBoundingClientRect();
+            return panel.left >= 0 && panel.right <= innerWidth && panel.bottom <= stage.bottom &&
+                p.scrollWidth <= p.clientWidth && p.scrollHeight <= p.clientHeight;
+        }"""), (w, h)
+    page.evaluate("window.pads=[{index:0,mapping:'',connected:true,buttons:[{pressed:true}],axes:[]}]")
+    page.locator("#pad-status", has_text="非标准手柄").wait_for(timeout=2000)
+    assert not any(e.startswith("pad ") for e in events)
+    page.evaluate("window.pads[0]={index:0,mapping:'standard',connected:true,buttons:[{value:0}],axes:[]}")
+    page.locator("#pad-status", has_text="已识别").wait_for(timeout=2000)
+    page.evaluate("window.pads[0].buttons=[{pressed:true}]")
+    page.locator("#pad-status", has_text="已接入").wait_for(timeout=2000)
+    page.evaluate("window.blockPad=true")
+    page.locator("#pad-status", has_text="拒绝").wait_for(timeout=2000)
+    page.wait_for_timeout(50)
+    reports = [e for e in events if e.startswith("pad ")]
+    assert reports[0] == "pad 4096 0 0 0 0 0 0" and reports[-1] == "pad 0 0 0 0 0 0 0", reports
+    page.evaluate("window.blockPad=false; window.pads=[]")
+    page.locator("#key-switch").click()
+    assert page.evaluate("document.activeElement.id") == "stage"
+    page.keyboard.down("a")
+    page.keyboard.down("Meta")
+    page.keyboard.up("a")
+    page.keyboard.up("Meta")
+    page.keyboard.down("w")
+    page.locator("#keys").focus()
+    page.keyboard.up("w")
+    page.locator("#keys").click()
+    page.locator("#key-esc").click()
+    page.wait_for_timeout(80)
+    assert [e for e in events if e.startswith("key ")] == [
+        "key AltLeft 1", "key Tab 1", "key Tab 0", "key AltLeft 0",
+        "key KeyA 1", "key KeyA 0", "key KeyW 1", "key KeyW 0",
+        "key Escape 1", "key Escape 0"], events
+    assert not any(e.startswith(("button ", "wheel ")) for e in events)
+    back = page.locator("#return-app")
+    assert back.is_hidden()
+    before = len(events)
+    wire.send("input tray")
+    page.locator("#notice", has_text="拦截右键").wait_for(timeout=2000)
+    assert page.locator("#stage.controlling").count() and events[before:] == []
+    wire.send("input elevated return")
+    page.locator("#notice", has_text="管理员权限").wait_for(timeout=2000)
+    back.click(timeout=2000)
+    assert back.is_hidden() and not page.locator("#stage.controlling").count()
+    wire.send("return ok")
+    page.locator("#notice", has_text="确认画面").wait_for(timeout=2000)
+    assert events.count("input return") == 1 and events.count("input on") == 1, events
+    assert not page.locator("#stage.controlling").count()
+    page.locator("#control").click()
+    page.locator("#keys").wait_for(timeout=2000)
+    wire.send("input elevated return")
+    back.click(timeout=2000)
+    wire.send("return unavailable")
+    page.locator("#notice", has_text="未能切回").wait_for(timeout=2000)
+    assert events.count("input return") == 2 and events.count("input on") == 2, events
+    assert back.is_hidden() and not page.locator("#stage.controlling").count()
+    wire.send("input elevated menu")
+    page.locator("#notice", has_text="菜单").wait_for(timeout=2000)
+    assert back.is_hidden() and not page.locator("#stage.controlling").count()
+    page.locator("#control").click()
+    page.locator("#stage.controlling").wait_for(timeout=2000)
+    wire.send("input protected menu")
+    page.locator("#notice", has_text="主机键盘").wait_for(timeout=2000)
+    assert back.is_hidden() and not page.locator("#stage.controlling").count()
+    print("PASS tray warning keeps control, protected menu releases it without a focus offer")
+    page.locator("#control").click()
+    page.locator("#keys").wait_for(timeout=2000)
+    wire.send("input elevated")
+    page.locator("#notice", has_text="管理员权限").wait_for(timeout=2000)
+    assert back.is_hidden()
+    assert page.locator("#keys").is_hidden() and page.locator("#pad-toggle").is_hidden()
+    page.locator("#full").click()
+    page.locator("#stage:fullscreen").wait_for()
+    page.locator("#full-control").click()
+    page.locator("#keys").click()
+    page.evaluate("window.deny=true")
+    page.locator("#key-capture").click()
+    page.locator("#notice", has_text="未允许").wait_for(timeout=2000)
+    page.evaluate("window.deny=false")
+    page.locator("#key-capture").click()
+    page.locator("#notice", has_text="已捕获").wait_for(timeout=2000)
+    page.keyboard.press("Escape")
+    page.keyboard.press("Shift+Escape")
+    page.locator("#stage.controlling").wait_for(state="detached", timeout=2000)
+    assert page.evaluate("window.unlocks") == 1
+    page.wait_for_timeout(100)
+    assert events.count("key Escape 1") == events.count("key Escape 0") == 2, events
+    assert events[-1] == "input off", events
+    page.locator("#full-control").click()
+    page.locator("#keys").click()
+    page.evaluate("window.defer=true")
+    page.locator("#key-capture").click()
+    page.evaluate("window.dispatchEvent(new Event('blur')); window.finishLock()")
+    page.wait_for_timeout(100)
+    assert not page.locator("#stage.controlling").count() and page.evaluate("window.unlocks") >= 2
+    assert events[-1] == "input pause"
+    page.locator("#resume-control").click()
+    page.locator("#stage.controlling").wait_for(timeout=2000)
+    assert page.locator("#full-control").inner_text() == "释放控制"
+    page.locator("#full-control").click()
+    page.locator("#exit-full").click()
+    page.locator("#settings").wait_for()
+    assert page.locator("#admin-access").is_hidden()
+    wire.send("ready desktop-admin-xbox 1")
+    page.locator("#settings").click()
+    page.locator("#tab-manage").click()
+    code = page.locator("#admin-code")
+    code.fill("not-a-grant")
+    page.locator("#admin-enable").click()
+    assert not code.input_value() and not any(e.startswith("input admin ") for e in events)
+    code.fill("a" * 32)
+    page.locator("#admin-enable").click()
+    page.locator("#admin-error", has_text="未授权").wait_for(timeout=2000)
+    assert not code.input_value() and not page.locator("#stage.controlling").count()
+    code.fill("b" * 32)
+    page.locator("#admin-enable").click()
+    page.locator("#control", has_text="释放管理员控制").wait_for(timeout=2000)
+    assert not code.input_value() and page.locator("#stage.controlling").count()
+    assert page.locator("#full-control").inner_text() == "释放管理员控制"
+    wire.send("input tray")
+    page.locator("#notice", has_text="拦截右键").wait_for(timeout=2000)
+    assert page.locator("#control").inner_text() == "释放管理员控制"
+    granted = len(events)
+    page.evaluate("window.dispatchEvent(new Event('blur'))")
+    page.locator("#resume-control").wait_for(timeout=2000)
+    page.wait_for_timeout(100)
+    assert events[-1] == "input pause" and not page.locator("#stage.controlling").count()
+    page.keyboard.press("KeyZ")
+    page.locator("#stage").click(position={"x": 300, "y": 200})
+    page.locator("#stage.controlling").wait_for(timeout=2000)
+    assert events[granted:] == ["input pause", "input resume"], events[granted:]
+    assert page.locator("#control").inner_text() == "释放管理员控制"
+    page.locator("#full").click()
+    page.locator("#stage:fullscreen").wait_for()
+    page.locator("#stage > #panel").wait_for(state="attached")
+    page.locator("#stage.controlling").wait_for(timeout=2000)
+    page.locator("#full-settings").click()
+    page.locator("#stage.paused").wait_for(timeout=2000)
+    page.locator("#tab-manage").click()
+    code.fill("1234")
+    page.locator("#tab-info").click()
+    assert not code.input_value() and page.locator("#stage.paused").count()
+    page.locator("#dismiss").click()
+    page.locator("#stage.controlling").wait_for(timeout=2000)
+    assert not code.input_value() and page.locator("#stage.controlling").count()
+    page.locator("#exit-full").click()
+    page.locator("#app > #panel").wait_for(state="attached", timeout=2000)
+    page.locator("#stage.controlling").wait_for(timeout=2000)
+    assert page.locator("#control").inner_text() == "释放管理员控制"
+    assert "input off" not in events[granted:] and events.count("input admin " + "b" * 32) == 1
+    assert not code.input_value() and page.locator("#admin-access").is_hidden()
+    # Reopen the panel in the same JS task, before the resume reply can arrive.
+    before = len(events)
+    page.evaluate("""() => {
+        document.querySelector('#settings').click();
+        document.querySelector('#dismiss').click();
+        document.querySelector('#settings').click();
+    }""")
+    page.wait_for_timeout(100)
+    assert events[before:] == ["input pause", "input resume", "input pause"], events[before:]
+    assert page.locator("#stage.paused").count() and page.locator("#panel").is_visible()
+    page.locator("#dismiss").click()
+    page.locator("#stage.controlling").wait_for(timeout=2000)
+    assert page.locator("#control").inner_text() == "释放管理员控制"
+    page.locator("#settings").click()
+    page.evaluate("window.dispatchEvent(new Event('blur'))")
+    page.locator("#dismiss").click()
+    page.locator("#resume-control").wait_for(timeout=2000)
+    assert not page.locator("#stage.controlling").count()
+    page.locator("#resume-control").click()
+    page.locator("#stage.controlling").wait_for(timeout=2000)
+    page.keyboard.press("Escape")
+    page.locator("#resume-control").wait_for(timeout=2000)
+    wire.send("input expired")
+    page.locator("#control", has_text="启用控制").wait_for(timeout=2000)
+    assert page.locator("#resume-control").is_hidden()
+    wire.send("ready desktop-password-xbox 1")
+    page.locator("#settings").click()
+    page.locator("#tab-manage").click()
+    page.locator("#admin-label", has_text="口令").wait_for(timeout=2000)
+    assert code.get_attribute("type") == "password"
+    assert code.get_attribute("autocomplete") == "off"
+    before = len(events)
+    code.fill("short")
+    code.press("Enter")
+    assert not code.input_value() and not any(e.startswith("input admin ") for e in events[before:])
+    for cause, hint in [("mismatch", "口令不匹配"), ("protected", "窗口受保护"),
+                        ("protected menu", "主机键盘"),
+                        ("device", "输入设备"), ("unavailable", "输入服务"),
+                        ("busy", "没有释放"), ("retry 1", "倒计时")]:
+        code.fill("fixture-" + cause)
+        code.press("Enter")
+        page.locator("#admin-error", has_text=hint).wait_for(timeout=2000)
+        assert not code.input_value() and not page.locator("#stage.controlling").count()
+        if cause == "retry 1":
+            assert page.locator("#admin-enable").is_disabled()
+            page.wait_for_function("() => !document.querySelector('#admin-enable').disabled", timeout=3000)
+    page.locator("#panel").screenshot(path=str(OUT / "desktop-management.png"))
+    print("PASS distinct grant errors, cooldown and retry in the open management tab")
+    code.fill("demo!6")
+    code.press("Enter")
+    page.locator("#control", has_text="释放管理员控制").wait_for(timeout=2000)
+    assert not code.input_value() and events[before:].count("input admin demo!6") == 1
+    wire.send("input protected menu")
+    page.locator("#notice", has_text="主机键盘").wait_for(timeout=2000)
+    assert not page.locator("#stage.controlling").count() and page.locator("#panel").is_hidden()
+    page.locator("#control", has_text="启用控制").wait_for(timeout=2000)
+    print("PASS password mode, invalid short entry, Enter, one grant and cleared field")
+    wire.send("input memory ready")
+    page.locator("#settings").click()
+    page.locator("#tab-manage").click()
+    remember = page.locator("#admin-remember")
+    remember.wait_for(timeout=2000)
+    assert not remember.is_checked()
+    before = len(events)
+    remember.check()
+    code.fill("demo!6")
+    code.press("Enter")
+    page.locator("#control", has_text="释放管理员控制").wait_for(timeout=2000)
+    page.locator("#control").click()
+    page.locator("#control", has_text="启用管理员控制").wait_for(timeout=2000)
+    page.locator("#control").click()
+    page.locator("#control", has_text="释放管理员控制").wait_for(timeout=2000)
+    page.locator("#settings").click()
+    page.locator("#tab-manage").click()
+    assert code.is_hidden() and not code.input_value()
+    page.locator("#admin-forget").click()
+    page.locator("#admin-error", has_text="已取消").wait_for(timeout=2000)
+    assert events[before:].count("input remember demo!6") == 1
+    assert events[before:].count("input trusted") == 1
+    assert events[-2:] == ["input off", "input forget"], events[before:]
+    assert not remember.is_checked() and not page.locator("#stage.controlling").count()
+    page.locator("#dismiss").click()
+    page.locator("#control", has_text="启用控制").wait_for(timeout=2000)
+    wire.send("input memory trusted")
+    page.locator("#control", has_text="启用管理员控制").wait_for(timeout=2000)
+    page.locator("#control").click()
+    page.locator("#admin-error", has_text="已失效").wait_for(timeout=2000)
+    assert not code.input_value() and not page.locator("#stage.controlling").count()
+    page.locator("#dismiss").click()
+    print("PASS opt-in browser approval, repeat access, cancellation and stale approval")
+    wire.send("budget 22500000")
+    page.locator("#settings").click()
+    page.locator("#pixel-fit").check()
+    assert page.locator("#apply").is_hidden()
+    page.locator("#tab-info").click()
+    page.locator("#budget", has_text="22.5 Mbps").wait_for(timeout=2000)
+    page.locator("#scale", has_text="100.0%").wait_for(timeout=2000)
+    page.locator("#panel").screenshot(path=str(OUT / "desktop-info.png"))
+    page.locator("#dismiss").click()
+    picture = page.locator("#video").bounding_box()
+    assert picture["width"] == 640 and picture["height"] == 360, picture
+    page.locator("#control").click()
+    page.locator("#stage.controlling").wait_for()
+    offset = len(events)
+    # The black margin must not map to a click on the edge of the desktop.
+    page.mouse.click(picture["x"] - 20, picture["y"] + 90)
+    page.mouse.click(picture["x"] + 160, picture["y"] + 90)
+    page.wait_for_timeout(120)
+    clicks = events[offset:]
+    assert clicks.count("button 0 1") == clicks.count("button 0 0") == 1, clicks
+    assert "move 16384 16384" in clicks, clicks
+    page.locator("#control").click()
+    page.set_viewport_size({"width": 400, "height": 550})
+    assert page.locator("#video").bounding_box()["width"] <= 400
+    print("PASS native pixels, fit on small displays, letterbox exclusion and bitrate budget")
+    assert page.evaluate("!localStorage.length && !sessionStorage.length")
+    print("PASS desktop pause, consumed return click, fullscreen, settings, blur, expiry and one admin grant")
+    page.locator("#stop").click()
+
+
+def test_devices(browser, link, managed=False, xbox=False, desktop=False):
     """A browser-only device double. No OS input injection or speaker capture."""
     context = browser.new_context(has_touch=True, viewport={"width": 1080, "height": 760})
     page = context.new_page()
     errors, events, profiles = [], [], []
+    wires = []
     page.on("pageerror", lambda e: errors.append(str(e)))
 
     def socket(route):
+        wires.append(route)
+        grant = None
+        remembered = False
         def receive(msg):
+            nonlocal grant, remembered
             if " Bearer " in msg:
-                route.send("ready 1 0" if managed else "ready 1 1")
+                route.send("ready desktop-xbox 1" if desktop else "ready xbox game" if xbox else
+                           "ready 1 0" if managed else "ready 1 1")
             elif msg.startswith("ping "):
                 route.send("stats " + msg.split()[1] + " 16000")
             elif msg == "meter":
@@ -461,19 +819,39 @@ def test_devices(browser, link, managed=False):
             else:
                 events.append(msg)
                 if msg == "input on":
+                    grant = msg
                     route.send("input on")
+                if msg == "input off":
+                    grant = None
+                if msg == "input resume":
+                    route.send(grant or "input expired")
+                if msg == "input remember demo!6":
+                    remembered, grant = True, "input admin"
+                    route.send("input memory trusted")
+                    route.send(grant)
+                if msg == "input trusted":
+                    grant = "input admin" if remembered else None
+                    route.send(grant or "input untrusted")
+                if msg == "input forget":
+                    assert not grant
+                    remembered = False
+                    route.send("input memory forgotten")
+                if msg.startswith("input admin "):
+                    grant = "input admin" if msg in ("input admin " + "b" * 32, "input admin demo!6") else None
+                    if msg.startswith("input admin fixture-"):
+                        route.send("input " + msg.split("fixture-", 1)[1])
+                    else:
+                        route.send(grant or "input refused")
                 if msg == "audio on":
                     route.send("audio on")
-                    route.send(bytes([0,64,0,192]) * 960)
+                    route.send(bytes([0,64,0,192]) * (480 if xbox else 960))
 
         route.on_message(receive)
 
     page.route_web_socket("**/companion", socket)
     page.add_init_script("""{
-        // Two batches of real decoded frames, one game tick apart. Keep
-        // drawing on the second tick even with a fixed decoder delay.
-        const close = VideoFrame.prototype.close;
-        const draw = CanvasRenderingContext2D.prototype.drawImage;
+        // Pair the doubles' probe replies with actual decoded RTC timestamps.
+        const rvfc = HTMLVideoElement.prototype.requestVideoFrameCallback;
         const send = WebSocket.prototype.send;
         WebSocket.prototype.send = function(message) {
             if (message.startsWith("probe ")) {
@@ -482,48 +860,21 @@ def test_devices(browser, link, managed=False):
             }
             return send.call(this, message);
         };
-        window.burst = {closed:[], painted:[]};
-        VideoFrame.prototype.close = function() {
-            if (window.measuring) burst.closed.push(this.timestamp);
-            return close.call(this);
-        };
-        CanvasRenderingContext2D.prototype.drawImage = function(frame, ...args) {
-            if (window.frameProbe) {
-                const [socket, message] = window.frameProbe;
-                window.frameProbe = null;
-                const data = message + " " + frame.timestamp + " 120 100 300 200";
-                queueMicrotask(() => socket.dispatchEvent(new MessageEvent("message", {data})));
-            }
-            if (window.measuring) burst.painted.push(frame.timestamp);
-            return draw.call(this, frame, ...args);
-        };
-        window.VideoDecoder = class extends window.VideoDecoder {
-            constructor(init) {
-                let batch = [];
-                super({...init, output(frame) {
-                    if (!window.gameProbe || !batch) return init.output(frame);
-                    batch.push(frame);
-                    if (batch.length < 5) return;
-                    const start = performance.now();
-                    window.measuring = true;
-                    try {
-                        for (const [i,pending] of batch.entries()) {
-                            performance.now = () => start + (i < 2 ? 0 : 1000/60);
-                            init.output(pending);
-                        }
-                    } finally {
-                        delete performance.now;
-                        window.measuring = false;
-                    }
-                    batch = null;
-                }});
-            }
+        HTMLVideoElement.prototype.requestVideoFrameCallback = function(callback) {
+            return rvfc.call(this, (time, meta) => {
+                if (window.frameProbe && meta.rtpTimestamp !== undefined) {
+                    const [socket, message] = window.frameProbe;
+                    window.frameProbe = null;
+                    const data = message + " " + meta.rtpTimestamp + " 120 100 300 200";
+                    queueMicrotask(() => socket.dispatchEvent(new MessageEvent("message", {data})));
+                }
+                callback(time, meta);
+            });
         };
         const fetch = window.fetch.bind(window);
         window.fetch = async (req, ...args) => {
             let response = await fetch(req, ...args);
-            if (req.url && req.url.endsWith('/frames') && response.status === 200) {
-                window.gameProbe = req.headers.get('x-sunrise-quality') === 'game60';
+            if (req.url && req.url.endsWith('/offer') && response.status === 200) {
                 const h = new Headers(response.headers);
                 h.set('x-sunrise-source',window.testManaged ? 'parsec-managed' : 'desktop');
                 response = new Response(response.body,{headers:h});
@@ -541,14 +892,54 @@ def test_devices(browser, link, managed=False):
     page.on("request", lambda r: stops.append(r.headers.get("x-sunrise-reconnect"))
             if r.url.endswith("/stop") else None)
     page.on("request", lambda r: profiles.append(r.headers.get("x-sunrise-quality"))
-            if r.url.endswith("/frames") else None)
+            if r.url.endswith("/offer") else None)
     page.goto(ORIGIN)
     page.evaluate("value => { window.testManaged = value; }", managed)
-    page.locator("#web-only").check()
     page.locator("#key").fill(link)
     page.locator("#connect").click()
     page.locator("#control").wait_for(timeout=8000)
     assert not events
+    if desktop:
+        test_desktop_inputs(page, events, wires[-1])
+        assert not errors, errors
+        context.close()
+        print("PASS desktop shortcuts, lock denial, late lock, elevated window and gamepad status")
+        return
+    if xbox:
+        page.evaluate("""() => {
+            window.pads = [];
+            Object.defineProperty(navigator,'getGamepads',{value:()=>window.pads});
+        }""")
+        page.locator("#sound").click()
+        page.wait_for_function("window.pcm !== undefined", timeout=4000)
+        assert page.evaluate("window.pcm") == [48000, 480, 0.5, -0.5]
+        page.set_viewport_size({"width": 844, "height": 390})
+        page.locator("#control").click()
+        page.locator("#xpad").wait_for(timeout=4000)
+        assert page.locator("#lock").is_hidden()
+        page.screenshot(path=str(OUT / "gamepad.png"))
+        page.locator("#gp-0").click()
+        page.locator("#pad-toggle").click()
+        page.locator("#xpad").wait_for(state="hidden")
+        page.evaluate("""() => {
+            const buttons = Array.from({length:17},(_,i)=>({value:i===7?0.5:i===1||i===16?1:0}));
+            window.pads=[null,{index:1,mapping:'standard',connected:true,buttons,axes:[-1,-1,0.5,0]}];
+        }""")
+        page.wait_for_timeout(170)
+        page.evaluate("window.pads=[]")
+        page.wait_for_timeout(90)
+        reports = [s for s in events if s.startswith("pad ")]
+        assert "pad 4096 0 0 0 0 0 0" in reports, reports
+        assert reports.count("pad 8192 0 128 -32768 32767 16384 0") >= 2, reports
+        assert reports[-1]=="pad 0 0 0 0 0 0 0", reports
+        page.keyboard.press("Escape")
+        page.locator("#stage.controlling").wait_for(state="detached")
+        page.locator("#stop").click()
+        page.wait_for_timeout(200)
+        assert "input off" in events and not errors, (events, errors)
+        context.close()
+        print("PASS Xbox touch pad, external analog input, disconnect, release and 10 ms game audio")
+        return
     if managed:
         assert page.locator("#source").inner_text() == "按需虚拟屏"
         assert page.locator("#sound").is_hidden()
@@ -663,9 +1054,6 @@ def test_devices(browser, link, managed=False):
     page.locator("#apply").click()
     page.locator("#control").wait_for(timeout=8000)
     assert profiles == ["host", "smooth", "game60"], profiles
-    batch = page.evaluate("window.burst")
-    assert len(batch["closed"]) == 5 and 0 < len(batch["painted"]) < 5, batch
-    assert batch["painted"][:2] == batch["closed"][::2][:2], batch
     assert page.locator("#lock").is_hidden()
     page.locator("#control").click()
     page.locator("#stage.controlling").wait_for(timeout=4000)
@@ -782,7 +1170,7 @@ def test_trial(browser, host_path, env):
             at = video.evaluate("v => v.currentTime")
             page.wait_for_timeout(320)
             assert video.evaluate("v => v.currentTime") > at
-            assert len(offers) == 1 and page.locator("#canvas").is_hidden()
+            assert len(offers) == 1 and page.locator("#video").is_visible()
             with page.expect_response(lambda r: r.url.endswith("/stop") and r.status == 204):
                 page.locator("#stop").click()
             assert canvas.is_hidden() and not errors
@@ -793,10 +1181,10 @@ def test_trial(browser, host_path, env):
         host.wait(timeout=8)
 
 
-def test_trial_diagnostics(browser, host_path, env, strict):
+def test_trial_diagnostics(browser, host_path, env):
     """Real local RTC, an interrupted peer and a rejected offer. No desktop."""
     origin = "http://127.0.0.1:18092"
-    cmd = [str(host_path), "--trial"] + (["--rtc-only"] if strict else [])
+    cmd = [str(host_path), "--trial"]
     with tempfile.TemporaryDirectory(dir=OUT) as work:
         env = dict(env, SUNRISE_H264_PATH=str(Path(env["SUNRISE_H264_PATH"]).resolve()))
         host = subprocess.Popen(cmd, cwd=work, env=env, stdout=subprocess.PIPE,
@@ -817,55 +1205,43 @@ def test_trial_diagnostics(browser, host_path, env, strict):
             page.goto(link)
             page.locator("#metrics", has_text="WebRTC · Canvas").wait_for()
             page.wait_for_timeout(1900)  # leave the performance panel off
-            if strict:
-                # Exercise a renderer-only freeze with the actual H.264
-                # receiver still decoding. Do not negotiate a new session.
-                page.locator("#settings").click()
-                page.locator("#rtc-fast").uncheck()
-                page.locator("#dismiss").click()
-                page.wait_for_function("""() => !document.querySelector('#metrics')
-                    .textContent.includes('Canvas')""")
-                video = page.locator("#video")
-                paused = video.evaluate("v => { v.pause(); return v.currentTime; }")
-                page.wait_for_function("""at => {
-                    const v = document.querySelector('#video');
-                    return !v.paused && v.currentTime > at + 0.15;
-                }""", arg=paused, timeout=6000)
-                page.wait_for_timeout(2500)
-                assert len(ids) == 1 and not frames
-                assert page.evaluate("testPeer.connectionState === 'connected'")
-                page.locator("#performance").click()
-                page.wait_for_function("""() => document.querySelector('#perf-rx').textContent
-                    .split(' / ').filter(n => +n > 0).length === 3""")
-                page.locator("#settings").click()
-                page.locator("#refresh-frame").click()
-                page.locator("#notice", has_text="有颜色").wait_for()
-                assert len(ids) == 1 and not frames
+            # Exercise a renderer-only freeze with the actual H.264
+            # receiver still decoding. Do not negotiate a new session.
+            page.locator("#settings").click()
+            page.locator("#rtc-fast").uncheck()
+            page.locator("#dismiss").click()
+            page.wait_for_function("""() => !document.querySelector('#metrics')
+                .textContent.includes('Canvas')""")
+            video = page.locator("#video")
+            paused = video.evaluate("v => { v.pause(); return v.currentTime; }")
+            page.wait_for_function("""at => {
+                const v = document.querySelector('#video');
+                return !v.paused && v.currentTime > at + 0.15;
+            }""", arg=paused, timeout=6000)
+            page.wait_for_timeout(2500)
+            assert len(ids) == 1 and not frames
+            assert page.evaluate("testPeer.connectionState === 'connected'")
+            page.locator("#performance").click()
+            page.wait_for_function("""() => document.querySelector('#perf-rx').textContent
+                .split(' / ').filter(n => +n > 0).length === 3""")
+            page.locator("#settings").click()
+            page.locator("#refresh-frame").click()
+            page.locator("#notice", has_text="有颜色").wait_for()
+            assert len(ids) == 1 and not frames
             page.evaluate("window.testPeer.close()")
-            if strict:
-                page.locator("#hint", has_text="仅限 WebRTC").wait_for()
-                assert page.locator("#mode-choice").is_hidden() and not frames
-                res = page.request.post(origin + "/frames", headers={
-                    "Origin": origin, "Authorization": "Bearer " + link.split("#")[1]})
-                assert res.status == 403
-            else:
-                page.locator("#metrics", has_text="WebCodecs").wait_for()
-                page.locator("#performance").click()
-                page.locator("#perf-connection", has_text="连接已关闭").wait_for()
-                page.wait_for_timeout(1700)
-                with page.expect_response(lambda r: r.url.endswith("/stop") and r.status == 204):
-                    page.locator("#stop").click()
+            page.wait_for_function("""() => document.querySelector('#attempts').textContent === '1'
+                && document.body.dataset.state === 'live'""")
+            assert len(ids) == 2 and not frames
+            res = page.request.post(origin + "/frames", headers={
+                "Origin": origin, "Authorization": "Bearer " + link.split("#")[1]})
+            assert res.status == 404
+            with page.expect_response(lambda r: r.url.endswith("/stop") and r.status == 204):
+                page.locator("#stop").click()
             # Pass an invalid offer to the actual host. Keep the real headers.
             page.route("**/offer", lambda route: route.continue_(post_data="invalid"))
             page.locator("#connect").click()
-            if strict:
-                page.locator("#hint", has_text="拒绝了视频协商").wait_for()
-                assert not frames
-            else:
-                page.locator("#metrics", has_text="WebCodecs").wait_for()
-                assert len(frames) == 2
-                with page.expect_response(lambda r: r.url.endswith("/stop") and r.status == 204):
-                    page.locator("#stop").click()
+            page.locator("#hint", has_text="拒绝了视频协商").wait_for()
+            assert not frames
             page.close()
             assert not errors
         finally:
@@ -875,28 +1251,24 @@ def test_trial_diagnostics(browser, host_path, env, strict):
         raw = report.read_text(encoding="utf-8")
         assert ids and not any(v in raw for v in [*ids, link.split("#")[1], "127.0.0.1", "Bearer", "v=0"])
         rows = [json.loads(line) for line in raw.splitlines()]
-        assert rows[0]["rtc_only"] == strict
+        assert rows[0]["rtc_only"] is True
         assert {"requested", "rtc_connected", "offer_rejected"} <= {r["event"] for r in rows}
         # A peer close may reach the media task before the viewer's /stop.
         assert any(r.get("stream") == 1 and r["event"] in ("stopped", "ended", "error") for r in rows)
         assert any(r.get("renderer") == "canvas" for r in rows)
         assert any(r.get("reason") == "connection_closed" for r in rows)
-        if strict:
-            assert not any(r.get("transport") == "webcodecs" for r in rows)
-            assert sum(r["event"] == "refresh_requested" for r in rows) == 2
-            assert any(r.get("rtp_packets_sent", 0) > 0 for r in rows)
-            rx = [r["rx"] for r in rows if r.get("rx")]
-            assert len(rx) >= 3 and rx[-1]["decoded"] > rx[0]["decoded"] > 0
-            assert set(rx[0]) == {"packets", "lost", "frames", "decoded", "dropped", "keyframes", "pli", "nack"}
-            assert all(x not in raw for x in ["画面", "有颜色", "ssrc", "candidate"])
-            print("PASS same-peer playback recovery, local picture check and bounded receiver counters")
-        else:
-            assert any(r.get("reason") == "offer_422" for r in rows)
-            assert any(r.get("renderer") == "webcodecs" for r in rows)
+        assert all(r.get("transport", "webrtc") == "webrtc" for r in rows)
+        assert sum(r["event"] == "refresh_requested" for r in rows) == 2
+        assert any(r.get("rtp_packets_sent", 0) > 0 for r in rows)
+        rx = [r["rx"] for r in rows if r.get("rx") and r.get("stream") == 1]
+        assert len(rx) >= 3 and rx[-1]["decoded"] > rx[0]["decoded"] > 0
+        assert set(rx[0]) == {"packets", "lost", "frames", "decoded", "dropped", "keyframes", "pli", "nack"}
+        assert all(x not in raw for x in ["画面", "有颜色", "ssrc", "candidate"])
+        print("PASS same-peer playback recovery, local picture check and bounded receiver counters")
         samples = [r for r in rows if r.get("backend") == "file"]
         assert any((r.get("submitted_fps") or 0) > 0 for r in samples)
         assert all(r["encoded_fps"] is None and r["fresh_fps"] is None for r in samples)
-        print("PASS durable trial report, renderer, rejection and", "RTC-only" if strict else "fallback")
+        print("PASS durable trial report, renderer and rejected offer")
 
 
 def test_trial_black(browser, host_path, env):
@@ -939,7 +1311,7 @@ def test_trial_black(browser, host_path, env):
             page.wait_for_timeout(1600)
             # With recovery disabled, a genuine stall must still terminate.
             page.locator("#video").evaluate("v => v.pause()")
-            page.locator("#hint", has_text="画面停止更新").wait_for()
+            page.locator("#hint", has_text="自动恢复已关闭").wait_for()
             assert len(offers) == 1 and not errors
             page.close()
         finally:
@@ -983,19 +1355,20 @@ def main():
             browser = pw.chromium.launch(executable_path=args.chrome, args=flags)
             test_policy(browser, link)
             test_viewer(browser, link)
+            test_desktop_quality(browser, link)
             test_late_reply(browser, link)
             test_session_errors(browser, link)
             test_display_labels(browser, link)
-            test_web_only(browser, link)
             test_companion(browser, link)
             if args.devices:
                 test_devices(browser, link)
                 test_devices(browser, link, managed=True)
+                test_devices(browser, link, xbox=True)
+                test_devices(browser, link, desktop=True)
             if args.recovery:
                 test_recovery(browser, link)
                 test_trial(browser, args.host.resolve(), env)
-                for strict in (True, False):
-                    test_trial_diagnostics(browser, args.host.resolve(), env, strict)
+                test_trial_diagnostics(browser, args.host.resolve(), env)
                 test_trial_black(browser, args.host.resolve(), env)
             browser.close()
     finally:

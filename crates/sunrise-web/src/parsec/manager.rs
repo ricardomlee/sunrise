@@ -137,10 +137,10 @@ fn run<D: Display>(
                 })();
                 let failed = result.is_err();
                 let cancelled = reply.send(result).is_err();
-                if failed || cancelled {
-                    if let Some(screen) = display.take() {
-                        screen.remove()?;
-                    }
+                if (failed || cancelled)
+                    && let Some(screen) = display.take()
+                {
+                    screen.remove()?;
                 }
             }
             Some(Message::Release(hold)) => {

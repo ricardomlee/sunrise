@@ -9,7 +9,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -24,7 +24,7 @@ pub struct Journal {
 }
 
 impl Journal {
-    pub fn create(root: &Path, rtc_only: bool) -> Result<Arc<Self>> {
+    pub fn create(root: &Path) -> Result<Arc<Self>> {
         fs::create_dir_all(root)?;
         let path = root.join(format!("trial-{:016x}.jsonl", rand::random::<u64>()));
         let mut options = File::options();
@@ -35,7 +35,7 @@ impl Journal {
         writeln!(
             file,
             "{}",
-            json!({"event":"start", "version":1, "rtc_only":rtc_only})
+            json!({"event":"start", "version":1, "rtc_only":true})
         )?;
         eprintln!("Trial metrics: {}", path.display());
         Ok(Arc::new(Self {
@@ -46,14 +46,12 @@ impl Journal {
         }))
     }
 
-    pub fn connection(self: &Arc<Self>, quality: Quality, transport: &'static str) -> Connection {
+    pub fn connection(self: &Arc<Self>, quality: Quality) -> Connection {
         let c = Connection {
             journal: self.clone(),
             number: self.next.fetch_add(1, Ordering::Relaxed),
-            transport,
             counters: Mutex::default(),
             last_refresh: Mutex::default(),
-            rtp_packets: AtomicU64::new(0),
         };
         c.write("requested", json!({"profile":format!("{quality:?}")}));
         c
@@ -72,8 +70,51 @@ struct Counters {
     encode_samples: u64,
     submitted: u64,
     skipped: u64,
+    rtp_packets: u64,
+    rtp_bytes: u64,
+    peak_packets_ms: u32,
+    bucket_ms: u128,
+    bucket_count: u32,
+    idrs: u64,
+    max_picture_bytes: usize,
+    target_bps: u32,
+    route: Option<&'static str>,
     renderer: Option<&'static str>,
     receiver: Option<Value>,
+    timings: Vec<Value>,
+}
+
+// Bound each duration and discard the browser's rolling correlation ID.
+// ICE and heartbeat are nearby readings, not components of the probe.
+fn timing(fields: &str) -> Option<Value> {
+    let mut words = fields.split(' ');
+    words.next()?.parse::<u32>().ok()?;
+    let first = match words.next()? {
+        "1" => "rtc",
+        "0" => "ws",
+        _ => return None,
+    };
+    let mut row = json!({"first": first});
+    for key in [
+        "ws_us",
+        "rtc_us",
+        "ice_us",
+        "heartbeat_us",
+        "probe_us",
+        "wait_us",
+        "capture_us",
+        "encode_us",
+        "queue_us",
+        "render_us",
+    ] {
+        let field = words.next()?;
+        row[key] = if field == "-" && !matches!(key, "ws_us" | "probe_us") {
+            Value::Null
+        } else {
+            json!(field.parse::<u32>().ok().filter(|&v| v <= 5_500_000)?)
+        };
+    }
+    words.next().is_none().then_some(row)
 }
 
 // Cumulative counters from one video receiver, sampled independently of the
@@ -111,7 +152,10 @@ impl Counters {
             .filter(|d| d.as_millis() >= 300)
             .map(|d| d.as_secs_f64());
         let rate = |n: u64| seconds.map(|s| n as f64 / s);
-        let native = matches!(self.backend, "dxgi" | "wgc" | "gpu");
+        let native = matches!(
+            self.backend,
+            "dxgi" | "wgc" | "gpu" | "iddcx" | "vdd-control"
+        );
         let live = self.since.is_some() && self.backend != "file";
         json!({
             "duration_us":elapsed.map(|d| d.as_micros() as u64),
@@ -130,17 +174,15 @@ impl Counters {
 pub struct Connection {
     journal: Arc<Journal>,
     number: u32,
-    transport: &'static str,
     counters: Mutex<Counters>,
     last_refresh: Mutex<Option<Instant>>,
-    rtp_packets: AtomicU64,
 }
 
 impl Journal {
-    fn write(&self, number: u32, transport: &'static str, event: &'static str, mut row: Value) {
+    fn write(&self, number: u32, event: &'static str, mut row: Value) {
         row["at_ms"] = json!(self.origin.elapsed().as_millis() as u64);
         row["stream"] = json!(number);
-        row["transport"] = json!(transport);
+        row["transport"] = json!("webrtc");
         row["event"] = json!(event);
         let mut line = row.to_string();
         line.push('\n');
@@ -159,7 +201,7 @@ impl Journal {
         if let Some(row) = viewer_reason(headers) {
             let last = self.last_rtc.lock().unwrap().take_if(|(key, _)| key == id);
             if let Some((_, number)) = last {
-                self.write(number, "webrtc", "viewer_reason", row);
+                self.write(number, "viewer_reason", row);
             }
         }
     }
@@ -169,8 +211,7 @@ fn viewer_reason(headers: &axum::http::HeaderMap) -> Option<Value> {
     let reason = field("x-sunrise-reason")?;
     if !matches!(
         reason,
-        "manual"
-            | "no_h264"
+        "no_h264"
             | "offer_422"
             | "offer_503"
             | "answer"
@@ -193,16 +234,10 @@ fn viewer_reason(headers: &axum::http::HeaderMap) -> Option<Value> {
 
 impl Connection {
     fn write(&self, event: &'static str, row: Value) {
-        self.journal.write(self.number, self.transport, event, row);
+        self.journal.write(self.number, event, row);
     }
     pub fn bind(&self, id: &str) {
-        *self.journal.last_rtc.lock().unwrap() =
-            (self.transport == "webrtc").then(|| (id.to_owned(), self.number));
-    }
-    pub fn viewer_reason(&self, headers: &axum::http::HeaderMap) {
-        if let Some(row) = viewer_reason(headers) {
-            self.write("viewer_reason", row);
-        }
+        *self.journal.last_rtc.lock().unwrap() = Some((id.to_owned(), self.number));
     }
     pub fn event(&self, name: &'static str) {
         self.write(name, json!({}));
@@ -227,15 +262,47 @@ impl Connection {
         self.counters.lock().unwrap().submitted += 1;
     }
 
-    pub fn sent_rtp(&self) {
-        self.rtp_packets.fetch_add(1, Ordering::Relaxed);
+    pub fn sent_rtp(&self, bytes: usize, now: Instant) {
+        let mut c = self.counters.lock().unwrap();
+        c.rtp_packets += 1;
+        c.rtp_bytes += bytes as u64;
+        let ms = now.duration_since(self.journal.origin).as_millis();
+        if ms != c.bucket_ms {
+            c.bucket_ms = ms;
+            c.bucket_count = 0;
+        }
+        c.bucket_count += 1;
+        c.peak_packets_ms = c.peak_packets_ms.max(c.bucket_count);
+    }
+
+    pub fn route(&self, label: &'static str) {
+        self.counters.lock().unwrap().route = Some(label);
+    }
+
+    pub fn picture(&self, data: &[u8], bps: u32) {
+        let vcl = data
+            .windows(4)
+            .filter(|w| w[..3] == [0, 0, 1])
+            .map(|w| w[3] & 31)
+            .find(|kind| matches!(kind, 1 | 5));
+        let mut c = self.counters.lock().unwrap();
+        c.idrs += u64::from(vcl == Some(5));
+        c.max_picture_bytes = c.max_picture_bytes.max(data.len());
+        c.target_bps = bps;
     }
 
     pub fn received(&self, fields: &str) {
-        if self.transport == "webrtc"
-            && let Some(row) = receiver(fields)
-        {
+        if let Some(row) = receiver(fields) {
             self.counters.lock().unwrap().receiver = Some(row);
+        }
+    }
+
+    pub fn timing(&self, fields: &str) {
+        if let Some(row) = timing(fields) {
+            let mut c = self.counters.lock().unwrap();
+            if c.timings.len() < 4 {
+                c.timings.push(row);
+            }
         }
     }
 
@@ -243,9 +310,7 @@ impl Connection {
     // RTCP feedback from the peer remains independent.
     pub fn refresh(&self) -> bool {
         let mut last = self.last_refresh.lock().unwrap();
-        if self.transport != "webrtc"
-            || last.is_some_and(|at| at.elapsed() < Duration::from_secs(2))
-        {
+        if last.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
             return false;
         }
         *last = Some(Instant::now());
@@ -256,10 +321,9 @@ impl Connection {
 
     // Browser feedback uses the authenticated companion and a closed vocabulary.
     pub fn painted(&self, source: &str) {
-        let renderer = match (self.transport, source) {
-            ("webrtc", "canvas") => "canvas",
-            ("webrtc", "video") => "video",
-            ("webcodecs", "webcodecs") => "webcodecs",
+        let renderer = match source {
+            "canvas" => "canvas",
+            "video" => "video",
             _ => return,
         };
         self.counters.lock().unwrap().renderer = Some(renderer);
@@ -277,9 +341,16 @@ impl Connection {
             (std::mem::replace(&mut *c, next), now)
         };
         let mut row = window.row(now);
-        if self.transport == "webrtc" {
-            row["rtp_packets_sent"] = json!(self.rtp_packets.swap(0, Ordering::Relaxed));
-            row["rx"] = window.receiver.unwrap_or(Value::Null);
+        row["route"] = json!(window.route);
+        row["rtp_packets_sent"] = json!(window.rtp_packets);
+        row["rtp_bytes_sent"] = json!(window.rtp_bytes);
+        row["peak_packets_ms"] = json!(window.peak_packets_ms);
+        row["idrs"] = json!(window.idrs);
+        row["max_picture_bytes"] = json!(window.max_picture_bytes);
+        row["target_bps"] = json!((window.target_bps != 0).then_some(window.target_bps));
+        row["rx"] = window.receiver.unwrap_or(Value::Null);
+        if !window.timings.is_empty() {
+            row["timings"] = Value::Array(window.timings);
         }
         self.write(event, row);
     }
@@ -289,6 +360,28 @@ impl Connection {
 mod tests {
     use super::*;
     use axum::http::HeaderMap;
+
+    #[test]
+    fn timing_fields_are_bounded_and_expire_with_the_sample() {
+        let fields = "914 1 33000 20900 20000 - 30500 5200 12 2200 900 220";
+        let row = timing(fields).unwrap();
+        assert_eq!(row["first"], "rtc");
+        assert_eq!(row["probe_us"], 30500);
+        assert!(row["heartbeat_us"].is_null() && !row.to_string().contains("914"));
+        for word in ["-1", "-", "sensitive", "5500001", "0 1"] {
+            assert!(timing(&fields.replace("33000", word)).is_none());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let log = Journal::create(dir.path())
+            .unwrap()
+            .connection(Quality::Game120);
+        for _ in 0..8 {
+            log.timing(fields);
+        }
+        assert_eq!(log.counters.lock().unwrap().timings.len(), 4);
+        log.sample("sample");
+        assert!(log.counters.lock().unwrap().timings.is_empty());
+    }
 
     #[test]
     fn receiver_fields_are_bounded_optional_and_video_only() {
@@ -307,26 +400,68 @@ mod tests {
             assert!(receiver(bad).is_none());
         }
         let root = tempfile::tempdir().unwrap();
-        let j = Journal::create(root.path(), false).unwrap();
-        let rtc = j.connection(Quality::Game60, "webrtc");
-        let http = j.connection(Quality::Game60, "webcodecs");
+        let j = Journal::create(root.path()).unwrap();
+        let rtc = j.connection(Quality::Game60);
         assert!(rtc.refresh());
-        assert!(!rtc.refresh() && !http.refresh());
+        assert!(!rtc.refresh());
         rtc.received(fields);
         rtc.received("bad");
-        http.received(fields);
-        assert!(http.counters.lock().unwrap().receiver.is_none());
         assert_eq!(rtc.counters.lock().unwrap().receiver.as_ref(), Some(&row));
         rtc.sample("sample");
         assert!(rtc.counters.lock().unwrap().receiver.is_none());
     }
 
     #[test]
+    fn sender_windows_count_datagrams_and_pictures_independently() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = Journal::create(root.path()).unwrap();
+        let log = journal.connection(Quality::Game120);
+        let start = journal.origin;
+        log.sent_rtp(1170, start);
+        log.sent_rtp(830, start + Duration::from_micros(999));
+        log.sent_rtp(400, start + Duration::from_millis(1));
+        log.picture(&[0, 0, 0, 1, 7, 0, 0, 1, 8, 0, 0, 1, 0x65, 1], 45_000_000);
+        log.picture(&[0, 0, 0, 1, 0x41, 2], 11_250_000);
+        log.route("direct");
+        log.sample("sample");
+        log.sample("ended");
+        let path = fs::read_dir(root.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let data = fs::read_to_string(path).unwrap();
+        let rows: Vec<Value> = data
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        let row = &rows[2];
+        assert_eq!(row["rtp_packets_sent"], 3);
+        assert_eq!(row["rtp_bytes_sent"], 2400);
+        assert_eq!(row["peak_packets_ms"], 2);
+        assert_eq!(row["idrs"], 1);
+        assert_eq!(row["max_picture_bytes"], 14);
+        assert_eq!(row["target_bps"], 11_250_000);
+        assert_eq!(row["route"], "direct");
+        for key in [
+            "rtp_packets_sent",
+            "rtp_bytes_sent",
+            "peak_packets_ms",
+            "idrs",
+            "max_picture_bytes",
+        ] {
+            assert_eq!(rows[3][key], 0);
+        }
+        assert!(rows[3]["target_bps"].is_null());
+    }
+
+    #[test]
     fn repeated_texture_is_encoded_but_not_fresh() {
         let dir = tempfile::tempdir().unwrap();
-        let log = Journal::create(dir.path(), false)
+        let log = Journal::create(dir.path())
             .unwrap()
-            .connection(Quality::Game120, "webrtc");
+            .connection(Quality::Game120);
         let start = Instant::now();
         for i in 0..120 {
             log.produced(
@@ -368,10 +503,9 @@ mod tests {
     #[test]
     fn journal_only_accepts_known_fields_and_one_matching_late_report() {
         let root = tempfile::tempdir().unwrap();
-        let journal = Journal::create(root.path(), true).unwrap();
-        let log = journal.connection(Quality::Game120, "webrtc");
+        let journal = Journal::create(root.path()).unwrap();
+        let log = journal.connection(Quality::Game120);
         log.bind("private-id");
-        log.painted("webcodecs");
         log.painted("private-value");
         log.sample("ended");
         let mut headers = HeaderMap::new();

@@ -226,6 +226,11 @@ cargo build --locked --release -p sunrise-media-engine
 python scripts/game-quality.py .\target\game.yuv --ffmpeg C:\Tools\ffmpeg.exe --vmaf
 ```
 
+For a BT.709 source use `--web --match` to test the Web SDR configuration.
+It also reports the median and P95 encode time in microseconds after the
+first IDR. Timing includes completion on the GPU, excluding pipe I/O, network
+and decoding. The two presets are compared at the closest measured sizes.
+
 Omit `--vmaf` when libvmaf is unavailable. The script pipes the same frames
 through both H.264 presets with one-frame VBV and a one-second GOP, and
 decodes both streams locally. It uses limited-range BT.601 to produce full
@@ -233,6 +238,13 @@ BGRA for the encoder's default RGB conversion. The reference remains the
 original I420, so the scores include that common conversion. The CLI's raw
 BGRA upload is only for reference material. Each preset uses one persistently
 registered D3D11 texture, one outstanding picture and a completion event.
+
+Check the color conversion before comparing absolute scores across systems.
+For example, if the GPU converts BGRA to limited-range BT.709, scoring
+against the original BT.601 planes also measures the matrix difference.
+To isolate compression, feed the identical BGRA frames to both presets
+and create a second I420 reference from those frames with the measured
+matrix and range. Record which reference was used with each result.
 
 Each JSON pair includes the input digest, actual Mbps, Y PSNR from mean
 squared error, mean and fifth-percentile SSIM and optionally VMAF. Check

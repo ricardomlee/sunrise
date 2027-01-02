@@ -15,7 +15,7 @@ use windows::{
             DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_MIRRORING_DRIVER,
             DISPLAY_DEVICE_REMOTE, DISPLAY_DEVICEW, EnumDisplayDevicesW,
         },
-        System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId},
+        System::RemoteDesktop::WTSGetActiveConsoleSessionId,
     },
     core::PCWSTR,
 };
@@ -133,19 +133,6 @@ fn single_path(device: &str) -> Result<DISPLAYCONFIG_PATH_INFO> {
     unique(matches, "unmirrored Parsec display path")
 }
 
-pub(super) fn console_session() -> Result<u32> {
-    let mut session = u32::MAX;
-    // SAFETY: the caller owns this output buffer. Only query our own process.
-    unsafe { ProcessIdToSessionId(std::process::id(), &mut session) }?;
-    // SAFETY: no pointer parameters. MAX means no console is attached.
-    let console = unsafe { WTSGetActiveConsoleSessionId() };
-    ensure!(
-        session != 0 && session != u32::MAX && session == console && crate::video::local_active(),
-        "Parsec capture requires your active local Windows console. An RDP or disconnected session cannot supply it"
-    );
-    Ok(session)
-}
-
 pub(super) fn has_active_parsec() -> Result<bool> {
     Ok(active_adapters()?
         .iter()
@@ -153,7 +140,7 @@ pub(super) fn has_active_parsec() -> Result<bool> {
 }
 
 pub fn resolve() -> Result<(Binding, Monitor)> {
-    let session = console_session()?;
+    let session = crate::session::console_session()?;
     let device = parsec_device(active_adapters()?)?;
     let path = single_path(&device)?;
     let monitor = unique(

@@ -15,6 +15,16 @@ pub struct Reply<'a> {
 
 impl<'a> Reply<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self> {
+        Self::decode(bytes, false)
+    }
+
+    // Only the explicit display-on diagnostic can inspect a dormant
+    // target. It must also validate the OS topology before acting.
+    pub fn for_wake(bytes: &'a [u8]) -> Result<Self> {
+        Self::decode(bytes, true)
+    }
+
+    fn decode(bytes: &'a [u8], allow_dormant: bool) -> Result<Self> {
         ensure!((32..=SIZE).contains(&bytes.len()), "bad driver reply size");
         let get = |i: usize| u32::from_le_bytes(bytes[(i * 4)..(i * 4 + 4)].try_into().unwrap());
         ensure!(
@@ -23,12 +33,15 @@ impl<'a> Reply<'a> {
         );
         let phase = get(1);
         ensure!(
-            phase != 0,
+            phase != 0 || (allow_dormant && get(7) == 0 && (get(2) != 0 || get(3) != 0)),
             "no active Sunrise swap chain, HRESULT {:#010x}",
             get(7)
         );
-        ensure!(phase <= 5, "unknown driver phase");
-        ensure!((phase >= 4) == (get(6) > 0), "inconsistent payload");
+        ensure!(phase <= 6, "unknown driver phase");
+        ensure!(
+            matches!(phase, 4 | 5) == (get(6) > 0),
+            "inconsistent payload"
+        );
         Ok(Self {
             phase,
             target: Target(get(2), get(3) as i32, get(4)),
@@ -48,6 +61,20 @@ impl<'a> Reply<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wake_only_accepts_identified_dormant_outputs_without_a_driver_fault() {
+        let mut msg = [0u8; 32];
+        msg[0] = 1;
+        assert!(Reply::for_wake(&msg).is_err());
+        msg[8] = 9;
+        assert!(Reply::parse(&msg).is_err());
+        assert_eq!(Reply::for_wake(&msg).unwrap().phase, 0);
+        msg[31] = 128;
+        assert!(Reply::for_wake(&msg).is_err());
+        msg[31] = 0;
+        msg[24] = 1;
+        assert!(Reply::for_wake(&msg).is_err());
+    }
     #[test]
     fn reject_truncation_reassignment_and_offline() {
         let mut msg = [0u8; 34];

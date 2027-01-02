@@ -127,6 +127,18 @@ impl Trace {
         })
     }
 
+    // The Canvas sink may not have a receive timestamp. Splitting out
+    // host wait needs only durations from this exact matched picture.
+    pub fn wait_and_rest(&self) -> Option<(f64, f64)> {
+        let host = self.host?;
+        if host.iter().all(|v| v.is_finite() && *v >= 0.) && host.iter().sum::<f64>() <= self.total
+        {
+            Some((host[0], self.total - host[0]))
+        } else {
+            None
+        }
+    }
+
     // Local, single-sample diagnostics. Fields contain only a rolling id
     // and elapsed milliseconds. An unavailable interval stays absent.
     pub fn fields(&self) -> String {
@@ -144,11 +156,54 @@ impl Trace {
     }
 }
 
+// Same browser clock and probe ID for both echoes. Keep waiting for the
+// frame independently: either echo may arrive before or after the draw.
+#[derive(Default, Clone, Copy)]
+pub struct Echo {
+    pub id: u32,
+    pub start: f64,
+    pub ws: Option<f64>,
+    pub rtc: Option<f64>,
+    pub rtc_first: bool,
+}
+
+impl Echo {
+    pub fn record(&mut self, id: u32, t: f64, ws_ack: Option<bool>) {
+        let elapsed = t - self.start;
+        if self.id != id || !(0.0..=2200.).contains(&elapsed) {
+            return;
+        }
+        match ws_ack {
+            Some(rtc_first) if self.ws.is_none() => {
+                self.rtc_first = rtc_first;
+                self.ws = Some(elapsed);
+            }
+            None if self.rtc.is_none() => self.rtc = Some(elapsed),
+            _ => {}
+        }
+    }
+}
+
 struct Request {
     id: u32,
     start: f64,
     stamp: Option<u64>,
     host: Option<[f64; 4]>,
+}
+
+/// Short, non-harmonic offsets for passive VDD probes. Long browser timers
+/// can be rounded to display ticks even when an interval requests 751 ms.
+/// 25 ms spans exactly three 120 Hz frames. Stride 7 visits every offset
+/// before repeating. Stay above the nested-timer clamp.
+#[derive(Default)]
+pub struct ProbePhase(u8);
+
+impl ProbePhase {
+    pub fn next_delay_ms(&mut self) -> i32 {
+        let delay = 4 + i32::from(self.0);
+        self.0 = (self.0 + 7) % 25;
+        delay
+    }
 }
 
 // A WebSocket reply can precede or follow video. Match an exact frame
@@ -161,6 +216,10 @@ pub struct Probes {
 }
 
 impl Probes {
+    pub fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn start(&mut self, id: u32, t: f64) -> bool {
         if self.pending.as_ref().is_some_and(|p| t - p.start < 2200.) {
             return false;

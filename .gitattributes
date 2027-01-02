@@ -1,0 +1,2 @@
+# The signed catalog and offline setup utility require identical INF bytes.
+drivers/sunrise-vdd/SunriseVdd.inf text eol=lf

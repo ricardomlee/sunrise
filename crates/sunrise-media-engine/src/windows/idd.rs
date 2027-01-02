@@ -1,8 +1,8 @@
 //! Private ABI between the WDK callbacks and the Rust NVENC worker. Only
-//! aggregate JSON crosses this boundary. One worker lives on one thread.
+//! the explicit live interface exports compressed pictures.
 mod benchmark;
 mod shared;
-mod swapchain;
+pub(super) mod swapchain;
 pub(crate) use benchmark::pipeline_control;
 pub(crate) use swapchain::worker_control;
 
@@ -25,13 +25,27 @@ use std::{
     ptr,
 };
 
+// The array has one entry per native target and the first one is preferred.
+// The caller is the WDK shim linked into this same driver.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sunrise_mode(index: u32, out: *mut u32) -> u32 {
+    if !out.is_null()
+        && let Some(mode) = crate::modes::Mode::from_id(index)
+    {
+        let fields = [mode.size.0, mode.size.1, mode.hz];
+        unsafe { ptr::copy_nonoverlapping(fields.as_ptr(), out, 3) };
+    }
+    crate::modes::COUNT as u32
+}
+
 struct Worker {
     run: Option<Run>,
+    bridge: std::sync::Arc<crate::vdd_stream::Bridge>,
+    live: Option<super::live::Producer>,
     dxgi: IDXGIDevice,
     gpu: Gpu,
     clock: Clock,
-    // Only the in-process off-screen producer can set this. The driver ABI
-    // has no way to request a bitstream or change the reported origin.
+    // Only the in-process verification benchmark can set this.
     control: Option<Control>,
 }
 struct Control {
@@ -51,6 +65,8 @@ impl Worker {
         let dxgi = gpu.device.cast()?;
         Ok(Box::new(Self {
             run: None,
+            bridge: std::sync::Arc::default(),
+            live: None,
             dxgi,
             gpu,
             clock: Clock::new()?,
@@ -108,6 +124,81 @@ unsafe extern "C" fn sunrise_worker_open(
         device.write(worker.dxgi.as_raw());
     }
     Box::into_raw(worker).cast()
+}
+
+// The driver publishes the bridge under its device lock. It clears that
+// pointer before closing the worker. No IOCTL ever touches Worker or COM.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sunrise_worker_bridge(worker: *mut c_void) -> *const c_void {
+    let w = unsafe { &*worker.cast::<Worker>() };
+    std::sync::Arc::as_ptr(&w.bridge).cast()
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sunrise_live_cancel(pipe: *const c_void) {
+    let _ = catch_unwind(|| unsafe { &*pipe.cast::<crate::vdd_stream::Bridge>() }.cancel());
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sunrise_live_io(
+    pipe: *const c_void,
+    input: *const u32,
+    out: *mut u8,
+    capacity: u32,
+) -> u32 {
+    use crate::vdd_stream::{Bridge, LIMIT, Ticket};
+    if pipe.is_null() || input.is_null() || out.is_null() || capacity as usize != LIMIT {
+        return 0;
+    }
+    catch_unwind(|| {
+        // C++ copied the five DWORDs off the shared METHOD_BUFFERED buffer.
+        let [action, generation, fps, bitrate, refresh] =
+            unsafe { input.cast::<[u32; 5]>().read_unaligned() };
+        if refresh > 1 {
+            return 0;
+        }
+        let ticket = Ticket {
+            generation,
+            fps,
+            bitrate,
+            refresh: refresh != 0,
+        };
+        let bridge = unsafe { &*pipe.cast::<Bridge>() };
+        let buf = unsafe { std::slice::from_raw_parts_mut(out, LIMIT) };
+        bridge.exchange(action, ticket, buf).unwrap_or(0) as u32
+    })
+    .unwrap_or(0)
+}
+
+// Called only by the swap-chain thread, with the same surface lifetime as
+// the benchmark below. No graphics reference can reach the IOCTL queue.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sunrise_live_frame(
+    worker: *mut c_void,
+    surface: *mut c_void,
+    number: u32,
+    protected: u32,
+    generation: u32,
+) -> i32 {
+    let w = unsafe { &mut *worker.cast::<Worker>() };
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // A STOP + START can race acquisition, before the first GPU call.
+        let current = w.bridge.current().filter(|t| t.generation == generation);
+        let resource = unsafe { IDXGIResource::from_raw_borrowed(&surface) };
+        super::live::Producer::pump(
+            &mut w.live,
+            &w.bridge,
+            &w.gpu,
+            &w.clock,
+            current,
+            resource.map(|r| (r, number)),
+            protected != 0,
+        )
+    }));
+    match result {
+        Ok(Ok(published)) => i32::from(published),
+        _ => -1,
+    }
 }
 
 // The C++ callback retains the original COM reference until this function

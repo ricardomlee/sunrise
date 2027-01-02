@@ -1,10 +1,10 @@
 # Agent Runbook
 
-This project should be easy for an agent to run, verify, and debug without asking a human to click through Moonlight first.
+The primary product is a Windows host and a browser player. Start with the Rust workspace and browser checks. The later Moonlight sections apply only to the optional compatibility daemon.
 
 ## Mission
 
-sunrise is not trying to become a one-pass Sunshine clone. It is a clean-room, Windows-first Rust host with strong observability around the Moonlight/GameStream protocol path.
+Sunrise streams from its native virtual display through NVENC and WebRTC to the Rust/WASM viewer. Keep the ordinary network process separate from local capture and administrator input. Use the [Web guide](web.md) for current host modes and the [desktop package guide](windows-package.md) for the Windows preview.
 
 Agent-facing priorities:
 
@@ -18,9 +18,14 @@ Agent-facing priorities:
 Run these from the repository root:
 
 ```powershell
-cargo test --workspace
-cargo build -p sunrise-daemon
+cargo test --workspace --locked
+.\scripts\build-web.ps1
+cargo test --locked --release -p sunrise-web --features desktop-release
 ```
+
+For a signed driver use `.\scripts\package-web.ps1 -VddPackage $signedDriverDir`. The separate `-UnsignedPreview -RestoreWdk` path builds the driver from source for review in a VS x64 Developer PowerShell. Exclude signing credentials, standalone certificates, diagnostic tools, fixtures and local configuration. Package checks never install a device. See [signing and verification](signpath.md).
+
+## Optional compatibility daemon
 
 Current note: the default daemon build may emit dead-code warnings for audio types that are only used when `audio-windows` is enabled. Treat those as known noise unless the warning set changes.
 

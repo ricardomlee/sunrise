@@ -20,9 +20,30 @@
   </div>
 </header>
 <main id="stage" tabindex="-1" aria-label="串流画面">
-  <canvas id="canvas" hidden aria-label="网页串流画面"></canvas>
   <video id="video" muted autoplay playsinline disablepictureinpicture aria-label="串流画面"></video>
   <canvas id="rtc-canvas" hidden aria-label="WebRTC 自绘画面"></canvas>
+  <div id="kart-pad" hidden aria-label="赛车操控">
+    <div>
+      <button id="kart-Backspace" tabindex="-1" aria-pressed="false" title="Backspace">救援</button>
+      <button id="kart-KeyV" tabindex="-1" aria-pressed="false" title="V">漂移</button>
+      <button id="kart-ArrowLeft" tabindex="-1" aria-pressed="false" title="A" aria-label="左转">←</button>
+      <button id="kart-ArrowRight" tabindex="-1" aria-pressed="false" title="D" aria-label="右转">→</button>
+    </div>
+    <div>
+      <button id="kart-Space" tabindex="-1" aria-pressed="false" title="Space">道具</button>
+      <button id="kart-KeyN" tabindex="-1" aria-pressed="false" title="N">氮气</button>
+      <button id="kart-ArrowDown" tabindex="-1" aria-pressed="false" title="S">刹车</button>
+      <button id="kart-ArrowUp" tabindex="-1" aria-pressed="false" title="W">油门</button>
+    </div>
+  </div>
+  <div id="xpad" hidden role="group" aria-label="触屏手柄">
+    <div class="shoulders left"><button id="gp-6" tabindex="-1" aria-pressed="false" aria-label="LT">LT</button><button id="gp-4" tabindex="-1" aria-pressed="false" aria-label="LB">LB</button></div>
+    <div class="shoulders right"><button id="gp-5" tabindex="-1" aria-pressed="false" aria-label="RB">RB</button><button id="gp-7" tabindex="-1" aria-pressed="false" aria-label="RT">RT</button></div>
+    <div class="diamond left"><button id="gp-12" tabindex="-1" aria-pressed="false" aria-label="方向上">▲</button><button id="gp-14" tabindex="-1" aria-pressed="false" aria-label="方向左">◀</button><button id="gp-15" tabindex="-1" aria-pressed="false" aria-label="方向右">▶</button><button id="gp-13" tabindex="-1" aria-pressed="false" aria-label="方向下">▼</button></div>
+    <div class="diamond right"><button id="gp-3" tabindex="-1" aria-pressed="false" aria-label="Y">Y</button><button id="gp-2" tabindex="-1" aria-pressed="false" aria-label="X">X</button><button id="gp-1" tabindex="-1" aria-pressed="false" aria-label="B">B</button><button id="gp-0" tabindex="-1" aria-pressed="false" aria-label="A">A</button></div>
+    <div class="middle"><button id="gp-10" tabindex="-1" aria-pressed="false" aria-label="按下左摇杆">L3</button><button id="gp-8" tabindex="-1" aria-pressed="false" aria-label="查看">⧉</button><button id="gp-9" tabindex="-1" aria-pressed="false" aria-label="菜单">☰</button><button id="gp-11" tabindex="-1" aria-pressed="false" aria-label="按下右摇杆">R3</button></div>
+    <button id="gp-16" tabindex="-1" aria-pressed="false" aria-label="左摇杆"></button><button id="gp-17" tabindex="-1" aria-pressed="false" aria-label="右摇杆"></button>
+  </div>
   <aside id="telemetry" aria-label="串流性能" hidden>
     <div class="perf-title"><strong id="perf-transport"></strong><span id="perf-path">—</span></div>
     <small id="perf-connection"></small>
@@ -45,26 +66,50 @@
     </dl>
     <div class="perf-result"><span id="perf-probe-label">探测往返</span><strong id="perf-probe">—</strong></div>
     <small id="perf-chain" hidden></small>
+    <small id="perf-echo" hidden></small>
     <small id="perf-note"></small>
   </aside>
   <div id="notice" role="status" hidden></div>
-  <button id="lock" hidden title="锁定后可连续转动视角，按 Esc 释放">锁定鼠标</button>
+  <button id="resume-control" hidden>已暂停 · 点画面继续控制</button>
+  <div id="input-tools">
+    <button id="return-app" hidden title="仅尝试切回刚才操作的普通窗口，保持仅查看">切回上一窗口</button>
+    <button id="keys" hidden aria-expanded="false" aria-controls="keys-panel">输入</button>
+    <button id="lock" hidden title="锁定后可连续转动视角">锁定鼠标</button>
+    <section id="keys-panel" hidden aria-label="桌面输入">
+      <strong>发送到主机</strong>
+      <div class="key-row">
+        <button id="key-esc">Esc</button><button id="key-tab">Tab</button>
+        <button id="key-win">Win</button><button id="key-switch">Alt + Tab</button>
+        <button id="key-show">Win + D</button><button id="key-full">Alt + Enter</button>
+        <button id="key-f11">F11</button>
+      </div>
+      <button id="key-capture" hidden aria-pressed="false">捕获快捷键</button>
+      <small id="key-help"></small>
+      <small id="pad-status" role="status" hidden></small>
+    </section>
+  </div>
   <div id="full-tools">
     <button id="full-performance" aria-pressed="false" aria-controls="telemetry">性能</button>
     <button id="full-sound" hidden aria-pressed="false">开启声音</button>
+    <button id="full-pad-toggle" hidden aria-pressed="false" aria-controls="xpad">触屏手柄</button>
     <button id="full-control" hidden aria-pressed="false">启用控制</button>
+    <button id="full-settings" hidden aria-controls="panel" aria-expanded="false" aria-label="串流设置">设置</button>
     <button id="exit-full">退出全屏</button>
   </div>
   <div id="cover">
     <div class="intro">
       <h1>连接到桌面</h1>
       <p id="hint" aria-live="polite">正在加载播放器…</p>
+      <div id="enrollment" hidden>
+        <input id="device-name" maxlength="32" placeholder="设备名称，例如 我的笔记本" aria-label="设备名称" autocomplete="off">
+        <input id="invite" type="password" maxlength="32" placeholder="主机生成的一次性配对码" aria-label="一次性配对码" autocomplete="off" spellcheck="false">
+      </div>
       <div class="join">
         <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="主机链接或连接码" aria-label="主机链接或连接码">
         <button id="connect" hidden><span id="action">连接</span><svg viewBox="0 0 24 24"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></button>
       </div>
       <button id="change" hidden>更换链接</button>
-      <label id="mode-choice" hidden><input type="checkbox" id="web-only">直接使用网页通道（WebCodecs）</label>
+      <button id="pair" hidden>配对新设备</button>
     </div>
   </div>
 </main>
@@ -72,6 +117,7 @@
  <div class="info"><strong id="source">远程桌面</strong><span id="metrics">未接收视频</span></div>
  <div class="tools">
    <button id="sound" hidden aria-pressed="false">开启声音</button>
+   <button id="pad-toggle" hidden aria-pressed="false" aria-controls="xpad">触屏手柄</button>
    <button id="control" hidden aria-pressed="false">启用控制</button>
    <div id="readonly" class="mode"><svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></svg>仅查看</div>
    <button id="settings" aria-controls="panel" aria-expanded="false" title="串流设置" aria-label="串流设置"><svg viewBox="0 0 24 24"><path d="M3 6h5m4 0h9M3 12h11m4 0h3M3 18h3m4 0h11"/><circle cx="10" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></svg></button>
@@ -80,31 +126,118 @@
  </div>
 </footer>
 <section id="panel" hidden aria-label="串流设置">
-  <div class="panel-head"><h2>串流设置</h2><button id="dismiss" aria-label="关闭设置">×</button></div>
-  <label class="row" for="quality">画质
+  <div class="panel-head">
+    <div role="tablist" aria-label="串流选项" id="panel-tabs">
+      <button id="tab-settings" role="tab" aria-controls="stream-settings" aria-selected="true">设置</button>
+      <button id="tab-info" role="tab" aria-controls="details" aria-selected="false" tabindex="-1">信息</button>
+      <button id="tab-manage" role="tab" aria-controls="management" aria-selected="false" tabindex="-1" hidden>管理</button>
+    </div>
+    <button id="dismiss" aria-label="关闭设置">×</button>
+  </div>
+  <div id="management" role="tabpanel" aria-labelledby="tab-manage" hidden>
+  <section id="admin-access" hidden aria-label="管理员窗口">
+    <label id="admin-label" for="admin-code">管理员窗口</label>
+    <div id="admin-entry">
+      <input id="admin-code" type="password" autocomplete="off" maxlength="32" spellcheck="false" placeholder="32 位管理员控制码" aria-label="管理员控制码" aria-describedby="admin-error admin-note">
+      <button id="admin-enable" aria-label="启用管理员控制">启用</button>
+    </div>
+    <label id="remember-row" hidden><input id="admin-remember" type="checkbox" autocomplete="off">记住本浏览器的管理员授权</label>
+    <div id="remembered-row" hidden><span>本浏览器已获管理员授权</span><button id="admin-forget">取消授权</button></div>
+    <small id="admin-error" role="status" hidden></small>
+    <small id="admin-note">可操作任务管理器等管理员窗口。切走后 60 秒内点画面继续。主动释放或断线后需重新授权。</small>
+  </section>
+  <section id="trust" hidden aria-label="可信设备管理">
+    <div class="row"><button id="list-keys">可信设备</button><button id="signout">退出登录</button></div>
+    <small>本页登录有效期为 12 小时。刷新可续接，公用设备请记得退出登录。</small>
+    <div id="device-list" hidden>
+      <small>同步到多台设备的同一把通行密钥会一起撤销。</small>
+      <select id="trusted" aria-label="选择通行密钥"></select>
+      <button id="revoke">验证并撤销所选密钥</button>
+    </div>
+    <small id="trust-info" role="status"></small>
+  </section>
+  </div>
+  <div id="stream-settings" role="tabpanel" aria-labelledby="tab-settings">
+  <fieldset id="preference" hidden>
+    <legend>串流偏好</legend>
+    <div>
+      <label><input id="pref-stable" name="preference" type="radio" value="stable"><span>稳定优先</span></label>
+      <label><input id="pref-balanced" name="preference" type="radio" value="balanced" checked><span>均衡</span></label>
+      <label><input id="pref-quality" name="preference" type="radio" value="quality"><span>画质优先</span></label>
+    </div>
+    <small id="pref-hint"></small>
+  </fieldset>
+  <label id="quality-row" class="row" for="quality"><span id="profile-label">画质</span>
     <select id="quality">
       <option value="host">跟随主机</option>
       <option value="saver">省流 · 24 fps / 6 Mbps</option>
       <option value="balanced">均衡 · 30 fps / 12 Mbps</option>
       <option value="sharp">清晰 · 30 fps / 25 Mbps</option>
       <option value="smooth">流畅 · 60 fps / 32 Mbps</option>
-      <option value="game60">游戏 · 60 fps / 24 Mbps</option>
-      <option value="game120">游戏 · 120 fps / 45 Mbps</option>
+      <option id="game60-option" value="game60">游戏 · 60 fps / 24 Mbps</option>
+      <option id="game120-option" value="game120">游戏 · 120 fps / 45 Mbps</option>
     </select>
   </label>
+  <label id="resolution-row" class="row" for="resolution" hidden>虚拟屏分辨率
+    <select id="resolution">
+      <option id="resolution-auto" value="auto">自动匹配屏幕</option>
+    </select>
+  </label>
+  <label id="refresh-row" class="row" for="refresh" hidden>虚拟屏刷新率
+    <select id="refresh"><option id="refresh-auto" value="auto">自动匹配屏幕</option></select>
+  </label>
+  <label id="stream-fps-row" class="row" for="stream-fps" hidden>串流帧率
+    <select id="stream-fps">
+      <option value="60">60 fps</option>
+      <option value="120">120 fps</option>
+    </select>
+  </label>
+  <label id="capture-row" class="row" for="capture-path" hidden>采集方式
+    <select id="capture-path">
+      <option value="detail">屏幕采集 · WGC</option>
+      <option value="game">直出优先 · IddCx</option>
+    </select>
+  </label>
+  <label id="net-row" class="row" for="net-cap" hidden>视频上限
+    <select id="net-cap">
+      <option value="0">自动</option>
+      <option value="5">5 Mbps</option>
+      <option value="8">8 Mbps</option>
+      <option value="12">12 Mbps</option>
+      <option value="16">16 Mbps</option>
+      <option value="20">20 Mbps</option>
+      <option value="24">24 Mbps</option>
+      <option value="30">30 Mbps</option>
+      <option value="35">35 Mbps</option>
+      <option value="40">40 Mbps</option>
+    </select>
+  </label>
+  <small id="profile-info" hidden></small>
+  <button id="apply" hidden>应用并重连</button>
   <label id="rtc-choice" class="row" hidden for="rtc-fast">Canvas 自绘 · 即时切换<input id="rtc-fast" type="checkbox"></label>
+  <label id="pixel-choice" class="row" hidden for="pixel-fit" title="大屏按原始像素居中显示，小屏仍会等比缩小。立即生效。">原始像素 · 避免放大<input id="pixel-fit" type="checkbox"></label>
   <button id="refresh-frame" hidden title="仅在浏览器内检查当前视频帧并释放控制，画面和检查结果不会上传">检查黑屏并请求关键帧</button>
   <label id="level" class="row" hidden for="volume">音量
     <input id="volume" type="range" min="0" max="100" value="70"><output id="gain">70%</output>
   </label>
   <label class="row" for="recover">中断后自动恢复<input id="recover" type="checkbox" checked></label>
-  <div id="details">
+  </div>
+  <div id="details" role="tabpanel" aria-labelledby="tab-info" tabindex="0" hidden>
+    <h3>画面</h3>
+    <div id="screen-row" class="row" hidden><span>本机屏幕估算</span><span id="screen-size">—</span></div>
+    <div id="native-row" class="row" hidden><span>主机虚拟屏</span><span id="native-size">—</span></div>
+    <div id="decoded-row" class="row" hidden><span>收到的画面</span><span id="decoded-size">—</span></div>
+    <div id="scale-row" class="row" hidden><span>显示比例</span><span id="scale">—</span></div>
+    <div id="budget-row" class="row" hidden><span>编码目标</span><span id="budget">—</span></div>
     <div class="row"><span>视频码率</span><span id="rate">—</span></div>
+    <h3>网络与连接</h3>
+    <div id="adjust-row" class="row" hidden><span>码率调节</span><span id="net-state" role="status">—</span></div>
+    <div id="delivery-row" class="row" hidden><span>接收 / 丢包率</span><span id="delivery">—</span></div>
+    <div id="buffer-row" class="row" hidden><span>接收缓冲 / 解码</span><span id="net-buffer">—</span></div>
     <div class="row"><span>控制通道往返</span><span id="rtt">—</span></div>
     <div class="row"><span>自动恢复次数</span><span id="attempts">0</span></div>
+    <p id="access">主机需分别允许声音和控制。画质设置在连接时生效。</p>
   </div>
-  <p id="access">主机需分别允许声音和控制。画质设置在连接时生效。</p>
-  <button id="apply" hidden>应用并重连</button>
 </section>
 </body>
 </html>

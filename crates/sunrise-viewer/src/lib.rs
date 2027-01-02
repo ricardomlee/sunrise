@@ -14,12 +14,21 @@ use web_sys::{
     RtcTrackEvent,
 };
 
+mod auth;
 mod companion;
 mod controls;
-mod http;
+mod display;
+mod gamepad;
+mod keyboard;
+#[path = "../../sunrise-media-engine/src/modes.rs"]
+pub mod modes;
+mod pad_state;
 mod performance;
 mod render;
 mod samples;
+mod stall;
+
+const MAX_RECOVERIES: u32 = 2;
 
 type JsResult<T> = Result<T, JsValue>;
 const SESSION_OFFLINE: &str =
@@ -38,13 +47,6 @@ fn element(id: &str) -> Element {
 fn input() -> HtmlInputElement {
     element("key").unchecked_into()
 }
-fn input_mode() -> HtmlInputElement {
-    element("web-only").unchecked_into()
-}
-fn rtc_only() -> bool {
-    element("app").has_attribute("data-rtc-only")
-}
-
 // Read ICE before closing the peer. No candidates, addresses or raw JS errors
 // are included in diagnostics.
 fn ice(peer: &Peer) -> &'static str {
@@ -78,7 +80,6 @@ impl Reason {
     }
     fn label(self) -> String {
         let why = match self.code {
-            "manual" => return "已选择直接使用 WebCodecs".into(),
             "no_h264" => "浏览器未提供 H.264",
             "offer_422" => "主机拒绝了视频协商",
             "offer_503" => "主机无法绑定 UDP 端口",
@@ -126,16 +127,99 @@ fn selected_quality() -> String {
         .unwrap_or_else(|| "host".into())
 }
 fn game_mode() -> bool {
-    matches!(selected_quality().as_str(), "game60" | "game120")
+    matches!(
+        selected_quality().as_str(),
+        "game60" | "game120" | "detail60" | "detail120"
+    )
 }
 fn recover() -> bool {
     element("recover")
         .unchecked_into::<HtmlInputElement>()
         .checked()
 }
+
+const TABS: [(&str, &str); 3] = [
+    ("tab-settings", "stream-settings"),
+    ("tab-info", "details"),
+    ("tab-manage", "management"),
+];
+
+fn panel_tab(index: usize) {
+    for (n, (tab, page)) in TABS.into_iter().enumerate() {
+        let button = element(tab);
+        let current = n == index;
+        let _ = button.set_attribute("aria-selected", if current { "true" } else { "false" });
+        let _ = button.set_attribute("tabindex", if current { "0" } else { "-1" });
+        show(page, current);
+    }
+    if index != 2 {
+        element("admin-code")
+            .unchecked_into::<HtmlInputElement>()
+            .set_value("");
+    }
+}
+
+fn management_available() {
+    let available = ["trust", "admin-access"]
+        .iter()
+        .any(|id| !element(id).has_attribute("hidden"));
+    show("tab-manage", available);
+    if !available && !element("management").has_attribute("hidden") {
+        panel_tab(0);
+    }
+}
+
+fn install_tabs() -> JsResult<()> {
+    for (index, (id, _)) in TABS.into_iter().enumerate() {
+        event(&element(id), "click", move || panel_tab(index))?;
+        let key = Closure::wrap(Box::new(move |event: web_sys::KeyboardEvent| {
+            let len = if element("tab-manage").has_attribute("hidden") {
+                2
+            } else {
+                3
+            };
+            let next = match event.key().as_str() {
+                "ArrowRight" => (index + 1) % len,
+                "ArrowLeft" => (index + len - 1) % len,
+                "Home" => 0,
+                "End" => len - 1,
+                _ => return,
+            };
+            event.prevent_default();
+            panel_tab(next);
+            let _ = element(TABS[next].0)
+                .unchecked_into::<web_sys::HtmlElement>()
+                .focus();
+        }) as Box<dyn FnMut(web_sys::KeyboardEvent)>);
+        element(id).add_event_listener_with_callback("keydown", key.as_ref().unchecked_ref())?;
+        key.forget();
+    }
+    Ok(())
+}
+
 fn panel(open: bool) {
+    if !open {
+        panel_tab(0);
+        show("admin-error", false);
+    }
     show("panel", open);
-    let _ = element("settings").set_attribute("aria-expanded", if open { "true" } else { "false" });
+    if open {
+        display::describe();
+        render::fit_picture();
+        update_apply();
+    }
+    for id in ["settings", "full-settings"] {
+        let _ = element(id).set_attribute("aria-expanded", if open { "true" } else { "false" });
+    }
+}
+
+fn update_apply() {
+    let live = element("app").get_attribute("data-state").as_deref() == Some("live");
+    show("pixel-choice", live);
+    show(
+        "apply",
+        live && (selected_quality() != quality().value() || display::pending()),
+    );
 }
 
 fn display(state: &str, label: &str, hint: &str) {
@@ -143,12 +227,11 @@ fn display(state: &str, label: &str, hint: &str) {
     text("status", label);
     text("hint", hint);
     show("connect", state == "idle");
-    show("mode-choice", state == "idle" && !rtc_only());
     show("stop", state != "idle");
     show("full", state == "live");
     show("performance", state == "live");
     show("cover", state != "live");
-    show("apply", state == "live");
+    update_apply();
     show(
         "change",
         state == "idle" && element("key").has_attribute("hidden"),
@@ -171,7 +254,7 @@ fn post(
     let options = RequestInit::new();
     options.set_method("POST");
     options.set_body(&body.into());
-    if url == "/stop" {
+    if url == "/stop" || (url == "/auth" && body == r#"{"action":"logout"}"#) {
         js_sys::Reflect::set(&options, &"keepalive".into(), &JsValue::TRUE)?;
     }
     let request = Request::new_with_str_and_init(url, &options)?;
@@ -181,13 +264,30 @@ fn post(
     request
         .headers()
         .set("Authorization", &format!("Bearer {key}"))?;
+    if url == "/auth" {
+        request.headers().set("Content-Type", "application/json")?;
+    }
     if url == "/stop" && reconnect {
         request.headers().set("x-sunrise-reconnect", "1")?;
     }
     if url == "/offer" {
+        if element("app").has_attribute("data-desktop") {
+            request.headers().set("x-sunrise-limit", &display::cap())?;
+            request
+                .headers()
+                .set("x-sunrise-preference", display::preference())?;
+        }
         request
             .headers()
             .set("x-sunrise-quality", &selected_quality())?;
+        if element("app").has_attribute("data-desktop") {
+            request
+                .headers()
+                .set("x-sunrise-hz", &display::current_hz())?;
+            request
+                .headers()
+                .set("x-sunrise-resolution", &display::current())?;
+        }
     }
     Ok(window().fetch_with_request(&request))
 }
@@ -202,21 +302,18 @@ struct Link {
     sampled: f64,
     frames: u32,
     native_frames: u32,
+    companion_loss: stall::CompanionLoss,
+    clock_pause: stall::ClockPause,
+    next_lag_check: f64,
     stats_pending: bool,
+    delivery: Option<performance::Delivery>,
     refresh_sent: bool,
     drawing: bool,
     rdp: bool,
     live: bool,
-    played: bool,
-    retries: u8,
-    retry_at: Option<f64>,
-    http: Option<(web_sys::AbortController, Rc<Cell<u32>>)>,
 }
 impl Drop for Link {
     fn drop(&mut self) {
-        if let Some((abort, _)) = &self.http {
-            abort.abort();
-        }
         self.peer.set_ontrack(None);
         self.peer.close();
     }
@@ -224,10 +321,11 @@ impl Drop for Link {
 #[derive(Default)]
 struct App {
     surface: RefCell<Option<render::Surface>>,
-    remote: companion::Remote,
+    remote: Rc<companion::Remote>,
     recoveries: Cell<u32>,
     link: RefCell<Option<Link>>,
     key: RefCell<String>,
+    tab: RefCell<String>,
     generation: Cell<u32>,
     pending: RefCell<Option<js_sys::Promise>>,
 }
@@ -276,17 +374,12 @@ impl App {
         self.disconnect(message, false);
     }
 
-    fn disconnect(&self, message: &str, reconnect: bool) {
+    fn release_link(&self, reconnect: bool) {
         self.clear_surface();
-        self.remote.detach(true);
         self.generation.set(self.generation.get().wrapping_add(1));
         if let Some(link) = self.link.take() {
             if !link.id.is_empty() {
-                let reason = if link.http.is_none() {
-                    link.reason
-                } else {
-                    None
-                };
+                let reason = link.reason;
                 if let Ok(promise) =
                     self.stop_session(&self.key.borrow(), &link.id, reconnect, reason)
                 {
@@ -299,9 +392,11 @@ impl App {
         let v = video();
         let _ = v.pause();
         v.set_src_object(None);
-        http::canvas().set_width(0);
-        show("canvas", false);
-        show("video", true);
+    }
+
+    fn disconnect(&self, message: &str, reconnect: bool) {
+        self.remote.detach(true);
+        self.release_link(reconnect);
         if doc().fullscreen_element().is_some() {
             doc().exit_fullscreen();
         }
@@ -317,13 +412,28 @@ impl App {
         text("source", "远程桌面");
         show("key", self.key.borrow().is_empty());
         display("idle", "待连接", message);
+        if auth::enabled() {
+            auth::idle(self);
+        }
     }
 
     fn connect(self: &Rc<Self>) {
+        if auth::enabled() && self.key.borrow().is_empty() {
+            auth::login(self);
+            return;
+        }
+        self.start_peer(false);
+    }
+
+    fn start_peer(self: &Rc<Self>, retry: bool) {
         if self.link.borrow().is_some() {
             return;
         }
         if self.key.borrow().is_empty() {
+            if auth::enabled() {
+                self.close("请用通行密钥登录。");
+                return;
+            }
             let pasted = input().value();
             let key = pasted.trim().rsplit('#').next().unwrap_or_default();
             if key.len() != 48 || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -337,15 +447,22 @@ impl App {
             self.close("浏览器无法启动 WebRTC，请使用新版 Chrome 或 Edge。");
             return;
         };
-        if selected_quality() != quality().value() {
-            render::profile_changed();
+        if !retry {
+            if selected_quality() != quality().value() {
+                render::profile_changed();
+            }
+            let _ = element("quality").set_attribute("data-current", &quality().value());
+            display::commit();
+            self.recoveries.set(0);
+            text("attempts", "0");
         }
-        let _ = element("quality").set_attribute("data-current", &quality().value());
-        self.recoveries.set(0);
-        text("attempts", "0");
         show("key", false);
         text("action", "连接");
-        display("starting", "正在连接", "正在与主机协商视频格式…");
+        if retry {
+            display("starting", "正在恢复", "正在重新建立 WebRTC 连接…");
+        } else {
+            display("starting", "正在连接", "正在与主机协商视频格式…");
+        }
         let on_track = Closure::wrap(Box::new(move |ev: RtcTrackEvent| {
             if game_mode() {
                 // Optional hint. The browser still controls actual playout.
@@ -369,15 +486,15 @@ impl App {
             peer: peer.clone(),
             id: String::new(),
             _on_track: on_track,
-            http: None,
             rdp: false,
             live: false,
-            played: false,
-            retries: 0,
-            retry_at: None,
             frames: 0,
             native_frames: 0,
+            companion_loss: stall::CompanionLoss::default(),
+            clock_pause: stall::ClockPause::default(),
+            next_lag_check: 0.,
             stats_pending: false,
+            delivery: None,
             refresh_sent: false,
             drawing: false,
             last_frame: now(),
@@ -408,16 +525,12 @@ impl App {
             if app.generation.get() != epoch {
                 return;
             }
-            if input_mode().checked() && !rtc_only() {
-                app.switch_or_stop("manual");
-                return;
-            }
             let result = app.negotiate(peer, epoch, &key).await;
             if app.generation.get() != epoch {
                 return;
             }
             match result {
-                Ok(Some(code)) => app.switch_or_stop(code),
+                Ok(Some(code)) => app.fail_rtc(code),
                 Ok(None) => (),
                 Err(e) => app.close(
                     &e.as_string()
@@ -427,10 +540,10 @@ impl App {
         });
     }
 
-    fn switch_or_stop(self: &Rc<Self>, code: &'static str) {
+    fn fail_rtc(self: &Rc<Self>, code: &'static str) {
         let reason = {
             let mut link = self.link.borrow_mut();
-            let Some(link) = link.as_mut().filter(|l| l.http.is_none()) else {
+            let Some(link) = link.as_mut() else {
                 return;
             };
             let reason = Reason {
@@ -440,12 +553,13 @@ impl App {
             link.reason = Some(reason);
             reason
         };
-        if rtc_only() {
-            self.close(&format!("{}。仅限 WebRTC，已停止连接。", reason.label()));
-        } else {
-            text("perf-connection", &reason.label());
-            self.fallback();
-        }
+        let hint = match code {
+            "connect_timeout" | "connection_failed" | "offer_503" => {
+                "请检查主机和浏览器之间的 UDP 连通性，再重新连接。"
+            }
+            _ => "请检查主机后重新连接。",
+        };
+        self.close(&format!("{}。{hint}", reason.label()));
     }
 
     async fn negotiate(
@@ -457,6 +571,9 @@ impl App {
         let init = RtcRtpTransceiverInit::new();
         init.set_direction(RtcRtpTransceiverDirection::Recvonly);
         peer.add_transceiver_with_str_and_init("video", &init);
+        if game_mode() && element("app").has_attribute("data-paired-probe") {
+            self.remote.open_markers(&peer);
+        }
         let offer: RtcSessionDescriptionInit =
             JsFuture::from(peer.create_offer()).await?.unchecked_into();
         let sdp = offer.get_sdp().ok_or("浏览器没有返回 SDP。")?;
@@ -464,6 +581,9 @@ impl App {
             return Ok(Some("no_h264"));
         }
         JsFuture::from(peer.set_local_description(&offer)).await?;
+        if element("app").has_attribute("data-desktop") {
+            display::finish_measurement().await;
+        }
         if self.generation.get() != epoch {
             return Ok(None);
         }
@@ -507,6 +627,10 @@ impl App {
             200 if !id.is_empty() => {}
             401 => {
                 self.key.borrow_mut().clear();
+                if auth::enabled() {
+                    auth::forget(self);
+                    return Err("登录已失效，请重新验证通行密钥。".into());
+                }
                 return Err("连接码已失效。请从主机复制最新的完整链接。".into());
             }
             403 => return Err("访问地址不匹配，请使用主机显示的原始网址。".into()),
@@ -515,10 +639,11 @@ impl App {
             424 => return Err(PARSEC_UNAVAILABLE.into()),
             422 => return Err("双方没有兼容的 H.264 格式，请用新版 Chrome 或 Edge。".into()),
             501 => return Err("游戏模式需要原生 NVENC 版本，请切回桌面画质或更新主机。".into()),
-            503 => return Err("主机无法绑定视频端口，请检查主机网络和 UDP 48124。".into()),
+            503 => return Err("主机无法绑定视频端口，请检查主机的 UDP 端口。".into()),
             _ => return Err("主机没有接受连接，请查看主机窗口。".into()),
         }
         let source = response.headers().get("x-sunrise-source")?;
+        auth::remember(self, &id);
         if let Some(link) = self.link.borrow_mut().as_mut() {
             link.id = id;
             link.rdp = source.as_deref() == Some("rdp");
@@ -530,6 +655,9 @@ impl App {
         let label = match source.as_deref() {
             Some("replay") => "测试视频",
             Some("bench-gpu") => "GPU 离屏测试",
+            Some("bench-vdd") => "VDD 离屏测试",
+            Some("bench-iddcx") => "Sunrise 虚拟屏实测",
+            Some("native-vdd") => "Sunrise 虚拟屏",
             Some("bench-window") => "WGC 窗口测试",
             Some("parsec") => "Parsec 虚拟屏",
             Some("parsec-managed") => "按需虚拟屏",
@@ -576,6 +704,50 @@ impl App {
         }
     }
 
+    fn check_clock(&self, link: &mut Link, t: f64) {
+        if link.live
+            && self.remote.ready.get()
+            && recover()
+            && self.recoveries.get() < MAX_RECOVERIES
+        {
+            if link.clock_pause.sample(t, js_sys::Date::now())
+                && game_mode()
+                && link.peer.connection_state() == State::Connected
+            {
+                self.remote.release();
+                self.remote.send("refresh");
+                link.refresh_sent = true;
+            }
+        } else {
+            link.clock_pause = stall::ClockPause::default();
+        }
+    }
+
+    fn probe_idle(self: &Rc<Self>, since: f64) {
+        let Ok(request) = post("/media-idle", &self.key.borrow(), "", false, None) else {
+            return;
+        };
+        let epoch = self.generation.get();
+        let app = Rc::downgrade(self);
+        spawn_local(async move {
+            let Ok(result) = JsFuture::from(request).await else {
+                return;
+            };
+            let Some(app) = app.upgrade() else { return };
+            if app.generation.get() == epoch
+                && !doc().hidden()
+                && !app.remote.ready.get()
+                && result
+                    .dyn_ref::<Response>()
+                    .is_some_and(|r| !r.redirected() && r.status() == 204)
+                && let Some(link) = app.link.borrow_mut().as_mut()
+            {
+                // The next tick samples both renderers before deciding.
+                link.companion_loss.confirm_idle(since);
+            }
+        });
+    }
+
     fn tick(self: &Rc<Self>) {
         let mut current = self.link.borrow_mut();
         let Some(link) = current.as_mut() else {
@@ -584,32 +756,29 @@ impl App {
         let v = video();
         let state = link.peer.connection_state();
         let t = now();
-        // Retry only this link. Stop/pagehide drops it, including the timer.
-        if let Some(when) = link.retry_at {
-            if t >= when && !doc().hidden() {
-                link.retry_at = None;
-                if let Some((abort, _)) = link.http.take() {
-                    abort.abort();
-                }
-                drop(current);
-                self.fallback();
-            }
-            return;
-        }
         // A hidden <video> can stop presenting while RTP is still arriving.
         // Give it a full observation window when it becomes visible again.
         if link.live && doc().hidden() {
             link.last_frame = t;
+            link.companion_loss = stall::CompanionLoss::default();
             return;
         }
-        let drawing = self.canvas_sample(t);
         let previous_native = link.native_frames;
-        if link.http.is_none() {
-            let q = v.get_video_playback_quality();
-            link.native_frames = q
-                .total_video_frames()
-                .saturating_sub(q.dropped_video_frames());
+        if element("app").has_attribute("data-vdd") {
+            self.check_clock(link, t);
         }
+        let q = v.get_video_playback_quality();
+        link.native_frames = q
+            .total_video_frames()
+            .saturating_sub(q.dropped_video_frames());
+        // Closing a peer also ends its track reader. Keep the user's
+        // renderer on a fresh peer when the track itself stopped.
+        let peer_ended = matches!(state, State::Closed | State::Failed);
+        let drawing = if peer_ended {
+            None
+        } else {
+            self.canvas_sample(t, link.native_frames > previous_native)
+        };
         if link.drawing != drawing.is_some() {
             link.drawing = drawing.is_some();
             self.remote.monitor.reset();
@@ -620,9 +789,6 @@ impl App {
         }
         let (frames, width, height, transport) = if let Some(sample) = drawing {
             sample
-        } else if let Some((_, rendered)) = link.http.as_ref() {
-            let c = http::canvas();
-            (rendered.get(), c.width(), c.height(), "WebCodecs")
         } else {
             (
                 link.native_frames,
@@ -653,14 +819,9 @@ impl App {
             link.sampled = t;
             if !link.live {
                 link.live = true;
-                link.played = true;
+                display::remember();
                 display("live", "已连接", "");
-                if link.http.is_none() {
-                    self.select_surface();
-                } else if let Some(reason) = link.reason.filter(|r| r.code != "manual") {
-                    self.remote
-                        .notify(&format!("{}，已切换到 WebCodecs。", reason.label()));
-                }
+                self.select_surface();
                 if link.rdp {
                     self.remote
                         .notify("请保持 RDP 窗口可见，最小化可能导致黑屏。");
@@ -676,58 +837,81 @@ impl App {
             self.pulse(&link.id, t);
             if advanced && self.remote.ready.get() && element("app").has_attribute("data-trial-ms")
             {
-                self.remote.send(if link.http.is_some() {
-                    "paint webcodecs"
-                } else if link.drawing {
+                self.remote.send(if link.drawing {
                     "paint canvas"
                 } else {
                     "paint video"
                 });
             }
-            if link.http.is_none() && self.remote.monitor.active() {
-                let mode = if rtc_only() { "仅 WebRTC · " } else { "" };
-                text("perf-connection", &format!("{mode}ICE {}", ice(&link.peer)));
+            if self.remote.monitor.active() {
+                text("perf-connection", &format!("ICE {}", ice(&link.peer)));
             }
             self.remote.measure(link, frames, t);
-            if link.http.is_none() {
-                self.sample_receiver(link);
-                show(
-                    "refresh-frame",
-                    game_mode()
-                        && self.remote.ready.get()
-                        && element("app").has_attribute("data-trial-ms"),
-                );
-                if state == State::Connected
-                    && (1500.0..4500.0).contains(&gap)
-                    && !link.refresh_sent
-                    && recover()
-                {
-                    self.refresh_rtc(link, false);
-                }
+            self.sample_receiver(link);
+            show(
+                "refresh-frame",
+                game_mode()
+                    && self.remote.ready.get()
+                    && element("app").has_attribute("data-trial-ms"),
+            );
+            if state == State::Connected
+                && (1500.0..4500.0).contains(&gap)
+                && !link.refresh_sent
+                && recover()
+            {
+                self.refresh_rtc(link, false);
             }
         }
         if gap > 2500. && link.live {
             self.remote.release();
         }
-        if link.http.is_none() && !link.id.is_empty() {
-            let limit = if link.live {
+        if !link.id.is_empty() {
+            // A still VDD emits a picture every 250 ms. On each
+            // failure, distinguish a lost companion from a healthy producer
+            // whose media path is blocked. A recent pair of byte counts
+            // after playback stalled is required for the latter.
+            let retry_vdd = link.live
+                && element("app").has_attribute("data-vdd")
+                && recover()
+                && self.recoveries.get() < MAX_RECOVERIES;
+            let companion_ready = self.remote.ready.get();
+            if retry_vdd {
+                link.companion_loss.observe(
+                    t,
+                    companion_ready,
+                    advanced || link.native_frames != previous_native,
+                );
+            }
+            let limit = if retry_vdd && !companion_ready {
+                if let Some(since) = link.companion_loss.probe(t) {
+                    self.probe_idle(since);
+                }
+                link.companion_loss.missing_limit_ms(t)
+            } else if retry_vdd
+                && link.native_frames <= previous_native
+                && self.remote.media_advanced_since(link.last_frame, t)
+            {
+                1250.
+            } else if link.live {
                 4500.
             } else if state == State::Connected {
                 7500.
             } else {
                 3000.
             };
-            // A working HTTP signaling path can survive a failed UDP route.
-            // Sample the latest frame first so a late tick cannot trigger a switch.
-            if matches!(state, State::Closed | State::Failed) || gap > limit {
-                if link.played && !recover() && !rtc_only() {
-                    drop(current);
-                    self.close("视频已中断。自动恢复已关闭，请手动重连。");
-                    return;
-                }
-                if link.played && !rtc_only() {
-                    self.note_recovery();
-                }
+            // Sample both sinks before acting on a late timer.
+            // The page itself may just have resumed. Let one fresh IDR
+            // arrive without erasing the observed last-frame timestamp.
+            let resuming = retry_vdd && companion_ready && link.clock_pause.resuming(t);
+            // A blocked receive queue can still paint one old picture
+            // every 200 ms. Require both sustained RTP lag and independent
+            // evidence of host progress. Use the same bounded retry budget.
+            let behind = retry_vdd
+                && link.drawing
+                && self
+                    .canvas_lag_since(t)
+                    .is_some_and(|since| self.remote.media_advanced_since(since, t));
+            if peer_ended || ((gap > limit || behind) && !resuming) {
                 let code = match state {
                     State::Closed => "connection_closed",
                     State::Failed => "connection_failed",
@@ -735,24 +919,36 @@ impl App {
                     State::Connected => "first_frame_timeout",
                     _ => "connect_timeout",
                 };
-                drop(current);
-                self.switch_or_stop(code);
-                return;
-            }
-        }
-        if let Some((abort, _)) = &link.http {
-            if link.live && gap > 8000. && !abort.signal().aborted() {
-                // Let receive() finish dropping the reader and decoder before retry.
-                abort.abort();
+                // Rebuild only a previously playing stream. Release the old
+                // lease and all input before starting a fresh, view-only peer.
+                // A failed first connection must not loop on an unusable UDP path.
+                if link.live && !recover() {
+                    drop(current);
+                    self.close("视频已中断。自动恢复已关闭，请手动重连。");
+                    return;
+                }
+                if recover()
+                    && (link.live || self.recoveries.get() > 0)
+                    && self.recoveries.get() < MAX_RECOVERIES
+                {
+                    link.reason = Some(Reason {
+                        code,
+                        ice: ice(&link.peer),
+                    });
+                    drop(current);
+                    self.note_recovery();
+                    self.remote.detach(false);
+                    self.release_link(true);
+                    self.start_peer(true);
+                } else {
+                    drop(current);
+                    self.fail_rtc(code);
+                }
                 return;
             }
         }
         if gap > 16000. {
-            let message = if link.http.is_some() {
-                "网页通道等待画面超时，请检查主机窗口后重新连接。"
-            } else {
-                "与主机协商视频超时，请检查网络后重新连接。"
-            };
+            let message = "与主机协商视频超时，请检查网络后重新连接。";
             drop(current);
             self.close(message);
         }
@@ -769,22 +965,28 @@ fn event(target: &web_sys::EventTarget, name: &str, f: impl FnMut() + 'static) -
 #[wasm_bindgen(start)]
 pub fn start() -> JsResult<()> {
     let app = Rc::new(App::default());
+    install_tabs()?;
+    auth::install(&app)?;
     companion::install(&app)?;
     controls::install(&app)?;
+    gamepad::install(&app)?;
     performance::install(&app)?;
     render::install(&app)?;
-    event(&element("settings"), "click", || {
-        panel(element("panel").has_attribute("hidden"))
+    event(&element("quality"), "change", update_apply)?;
+    for id in ["settings", "full-settings"] {
+        let a = app.clone();
+        event(&element(id), "click", move || {
+            // Some touch browsers skip focusin on a button.
+            a.remote.settings(element("panel").has_attribute("hidden"))
+        })?;
+    }
+    let a = app.clone();
+    event(&element("dismiss"), "click", move || {
+        a.remote.settings(false)
     })?;
-    event(&element("dismiss"), "click", || panel(false))?;
     let a = app.clone();
     event(&element("refresh-frame"), "click", move || {
-        if let Some(link) = a
-            .link
-            .borrow_mut()
-            .as_mut()
-            .filter(|l| l.live && l.http.is_none())
-        {
+        if let Some(link) = a.link.borrow_mut().as_mut().filter(|l| l.live) {
             panel(false);
             a.refresh_rtc(link, true);
         }
@@ -792,6 +994,10 @@ pub fn start() -> JsResult<()> {
     event(&element("exit-full"), "click", || doc().exit_fullscreen())?;
     let a = app.clone();
     event(&element("change"), "click", move || {
+        if auth::enabled() {
+            auth::logout(&a);
+            return;
+        }
         a.key.borrow_mut().clear();
         a.close("粘贴新的完整链接或连接码。");
         let _ = input().focus();
@@ -817,14 +1023,20 @@ pub fn start() -> JsResult<()> {
     event(&element("connect"), "click", move || a.connect())?;
     let a = app.clone();
     event(&element("stop"), "click", move || {
+        auth::remember(&a, "");
         a.close("已断开。需要时可再次连接。")
     })?;
     let a = app.clone();
     event(&doc(), "visibilitychange", move || {
+        a.clear_canvas_lag();
+        if let Some(link) = a.link.borrow_mut().as_mut() {
+            link.clock_pause = stall::ClockPause::default();
+        }
         if doc().hidden() {
-            a.remote.release();
+            a.remote.pause();
             a.remote.monitor.reset();
         } else {
+            a.remote.returned();
             if let Some(link) = a.link.borrow_mut().as_mut() {
                 if link.live {
                     link.last_frame = now();
@@ -834,6 +1046,9 @@ pub fn start() -> JsResult<()> {
     })?;
     let a = app.clone();
     event(&window(), "pagehide", move || {
+        if auth::enabled() && !a.tab.borrow().is_empty() {
+            a.remote.leave_page();
+        }
         a.close("已断开。需要时可再次连接。")
     })?;
     event(&element("full"), "click", || {
@@ -846,23 +1061,81 @@ pub fn start() -> JsResult<()> {
     })?;
     let a = app.clone();
     let timer = Closure::wrap(Box::new(move || a.tick()) as Box<dyn FnMut()>);
+    // Passive VDD markers vary their own phase, independently of the
+    // heartbeat, the recovery watchdog and real control events.
+    let vdd = element("app").has_attribute("data-vdd");
     window().set_interval_with_callback_and_timeout_and_arguments_0(
         timer.as_ref().unchecked_ref(),
         750,
     )?;
     timer.forget();
-    open_link(&app)
+    // Sample rapidly only while connecting or checking a potential stall.
+    // A healthy live viewer keeps the original telemetry cadence. A frozen
+    // video alone must not cause an early reconnect on a working link.
+    if vdd {
+        let a = app.clone();
+        let watchdog = Closure::wrap(Box::new(move || {
+            let mut current = a.link.borrow_mut();
+            let Some(link) = current.as_mut() else { return };
+            if link.id.is_empty() || doc().hidden() {
+                return;
+            }
+            let t = now();
+            let ready = a.remote.ready.get();
+            let retry = recover() && a.recoveries.get() < MAX_RECOVERIES;
+            a.check_clock(link, t);
+            // Only accelerate companion samples during a sustained trickle.
+            // A tick may send a ping, so never poll at the watchdog rate.
+            let lag_check = retry
+                && ready
+                && link.drawing
+                && t >= link.next_lag_check
+                && a.canvas_lag_since(t).is_some();
+            if lag_check {
+                link.next_lag_check = t + 150.;
+            }
+            let check =
+                !link.live || lag_check || ((!ready || t - link.last_frame > 900.) && retry);
+            drop(current);
+            if check {
+                a.tick();
+            }
+        }) as Box<dyn FnMut()>);
+        window().set_interval_with_callback_and_timeout_and_arguments_0(
+            watchdog.as_ref().unchecked_ref(),
+            25,
+        )?;
+        watchdog.forget();
+    }
+    let saved = window().history()?.state().unwrap_or_default();
+    open_link(&app)?;
+    if auth::enabled() {
+        auth::restore(&app, saved);
+    }
+    Ok(())
 }
 
 fn open_link(app: &Rc<App>) -> JsResult<()> {
     let hash = window().location().hash()?;
-    window()
-        .history()?
-        .replace_state_with_url(&JsValue::NULL, "", Some("/"))?;
+    if !auth::enabled() || !hash.is_empty() {
+        let history = window().history()?;
+        let state = if auth::enabled() {
+            history.state()?
+        } else {
+            JsValue::NULL
+        };
+        history.replace_state_with_url(&state, "", Some("/"))?;
+    }
     if app.link.borrow().is_some() {
         return Ok(());
     }
     show("connect", true);
+    if auth::enabled() {
+        if app.key.borrow().is_empty() {
+            app.close("使用此设备的通行密钥登录 Sunrise。");
+        }
+        return Ok(());
+    }
     if hash.len() > 1 {
         app.key.borrow_mut().clear();
         show("key", true);

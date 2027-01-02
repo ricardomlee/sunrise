@@ -60,6 +60,15 @@ pub(crate) trait VideoSource: Send {
     fn frame_count_hint(&self) -> Option<usize>;
     fn frame_interval(&self) -> Duration;
     fn next_frame(&mut self) -> Result<EncodedVideoFrame>;
+    // Web game sources may skip an unchanged input before encoding.
+    #[allow(dead_code)]
+    fn poll_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
+        self.next_frame().map(Some)
+    }
+    #[allow(dead_code)]
+    fn set_bitrate(&mut self, _bits_per_second: u32) -> Result<()> {
+        Ok(())
+    }
     fn request_idr(&mut self) -> Result<()> {
         Ok(())
     }
@@ -1028,7 +1037,7 @@ pub(crate) fn split_annex_b_access_units(data: &[u8]) -> Vec<Vec<u8>> {
         let starts_picture = unit_type.is_some_and(|unit_type| unit_type == 1 || unit_type == 5);
         let starts_new_picture =
             starts_picture && slice_first_mb.map_or(current_has_picture, |first_mb| first_mb == 0);
-        let starts_next_header = current_has_picture && matches!(unit_type, Some(6 | 7 | 8 | 9));
+        let starts_next_header = current_has_picture && matches!(unit_type, Some(6..=9));
 
         if starts_next_header || (starts_new_picture && current_has_picture) {
             frames.push(std::mem::take(&mut current));

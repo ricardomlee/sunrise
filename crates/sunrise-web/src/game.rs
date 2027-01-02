@@ -97,10 +97,10 @@ struct Capture(Option<CaptureControl<Latest, String>>);
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        if let Some(control) = self.0.take() {
-            if let Err(e) = control.stop() {
-                tracing::warn!(%e, "could not stop game capture cleanly");
-            }
+        if let Some(control) = self.0.take()
+            && let Err(e) = control.stop()
+        {
+            tracing::warn!(%e, "could not stop game capture cleanly");
         }
     }
 }
@@ -121,7 +121,37 @@ struct Game {
     fps: u32,
     index: u32,
     timing: FrameTiming,
+    idle: IdleFrames,
     log: Log,
+}
+
+// After a full refresh or the last moving frame, the encoder may still
+// have detail to add to a stationary picture. Allow a short tail at the
+// existing capture cadence. Stop early once it sends only a small delta.
+#[derive(Default)]
+struct IdleFrames {
+    last: Option<Instant>,
+    remaining: u8,
+}
+
+impl IdleFrames {
+    fn due(&self, now: Instant) -> bool {
+        self.remaining > 0
+            || self
+                .last
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(250))
+    }
+
+    fn sent(&mut self, start: Instant, fresh: bool, bytes: usize) {
+        self.remaining = if bytes < 1024 {
+            0
+        } else if fresh || self.last.is_none() {
+            12
+        } else {
+            self.remaining.saturating_sub(1)
+        };
+        self.last = Some(start);
+    }
 }
 
 // A single local summary for the private fixture. No window title,
@@ -173,7 +203,7 @@ impl Log {
                 fps = f64::from(self.encoded) / elapsed,
                 fresh_fps = f64::from(self.fresh) / elapsed,
                 mean_encode_us = (self.encode_time.as_micros() / u128::from(self.encoded)) as u64,
-                "game NVENC P2 samples"
+                "game NVENC samples"
             );
             *self = Self {
                 since: Some(Instant::now()),
@@ -202,7 +232,7 @@ pub fn desktop(q: WebQuality) -> Result<Box<dyn VideoSource>> {
     let Some(dxgi) = GameDesktop::open(target)? else {
         return open(q, Some(target));
     };
-    let encoder = BgraEncoder::game(dxgi.bgra(), q.fps, q.bitrate)?;
+    let encoder = BgraEncoder::web_sdr(dxgi.bgra(), q.fps, q.bitrate)?;
     Ok(Box::new(Game {
         encoder,
         clock: CaptureClock::new()?,
@@ -212,6 +242,7 @@ pub fn desktop(q: WebQuality) -> Result<Box<dyn VideoSource>> {
         fps: q.fps,
         index: 0,
         timing: FrameTiming::default(),
+        idle: IdleFrames::default(),
         log: Log::default(),
     }))
 }
@@ -240,10 +271,11 @@ pub fn benchmark(q: WebQuality, window: bool) -> Result<Box<dyn VideoSource>> {
             None,
             Some(owner),
             CursorCaptureSettings::WithoutCursor,
+            None,
         );
     }
     let clip = GpuReplay::open(&file)?;
-    let encoder = BgraEncoder::game(clip.texture(), q.fps, q.bitrate)?;
+    let encoder = BgraEncoder::web_sdr(clip.texture(), q.fps, q.bitrate)?;
     Ok(Box::new(Game {
         encoder,
         clock: CaptureClock::new()?,
@@ -253,6 +285,7 @@ pub fn benchmark(q: WebQuality, window: bool) -> Result<Box<dyn VideoSource>> {
         fps: q.fps,
         index: 0,
         timing: FrameTiming::default(),
+        idle: IdleFrames::default(),
         log: Log::default(),
     }))
 }
@@ -267,7 +300,29 @@ pub fn open(profile: WebQuality, pinned: Option<Monitor>) -> Result<Box<dyn Vide
     } else {
         CursorCaptureSettings::WithoutCursor
     };
-    wgc(profile, target, Some(target.index()?), None, cursor)
+    wgc(profile, target, Some(target.index()?), None, cursor, None)
+}
+
+/// Dedicated desktop capture. Never consult a monitor override
+/// or the primary display. The caller owns the worker's dedicated VDD lease.
+pub(super) fn desktop_wgc(
+    target: Monitor,
+    size: (u32, u32),
+    fps: u32,
+    bitrate: u32,
+) -> Result<Box<dyn VideoSource>> {
+    wgc(
+        WebQuality {
+            fps,
+            bitrate,
+            game: true,
+        },
+        target,
+        Some(target.index()?),
+        None,
+        CursorCaptureSettings::WithCursor,
+        Some(size),
+    )
 }
 
 fn wgc<T: TryInto<GraphicsCaptureItemType> + Send + 'static>(
@@ -276,6 +331,7 @@ fn wgc<T: TryInto<GraphicsCaptureItemType> + Send + 'static>(
     number: Option<usize>,
     presenter: Option<ReplayWindow>,
     cursor: CursorCaptureSettings,
+    size: Option<(u32, u32)>,
 ) -> Result<Box<dyn VideoSource>> {
     let (tx, rx) = mpsc::sync_channel(1);
     let interval = if GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
@@ -298,8 +354,13 @@ fn wgc<T: TryInto<GraphicsCaptureItemType> + Send + 'static>(
     let capture = Capture(Some(control));
     rx.recv_timeout(Duration::from_millis(2500))
         .context("no initial WGC texture")?;
-    let encoder = BgraEncoder::game(
-        shared.lock().texture()?.bgra(),
+    let encoder = BgraEncoder::web_sdr(
+        shared
+            .lock()
+            .texture
+            .as_mut()
+            .context("no WGC texture")?
+            .output(size)?,
         profile.fps,
         profile.bitrate,
     )
@@ -313,12 +374,17 @@ fn wgc<T: TryInto<GraphicsCaptureItemType> + Send + 'static>(
         fps: profile.fps,
         index: 0,
         timing: FrameTiming::default(),
+        idle: IdleFrames::default(),
         log: Log::default(),
     }))
 }
 
 impl VideoSource for Game {
+    fn set_bitrate(&mut self, bitrate: u32) -> Result<()> {
+        self.encoder.set_bitrate(bitrate)
+    }
     fn request_idr(&mut self) -> Result<()> {
+        self.idle = IdleFrames::default();
         self.encoder.request_idr();
         Ok(())
     }
@@ -330,6 +396,9 @@ impl VideoSource for Game {
     }
     fn description(&self) -> &str {
         match self.input {
+            Input::Dxgi(_) if self.fps == 60 => "DXGI / BGRA / NVENC P3",
+            Input::Wgc(_) if self.fps == 60 => "WGC / BGRA / NVENC P3",
+            Input::Replay(_) if self.fps == 60 => "offscreen GPU / BGRA / NVENC P3",
             Input::Dxgi(_) => "DXGI / BGRA / NVENC P2",
             Input::Wgc(_) => "WGC / BGRA / NVENC P2",
             Input::Replay(_) => "offscreen GPU / BGRA / NVENC P2",
@@ -343,6 +412,12 @@ impl VideoSource for Game {
     }
 
     fn next_frame(&mut self) -> Result<EncodedVideoFrame> {
+        self.idle = IdleFrames::default();
+        self.poll_frame()?.context("missing requested picture")
+    }
+
+    fn poll_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
+        let repeat_due = self.idle.due(Instant::now());
         let (backend, sampled, start, data) = match &mut self.input {
             Input::Wgc(capture) => {
                 let control = capture.0.as_ref().context("game capture stopped")?;
@@ -350,23 +425,30 @@ impl VideoSource for Game {
                 let shared = control.callback();
                 let mut latest = shared.lock();
                 latest.texture()?;
+                if latest.pending.is_none() && !repeat_due {
+                    return Ok(None);
+                }
                 let sampled = latest.pending.take().map(|arrival| {
                     let source = arrival.stamp.and_then(|stamp| self.clock.captured(stamp));
                     latest.observations.take(arrival, source)
                 });
                 let start = Instant::now();
+                latest.texture()?.prepare()?;
                 let data = self.encoder.encode()?;
                 drop(latest);
                 ("wgc", sampled, start, data)
             }
             Input::Dxgi(desktop) => {
-                let sampled = if self.index == 0 {
+                let updated = if self.index == 0 {
                     None
                 } else {
-                    desktop
-                        .refresh()?
-                        .and_then(|ticks| self.clock.captured(self.clock.timestamp(ticks)))
+                    desktop.refresh()?
                 };
+                if updated.is_none() && !repeat_due {
+                    return Ok(None);
+                }
+                let sampled =
+                    updated.and_then(|ticks| self.clock.captured(self.clock.timestamp(ticks)));
                 ("dxgi", sampled, Instant::now(), self.encoder.encode()?)
             }
             Input::Replay(clip) => {
@@ -383,10 +465,38 @@ impl VideoSource for Game {
         };
         self.log.record(self.timing);
         self.index = self.index.wrapping_add(1);
-        Ok(EncodedVideoFrame {
+        self.idle.sent(start, sampled.is_some(), data.len());
+        Ok(Some(EncodedVideoFrame {
             data,
             frame_index: self.index,
             timestamp_90khz: self.index.wrapping_mul(90_000 / self.fps),
-        })
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_refines_a_new_reference_then_returns_to_heartbeats() {
+        let mut idle = IdleFrames::default();
+        let mut now = Instant::now();
+        assert!(idle.due(now));
+        idle.sent(now, false, 20_000);
+        for _ in 0..12 {
+            now += Duration::from_millis(17);
+            assert!(idle.due(now));
+            idle.sent(now, false, 8_000);
+        }
+        assert!(!idle.due(now + Duration::from_millis(249)));
+        now += Duration::from_millis(250);
+        assert!(idle.due(now));
+        idle.sent(now, false, 8_000);
+        assert!(!idle.due(now));
+        idle.sent(now, true, 20_000);
+        assert!(idle.due(now));
+        idle.sent(now, false, 100);
+        assert!(!idle.due(now));
     }
 }

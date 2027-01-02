@@ -127,7 +127,7 @@ impl Callbacks {
     }
 }
 
-fn chain(gpu: &Gpu) -> Result<IDXGISwapChain1> {
+pub(in crate::windows) fn chain(gpu: &Gpu) -> Result<IDXGISwapChain1> {
     let desc = DXGI_SWAP_CHAIN_DESC1 {
         Width: WIDTH,
         Height: HEIGHT,

@@ -1,5 +1,5 @@
-// WDK-only glue. No video leaves this process. A single private monitor is
-// attached for the lifetime of this test device. Encoding requires an IOCTL.
+// WDK glue for one private output. Live IOCTLs are exclusive to a file
+// object. Only complete, bounded H.264 access units leave the worker.
 #define NOMINMAX
 // Use the WDK's NTSTATUS definitions exactly once.
 #define WIN32_NO_STATUS
@@ -11,16 +11,32 @@
 #include <wdf.h>
 #include <iddcx.h>
 
+extern "C" UINT sunrise_mode(UINT, UINT*);
 extern "C" void* sunrise_worker_open(UINT, LONG, IDXGIDevice**);
 extern "C" int sunrise_worker_frame(void*, UINT, IDXGIResource*, UINT, UINT, BYTE*, UINT);
 extern "C" void sunrise_worker_close(void*);
+extern "C" const void* sunrise_worker_bridge(void*);
+extern "C" void sunrise_live_cancel(const void*);
+extern "C" UINT sunrise_live_io(const void*,const UINT*,BYTE*,UINT);
+extern "C" int sunrise_live_frame(void*,IDXGIResource*,UINT,UINT,UINT);
 extern "C" DRIVER_INITIALIZE DriverEntry;
 
 namespace {
 constexpr GUID InterfaceId = {0x7478a052,0x35f7,0x4d35,{0x85,0xf4,0x7d,0x4c,0x7b,0x70,0x63,0x51}};
 constexpr ULONG Query = CTL_CODE(FILE_DEVICE_UNKNOWN,0x800,METHOD_BUFFERED,FILE_READ_ACCESS);
+// A separate read-only query confirms support before a temporary modeset.
+constexpr ULONG Modes = CTL_CODE(FILE_DEVICE_UNKNOWN,0x804,METHOD_BUFFERED,FILE_READ_ACCESS);
 constexpr ULONG Arm = CTL_CODE(FILE_DEVICE_UNKNOWN,0x801,METHOD_BUFFERED,FILE_READ_ACCESS|FILE_WRITE_ACCESS);
-enum Phase : UINT { Offline, Ready, Armed, Running, Complete, Failed };
+constexpr ULONG Live = CTL_CODE(FILE_DEVICE_UNKNOWN,0x802,METHOD_BUFFERED,FILE_READ_ACCESS|FILE_WRITE_ACCESS);
+// Opt-in, fixed-size prefix of five QPC samples. The original Live ABI
+// stays synchronous and non-waiting for older hosts.
+constexpr ULONG LiveWait = CTL_CODE(FILE_DEVICE_UNKNOWN,0x803,METHOD_BUFFERED,FILE_READ_ACCESS|FILE_WRITE_ACCESS);
+struct Timing {
+    LARGE_INTEGER entered, locked, sleep, resumed, completed;
+};
+static_assert(sizeof(Timing)==40);
+constexpr UINT MaxReply = 32+256*1024;
+enum Phase : UINT { Offline, Ready, Armed, Running, Complete, Failed, Streaming };
 struct Reply {
     UINT version;
     Phase phase;
@@ -32,19 +48,42 @@ struct Reply {
 static_assert(sizeof(Reply)==4128);
 struct Device {
     SRWLOCK lock;  // WDF zero-initializes contexts.
+    CONDITION_VARIABLE published;
+    bool waiting;
     Reply reply;
     bool arrived;
     bool assigned;
     HANDLE thread, stop;
     IDARG_IN_SETSWAPCHAIN chain;
     IDDCX_ADAPTER adapter;
+    const void* bridge;
+    WDFFILEOBJECT owner;
+    ULONGLONG lastRead;
 };
 struct Parent { Device* device; };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(Device, context);
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(Parent, parent);
 
+// All access to owner and the borrowed bridge pointer is under lock.
+void cancelLive(Device* d) {
+    if (!d->owner) return;
+    sunrise_live_cancel(d->bridge);
+    d->owner=nullptr;
+    WakeAllConditionVariable(&d->published);
+    d->reply.phase=Ready;
+    d->reply.length=0;
+}
+void fileCleanup(WDFFILEOBJECT file) {
+    auto d=context(WdfFileObjectGetDevice(file));
+    AcquireSRWLockExclusive(&d->lock);
+    if (d->owner==file) cancelLive(d);
+    ReleaseSRWLockExclusive(&d->lock);
+}
+
 void offline(Device* d,HRESULT hr) {
     AcquireSRWLockExclusive(&d->lock);
+    cancelLive(d);
+    d->bridge=nullptr;
     d->assigned=false;
     d->reply.phase=Offline;
     d->reply.error=hr;
@@ -57,10 +96,13 @@ void offline(Device* d,HRESULT hr) {
 HRESULT pump(Device* d,void* worker) {
     const auto& chain=d->chain;
     const HANDLE events[]={d->stop,chain.hNextSurfaceAvailable};
-    bool active=false;
+    bool active=false,wasLive=false;
     BYTE text[4096]{};
     while (WaitForSingleObject(d->stop,0)==WAIT_TIMEOUT) {
         AcquireSRWLockExclusive(&d->lock);
+        if (d->owner && GetTickCount64()-d->lastRead>2000) cancelLive(d);
+        const bool live=d->owner!=nullptr;
+        const auto generation=d->reply.generation;
         bool begin=d->reply.phase==Armed;
         if (begin) { d->reply.phase=Running; active=true; }
         ReleaseSRWLockExclusive(&d->lock);
@@ -74,6 +116,19 @@ HRESULT pump(Device* d,void* worker) {
             return E_UNEXPECTED;
         }
         int written=0;
+        int liveResult=0;
+        if (live || wasLive) {
+            liveResult=sunrise_live_frame(worker,live && !pending?frame.pSurface:nullptr,
+                frame.PresentationFrameNumber,live && frame.HwProtectedSurface!=FALSE,generation);
+            if (liveResult>0) {
+                // Serialize with the reader's empty check and atomic unlock.
+                // Never hold the device lock over a GPU or IddCx call.
+                AcquireSRWLockExclusive(&d->lock);
+                if (d->waiting) WakeConditionVariable(&d->published);
+                ReleaseSRWLockExclusive(&d->lock);
+            }
+        }
+        wasLive=live;
         if (active) {
             written=sunrise_worker_frame(worker,begin,pending?nullptr:frame.pSurface,
                 frame.PresentationFrameNumber,frame.HwProtectedSurface!=FALSE,text,sizeof(text));
@@ -82,6 +137,11 @@ HRESULT pump(Device* d,void* worker) {
             frame.pSurface->Release();
             hr=IddCxSwapChainFinishedProcessingFrame(chain.hSwapChain);
             if (FAILED(hr)) return hr;
+        }
+        if (liveResult<0) {
+            AcquireSRWLockExclusive(&d->lock);
+            if (d->reply.generation==generation) cancelLive(d);
+            ReleaseSRWLockExclusive(&d->lock);
         }
         if (written!=0) {
             if (written>4096 || written< -4096) return E_UNEXPECTED;
@@ -94,7 +154,7 @@ HRESULT pump(Device* d,void* worker) {
             ReleaseSRWLockExclusive(&d->lock);
         }
         if (pending) {
-            DWORD status=WaitForMultipleObjects(2,events,FALSE,50);
+            DWORD status=WaitForMultipleObjects(2,events,FALSE,live?8:50);
             if (status==WAIT_FAILED) return HRESULT_FROM_WIN32(GetLastError());
             if (status==WAIT_OBJECT_0) break;
         }
@@ -110,6 +170,7 @@ DWORD WINAPI run(void* opaque) {
     if (SUCCEEDED(hr)) {
         AcquireSRWLockExclusive(&d->lock);
         d->assigned=true;
+        d->bridge=sunrise_worker_bridge(worker);
         d->reply.phase=Ready;
         d->reply.error=S_OK;
         d->reply.length=0;
@@ -150,10 +211,80 @@ NTSTATUS unassign(IDDCX_MONITOR monitor) {
 }
 void cleanup(WDFOBJECT obj) { stop(context(obj)); }
 
+void liveIo(Device* d,WDFREQUEST request,size_t outSize,size_t inSize,bool timed) {
+    Timing timing{};
+    if (timed) QueryPerformanceCounter(&timing.entered);
+    const size_t prefix=timed?sizeof(Timing):0;
+    UINT args[5]{}; // action, generation, fps, bitrate, refresh
+    WDFFILEOBJECT file=WdfRequestGetFileObject(request);
+    if (!file || inSize!=sizeof(args) || outSize!=MaxReply+prefix) {
+        WdfRequestComplete(request,STATUS_INVALID_PARAMETER);
+        return;
+    }
+    void* buffer=nullptr;
+    auto s=WdfRequestRetrieveInputBuffer(request,sizeof(args),&buffer,nullptr);
+    if (!NT_SUCCESS(s)) { WdfRequestComplete(request,s); return; }
+    CopyMemory(args,buffer,sizeof(args));
+    s=WdfRequestRetrieveOutputBuffer(request,outSize,&buffer,nullptr);
+    if (!NT_SUCCESS(s)) { WdfRequestComplete(request,s); return; }
+    auto out=static_cast<BYTE*>(buffer)+prefix;
+    UINT n=0;
+    AcquireSRWLockExclusive(&d->lock);
+    if (timed) {
+        QueryPerformanceCounter(&timing.locked);
+        timing.sleep=timing.resumed=timing.locked;
+    }
+    auto& r=d->reply;
+    const bool start=args[0]==1;
+    if (!d->arrived || !d->assigned || !d->bridge) s=STATUS_DEVICE_NOT_READY;
+    else if (d->waiting && args[0]!=3) s=STATUS_DEVICE_BUSY;
+    else if (start ? (d->owner || r.phase==Running || r.phase==Armed || args[1]!=r.generation+1)
+                    : (d->owner!=file || args[1]!=r.generation)) s=STATUS_DEVICE_BUSY;
+    else {
+        n=sunrise_live_io(d->bridge,args,out,MaxReply);
+        if (timed && args[0]==2 && n==32) {
+            // Do not retain the borrowed Rust bridge across a wait. A timeout
+            // or spurious wake returns an ordinary empty reply if still idle.
+            d->waiting=true;
+            QueryPerformanceCounter(&timing.sleep);
+            const BOOL signaled=SleepConditionVariableSRW(&d->published,&d->lock,12,0);
+            const bool failed=!signaled && GetLastError()!=ERROR_TIMEOUT;
+            QueryPerformanceCounter(&timing.resumed);
+            d->waiting=false;
+            if (failed || !d->arrived || !d->assigned || !d->bridge ||
+                d->owner!=file || r.generation!=args[1]) {
+                ReleaseSRWLockExclusive(&d->lock);
+                WdfRequestComplete(request,STATUS_DEVICE_NOT_READY);
+                return;
+            }
+            args[4]=0; // The first exchange has already requested refresh.
+            n=sunrise_live_io(d->bridge,args,out,MaxReply);
+        }
+        if (n<32 || n>MaxReply) { s=STATUS_INVALID_PARAMETER; n=0; }
+        else {
+            d->lastRead=GetTickCount64();
+            if (start) {
+                ++r.generation;
+                r.length=0;
+                r.phase=Streaming;
+                d->owner=file;
+            } else if (args[0]==3) cancelLive(d);
+        }
+    }
+    ReleaseSRWLockExclusive(&d->lock);
+    if (timed && NT_SUCCESS(s)) {
+        QueryPerformanceCounter(&timing.completed);
+        CopyMemory(buffer,&timing,sizeof(timing));
+        n+=sizeof(Timing);
+    }
+    WdfRequestCompleteWithInformation(request,s,n);
+}
+
 // Versioned, fixed-size requests. No user pointers, external texture handles
 // or arbitrary output paths are accepted. Return only header and used bytes.
 void ioctl(WDFDEVICE device,WDFREQUEST request,size_t outSize,size_t inSize,ULONG op) {
-    if ((op!=Query && op!=Arm) || inSize!=0 || outSize!=sizeof(Reply)) {
+    if (op==Live || op==LiveWait) { liveIo(context(device),request,outSize,inSize,op==LiveWait); return; }
+    if ((op!=Query && op!=Modes && op!=Arm) || inSize!=0 || outSize!=sizeof(Reply)) {
         WdfRequestComplete(request,STATUS_INVALID_DEVICE_REQUEST);
         return;
     }
@@ -165,7 +296,7 @@ void ioctl(WDFDEVICE device,WDFREQUEST request,size_t outSize,size_t inSize,ULON
     AcquireSRWLockExclusive(&d->lock);
     Reply& r=d->reply;
     if (op==Arm) {
-        if (!d->arrived || !d->assigned || r.phase==Running || r.phase==Armed) s=STATUS_DEVICE_BUSY;
+        if (!d->arrived || !d->assigned || d->owner || r.phase==Running || r.phase==Armed) s=STATUS_DEVICE_BUSY;
         else { ++r.generation; r.phase=Armed; r.length=0; }
     }
     if (NT_SUCCESS(s)) {
@@ -177,37 +308,46 @@ void ioctl(WDFDEVICE device,WDFREQUEST request,size_t outSize,size_t inSize,ULON
     WdfRequestCompleteWithInformation(request,s,bytes);
 }
 
-DISPLAYCONFIG_VIDEO_SIGNAL_INFO signal(bool target) {
+DISPLAYCONFIG_VIDEO_SIGNAL_INFO signal(UINT index, bool target) {
+    UINT v[3]{};
+    sunrise_mode(index,v);
+    const auto width=v[0], height=v[1], hz=v[2];
     DISPLAYCONFIG_VIDEO_SIGNAL_INFO s{};
-    s.activeSize={1920,1080};
+    s.activeSize={width,height};
     s.totalSize=s.activeSize;
-    s.vSyncFreq={120,1};
-    s.hSyncFreq={1080*120,1};
-    s.pixelRate=1920ull*1080*120;
+    s.vSyncFreq={hz,1};
+    s.hSyncFreq={height*hz,1};
+    s.pixelRate=static_cast<UINT64>(width)*height*hz;
     s.AdditionalSignalInfo.videoStandard=255;
     s.AdditionalSignalInfo.vSyncFreqDivider=target?1:0;
     s.scanLineOrdering=DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
     return s;
 }
 NTSTATUS defaults(IDDCX_MONITOR,const IDARG_IN_GETDEFAULTDESCRIPTIONMODES* in,IDARG_OUT_GETDEFAULTDESCRIPTIONMODES* out) {
-    out->DefaultMonitorModeBufferOutputCount=1;
+    const UINT count=sunrise_mode(0,nullptr);
+    out->DefaultMonitorModeBufferOutputCount=count;
     out->PreferredMonitorModeIdx=0;
-    if (in->DefaultMonitorModeBufferInputCount) {
+    if (!in->DefaultMonitorModeBufferInputCount) return STATUS_SUCCESS;
+    if (in->DefaultMonitorModeBufferInputCount<count) return STATUS_BUFFER_TOO_SMALL;
+    for (UINT i=0; i<count; ++i) {
         IDDCX_MONITOR_MODE m{};
         m.Size=sizeof(m);
         m.Origin=IDDCX_MONITOR_MODE_ORIGIN_DRIVER;
-        m.MonitorVideoSignalInfo=signal(false);
-        in->pDefaultMonitorModes[0]=m;
+        m.MonitorVideoSignalInfo=signal(i,false);
+        in->pDefaultMonitorModes[i]=m;
     }
     return STATUS_SUCCESS;
 }
 NTSTATUS targets(IDDCX_MONITOR,const IDARG_IN_QUERYTARGETMODES* in,IDARG_OUT_QUERYTARGETMODES* out) {
-    out->TargetModeBufferOutputCount=1;
-    if (in->TargetModeBufferInputCount) {
+    const UINT count=sunrise_mode(0,nullptr);
+    out->TargetModeBufferOutputCount=count;
+    if (!in->TargetModeBufferInputCount) return STATUS_SUCCESS;
+    if (in->TargetModeBufferInputCount<count) return STATUS_BUFFER_TOO_SMALL;
+    for (UINT i=0; i<count; ++i) {
         IDDCX_TARGET_MODE m{};
         m.Size=sizeof(m);
-        m.TargetVideoSignalInfo.targetVideoSignalInfo=signal(true);
-        in->pTargetModes[0]=m;
+        m.TargetVideoSignalInfo.targetVideoSignalInfo=signal(i,true);
+        in->pTargetModes[i]=m;
     }
     return STATUS_SUCCESS;
 }
@@ -249,6 +389,8 @@ NTSTATUS powerUp(WDFDEVICE device,WDF_POWER_DEVICE_STATE) {
     if (d->adapter) return STATUS_SUCCESS;
     IDDCX_ENDPOINT_VERSION version{};
     version.Size=sizeof(version);
+    // IddCx rejects an all-zero endpoint version before creating the adapter.
+    version.MajorVer=1;
     IDDCX_ADAPTER_CAPS caps{};
     caps.Size=sizeof(caps);
     caps.MaxMonitorsSupported=1;
@@ -256,8 +398,8 @@ NTSTATUS powerUp(WDFDEVICE device,WDF_POWER_DEVICE_STATE) {
     endpoint.Size=sizeof(endpoint);
     endpoint.GammaSupport=IDDCX_FEATURE_IMPLEMENTATION_NONE;
     endpoint.TransmissionType=IDDCX_TRANSMISSION_TYPE_WIRED_OTHER;
-    endpoint.pEndPointFriendlyName=L"Sunrise Bench";
-    endpoint.pEndPointModelName=L"1080p120";
+    endpoint.pEndPointFriendlyName=L"Sunrise Virtual Display";
+    endpoint.pEndPointModelName=L"Sunrise VDD";
     endpoint.pEndPointManufacturerName=L"Sunrise";
     endpoint.pHardwareVersion=&version;
     endpoint.pFirmwareVersion=&version;
@@ -276,6 +418,9 @@ NTSTATUS powerUp(WDFDEVICE device,WDF_POWER_DEVICE_STATE) {
     return s;
 }
 NTSTATUS add(WDFDRIVER,PWDFDEVICE_INIT init) {
+    WDF_FILEOBJECT_CONFIG files;
+    WDF_FILEOBJECT_CONFIG_INIT(&files,WDF_NO_EVENT_CALLBACK,WDF_NO_EVENT_CALLBACK,fileCleanup);
+    WdfDeviceInitSetFileObjectConfig(init,&files,WDF_NO_OBJECT_ATTRIBUTES);
     WDF_PNPPOWER_EVENT_CALLBACKS power;
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&power);
     power.EvtDeviceD0Entry=powerUp;

@@ -3,6 +3,27 @@ mod samples;
 use samples::*;
 
 #[test]
+fn both_echoes_keep_the_original_dispatch_and_ignore_other_markers() {
+    let mut echo = Echo {
+        id: 7,
+        start: 103.25,
+        ..Default::default()
+    };
+    echo.record(6, 105., None);
+    echo.record(7, 102., Some(false));
+    echo.record(7, 2400., None);
+    assert!(echo.ws.is_none() && echo.rtc.is_none());
+    echo.record(7, 123.25, None);
+    echo.record(7, 136.25, Some(true));
+    echo.record(7, 140., Some(false));
+    echo.record(7, 150., None);
+    assert_eq!(
+        (echo.ws, echo.rtc, echo.rtc_first),
+        (Some(33.), Some(20.), true)
+    );
+}
+
+#[test]
 fn composition_uses_one_frame_without_double_counting_decode() {
     let frame = Paint {
         at: 135.0,
@@ -72,9 +93,24 @@ fn counters_have_separate_denominators_and_reset_on_track_change() {
 }
 
 #[test]
+fn passive_probe_visits_every_phase_without_drifting() {
+    let mut phase = ProbePhase::default();
+    let mut cycle = || (0..25).map(|_| phase.next_delay_ms()).collect::<Vec<_>>();
+    let delays = cycle();
+    assert_eq!(delays, cycle());
+    assert!(delays.iter().all(|d| (4..=28).contains(d)));
+    // At 120 Hz one millisecond is 3/25 of a frame.
+    let mut phases = delays.iter().map(|d| (d * 3) % 25).collect::<Vec<_>>();
+    phases.sort_unstable();
+    assert_eq!(phases, (0..25).collect::<Vec<_>>());
+}
+
+#[test]
 fn two_directions_of_reordering_and_expiry() {
     let mut p = Probes::default();
+    assert!(!p.pending());
     assert!(p.start(1, 100.));
+    assert!(p.pending());
     p.present(
         u32::MAX.into(),
         Paint {
@@ -82,7 +118,10 @@ fn two_directions_of_reordering_and_expiry() {
             ..Default::default()
         },
     );
+    assert!(p.pending());
     p.reply(1, u32::MAX.into(), None);
+    assert!(!p.pending());
+    assert_eq!(p.recent(200.).unwrap().wait_and_rest(), None);
     assert_eq!(p.recent(200.).map(|t| t.total), Some(27.));
     assert!(p.start(2, 600.));
     p.reply(1, 99, None);
@@ -94,6 +133,7 @@ fn two_directions_of_reordering_and_expiry() {
         },
     );
     p.reply(2, 0, None);
+    assert!(p.pending());
     p.present(
         0,
         Paint {
@@ -101,6 +141,7 @@ fn two_directions_of_reordering_and_expiry() {
             ..Default::default()
         },
     );
+    assert!(!p.pending());
     assert_eq!(p.recent(900.).map(|t| t.total), Some(75.));
     assert_eq!(p.recent(3900.).map(|t| t.total), None);
     assert!(p.start(3, 4000.));
@@ -153,6 +194,12 @@ fn same_picture_duration_splits_preserve_missing_browser_metadata() {
         );
         let t = p.recent(1025.).unwrap();
         assert_eq!(t.total, 20.);
+        assert_eq!(t.wait_and_rest(), Some((3., 17.)));
+        for invalid in [-1., 18., f64::NAN] {
+            let mut bad = t;
+            bad.host = Some([invalid, 2., 1.5, 0.5]);
+            assert_eq!(bad.wait_and_rest(), None);
+        }
         assert!(t.residual.is_none());
         assert!(t.render.is_none());
     }

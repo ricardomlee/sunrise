@@ -91,11 +91,11 @@ impl Session {
             api,
             _driver: driver,
         };
-        session.init(opt, mode)?;
+        session.configure(opt, mode, false)?;
         Ok(session)
     }
 
-    fn init(&self, opt: &Options, mode: Mode) -> Result<()> {
+    fn configure(&self, opt: &Options, mode: Mode, reconfigure: bool) -> Result<()> {
         let guid = match opt.preset {
             Preset::P1 => NV_ENC_PRESET_P1_GUID,
             Preset::P2 => NV_ENC_PRESET_P2_GUID,
@@ -111,7 +111,14 @@ impl Session {
         }
         call!(self, nvEncGetEncodePresetConfigEx, CODEC, guid, TUNING, p)?;
         let cfg = unsafe { &mut (*p).presetCfg };
-        cfg.gopLength = opt.fps;
+        // A one-frame CBR budget buys a much poorer full picture than a
+        // predicted update on a static desktop. Let WebRTC request refreshes
+        // explicitly instead of periodically discarding a sharp reference.
+        cfg.gopLength = if opt.web_sdr {
+            NVENC_INFINITE_GOPLENGTH
+        } else {
+            opt.fps
+        };
         cfg.frameIntervalP = 1;
         let rc = &mut cfg.rcParams;
         rc.rateControlMode = NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CBR;
@@ -125,7 +132,21 @@ impl Session {
         rc.multiPass = NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED;
         let h264 = unsafe { &mut cfg.encodeCodecConfig.h264Config };
         h264.set_repeatSPSPPS(1);
-        h264.idrPeriod = opt.fps;
+        h264.idrPeriod = cfg.gopLength;
+        if opt.web_sdr {
+            // BGRA from the SDR Web capture path encodes as limited-range
+            // BT.709. Describe the conversion in every SPS, including the
+            // one generated when the bitrate changes. No pixel conversion.
+            let vui = &mut h264.h264VUIParameters;
+            vui.videoSignalTypePresentFlag = 1;
+            vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT::NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+            vui.videoFullRangeFlag = 0;
+            vui.colourDescriptionPresentFlag = 1;
+            vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES::NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+            vui.transferCharacteristics =
+                NV_ENC_VUI_TRANSFER_CHARACTERISTIC::NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+            vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS::NV_ENC_VUI_MATRIX_COEFFS_BT709;
+        }
         let mut init = NV_ENC_INITIALIZE_PARAMS {
             version: NV_ENC_INITIALIZE_PARAMS_VER,
             encodeGUID: CODEC,
@@ -142,7 +163,22 @@ impl Session {
             tuningInfo: TUNING,
             ..Default::default()
         };
-        call!(self, nvEncInitializeEncoder, &mut init)
+        if reconfigure {
+            // Rebuild the same preset at a frame boundary. All pointers into
+            // the preset remain local to this synchronous driver call.
+            let mut update = NV_ENC_RECONFIGURE_PARAMS {
+                version: NV_ENC_RECONFIGURE_PARAMS_VER,
+                reInitEncodeParams: init,
+                ..Default::default()
+            };
+            if !opt.web_sdr {
+                update.set_resetEncoder(1);
+                update.set_forceIDR(1);
+            }
+            call!(self, nvEncReconfigureEncoder, &mut update)
+        } else {
+            call!(self, nvEncInitializeEncoder, &mut init)
+        }
     }
 }
 impl Drop for Session {
@@ -626,12 +662,23 @@ impl Drop for Encoder {
 /// conversion pass, frame reordering, or wait for a subsequent input.
 pub struct BgraEncoder {
     encoder: Encoder,
+    options: Options,
     clock: Clock,
     index: u32,
 }
 
 impl BgraEncoder {
     pub fn game(texture: &ID3D11Texture2D, fps: u32, bitrate: u32) -> Result<Self> {
+        Self::from_bgra(texture, fps, bitrate, false)
+    }
+
+    /// SDR desktop and synthetic Web fixtures. The driver and the offline
+    /// encoders retain their own stream contracts.
+    pub fn web_sdr(texture: &ID3D11Texture2D, fps: u32, bitrate: u32) -> Result<Self> {
+        Self::from_bgra(texture, fps, bitrate, true)
+    }
+
+    fn from_bgra(texture: &ID3D11Texture2D, fps: u32, bitrate: u32, web_sdr: bool) -> Result<Self> {
         ensure!(
             matches!(fps, 60 | 120) && (1_000_000..=100_000_000).contains(&bitrate),
             "unsupported game rate"
@@ -643,7 +690,14 @@ impl BgraEncoder {
             height: desc.Height,
             fps,
             bitrate,
-            preset: Preset::P2,
+            // Spend a little more of a 16.7 ms frame on spatial detail.
+            // Keep the 8.3 ms path, queue depth and bitrate limits unchanged.
+            preset: if web_sdr && fps == 60 {
+                Preset::P3
+            } else {
+                Preset::P2
+            },
+            web_sdr,
             ..Default::default()
         };
         Self::for_quality(texture, &opt)
@@ -672,9 +726,36 @@ impl BgraEncoder {
         slot.registered = slot.register(&encoder.session, texture, opt.width, opt.height)?;
         Ok(Self {
             encoder,
+            options: opt.clone(),
             clock: Clock::new()?,
             index: 0,
         })
+    }
+
+    /// Only call between completed pictures, on the encoder owner thread.
+    /// Web RTC callers explicitly request an IDR when repairing packet
+    /// loss. A budget change alone should not lose the reference image.
+    pub fn set_bitrate(&mut self, bitrate: u32) -> Result<()> {
+        ensure!(
+            (1_000_000..=100_000_000).contains(&bitrate),
+            "invalid game bitrate"
+        );
+        if bitrate == self.options.bitrate {
+            return Ok(());
+        }
+        let slot = &self.encoder.slots[0];
+        ensure!(
+            !slot.pending && slot.mapped.is_null() && !slot.locked,
+            "busy game slot"
+        );
+        let mut next = self.options.clone();
+        next.bitrate = bitrate;
+        self.encoder.session.configure(&next, Mode::Async, true)?;
+        self.options = next;
+        if !self.options.web_sdr {
+            self.request_idr();
+        }
+        Ok(())
     }
 
     pub fn request_idr(&mut self) {
@@ -707,5 +788,150 @@ impl BgraEncoder {
 
     pub(super) fn finish(&self) -> Result<()> {
         self.encoder.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+
+    #[test]
+    #[ignore = "requires D3D11 and NVENC"]
+    fn web_sdr_keeps_a_still_reference_until_refresh_requested() -> Result<()> {
+        let gpu = Gpu::new(false)?;
+        let surface = gpu.surface(1920, 1080)?;
+        let image = vec![0xff223344u32; 1920 * 1080];
+        unsafe {
+            gpu.context.UpdateSubresource(
+                &surface.texture,
+                0,
+                None,
+                image.as_ptr().cast(),
+                1920 * 4,
+                0,
+            );
+        }
+        for fps in [60, 120] {
+            let mut encoder = BgraEncoder::web_sdr(&surface.texture, fps, 12_000_000)?;
+            crate::bitstream::validate_picture(&encoder.encode()?, true)?;
+            for i in 1..=fps + 3 {
+                if i == fps + 1 {
+                    encoder.set_bitrate(16_000_000)?;
+                } else if i == fps + 2 {
+                    encoder.set_bitrate(10_000_000)?;
+                }
+                let unit = encoder.encode()?;
+                let picture = unit
+                    .windows(4)
+                    .find(|w| w[..3] == [0, 0, 1] && matches!(w[3] & 31, 1 | 5));
+                assert_eq!(picture.map(|w| w[3] & 31), Some(1), "{fps} fps, frame {i}");
+            }
+            encoder.set_bitrate(4_000_000)?;
+            encoder.request_idr();
+            crate::bitstream::validate_picture(&encoder.encode()?, true)?;
+            encoder.finish()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires D3D11, NVENC, ffprobe and ffmpeg"]
+    fn web_sdr_color_survives_reconfiguration() -> Result<()> {
+        let gpu = Gpu::new(false)?;
+        let surface = gpu.surface(1920, 1080)?;
+        let row = [
+            0xff000000u32,
+            0xffffffff,
+            0xffff0000,
+            0xff00ff00,
+            0xff0000ff,
+        ];
+        let pixels: Vec<_> = (0..1920 * 1080).map(|i| row[(i % 1920) / 384]).collect();
+        // One tightly packed BGRA8 row per scanline on the synthetic texture.
+        unsafe {
+            gpu.context.UpdateSubresource(
+                &surface.texture,
+                0,
+                None,
+                pixels.as_ptr().cast(),
+                1920 * 4,
+                0,
+            );
+        }
+        let mut encoder = BgraEncoder::web_sdr(&surface.texture, 60, 12_000_000)?;
+        for bps in [12_000_000, 5_000_000, 40_000_000] {
+            encoder.set_bitrate(bps)?;
+            encoder.request_idr();
+            let idr = encoder.encode()?;
+            let pipe = |exe: &str, args: &[&str]| -> Result<Vec<u8>> {
+                let mut child = Command::new(exe)
+                    .args(["-v", "error", "-f", "h264", "-i", "pipe:0"])
+                    .args(args)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()?;
+                child.stdin.take().unwrap().write_all(&idr)?;
+                let output = child.wait_with_output()?;
+                ensure!(output.status.success(), "{exe} failed");
+                Ok(output.stdout)
+            };
+            let fields = String::from_utf8(pipe(
+                "ffprobe",
+                &[
+                    "-show_entries",
+                    "stream=color_range,color_space,color_transfer,color_primaries,pix_fmt",
+                ],
+            )?)?;
+            for key in [
+                "color_range=tv",
+                "color_space=bt709",
+                "color_transfer=bt709",
+                "color_primaries=bt709",
+                "pix_fmt=yuv420p",
+            ] {
+                assert!(fields.lines().any(|f| f == key), "{bps} {fields}");
+            }
+            let raw = pipe(
+                "ffmpeg",
+                &[
+                    "-frames:v",
+                    "1",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ],
+            )?;
+            // Limited-range BT.709 Y', Cb, Cr at the centre of each bar.
+            let area = 1920 * 1080;
+            assert_eq!(raw.len(), area * 3 / 2);
+            for (i, expected) in [
+                [16, 128, 128],
+                [235, 128, 128],
+                [63, 102, 240],
+                [173, 42, 26],
+                [32, 240, 118],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let x = i * 384 + 192;
+                let uv = area + 270 * 960 + x / 2;
+                let actual = [raw[540 * 1920 + x], raw[uv], raw[uv + area / 4]];
+                assert!(
+                    actual
+                        .into_iter()
+                        .zip(expected)
+                        .all(|(v, w)| v.abs_diff(w) <= 3),
+                    "{bps} {i} {actual:?}"
+                );
+            }
+        }
+        encoder.finish()
     }
 }

@@ -14,3 +14,9 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ricardomlee/sunrise"
 rust-version = "1.85"
+
+# On MSVC the SDK crate's unused safe wrappers otherwise retain unresolved
+# import-library calls in debug builds. Sunrise loads the raw API at runtime.
+[profile.dev.package.nvidia-video-codec-sdk]
+opt-level = 3
+debug-assertions = false

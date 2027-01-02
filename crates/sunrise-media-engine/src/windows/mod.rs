@@ -5,9 +5,12 @@ mod display;
 mod dxgi;
 mod gpu;
 mod idd;
+mod live;
 mod nvenc;
 mod power;
 pub(crate) mod vdd_client;
+pub use live::{VddFrame, VddSource};
+pub use vdd_client::VddTarget;
 mod wgc;
 mod window;
 
@@ -41,6 +44,7 @@ pub(crate) fn quality(opt: &Options) -> Result<()> {
     let mut pixels = vec![0u8; (opt.width * opt.height * 4) as usize];
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
+    let mut times = Vec::with_capacity(opt.frames);
     for _ in 0..opt.frames {
         input
             .read_exact(&mut pixels)
@@ -57,10 +61,23 @@ pub(crate) fn quality(opt: &Options) -> Result<()> {
                 0,
             );
         }
-        output.write_all(&encoder.encode()?)?;
+        let start = std::time::Instant::now();
+        let packet = encoder.encode()?;
+        times.push(start.elapsed().as_micros());
+        output.write_all(&packet)?;
     }
     encoder.finish()?;
     output.flush()?;
+    if opt.web_sdr {
+        // Exclude the first IDR. Do not include the blocking pipe writes.
+        let sample = &mut times[1..];
+        sample.sort_unstable();
+        eprintln!(
+            "{}",
+            json!({"encode_us_p50":sample[sample.len()/2],
+            "encode_us_p95":sample[(sample.len()*95).div_ceil(100)-1]})
+        );
+    }
     Ok(())
 }
 use serde_json::json;

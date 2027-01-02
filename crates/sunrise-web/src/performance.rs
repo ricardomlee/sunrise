@@ -62,7 +62,7 @@ impl Window {
         if previous.since.is_none() || elapsed > Duration::from_secs(3) || previous.frames == 0 {
             return Some(format!("meter {route} {backend} - - - - - - -"));
         }
-        let native = matches!(backend, "wgc" | "dxgi" | "gpu");
+        let native = matches!(backend, "wgc" | "dxgi" | "gpu" | "vdd-control" | "iddcx");
         let n = previous.frames;
         let rate = |count: u64| format!("{:.1}", count as f64 / elapsed.as_secs_f64());
         Some(format!(
@@ -138,6 +138,16 @@ impl Probe {
 struct State {
     window: Window,
     probe: Option<(Instant, oneshot::Sender<Probe>)>,
+    early: Option<(u32, Instant, oneshot::Receiver<Probe>)>,
+    last_ws: Option<u32>,
+}
+
+impl State {
+    fn arm(&mut self, start: Instant) -> oneshot::Receiver<Probe> {
+        let (tx, rx) = oneshot::channel();
+        self.probe = Some((start, tx));
+        rx
+    }
 }
 
 #[derive(Default)]
@@ -184,10 +194,9 @@ impl Meter {
             .probe
             .as_ref()
             .is_some_and(|(start, _)| frame.sampled.is_some_and(|t| t >= *start))
+            && let Some((start, tx)) = state.probe.take()
         {
-            if let Some((start, tx)) = state.probe.take() {
-                let _ = tx.send(Probe::new(stamp, start, frame, ready, handoff));
-            }
+            let _ = tx.send(Probe::new(stamp, start, frame, ready, handoff));
         }
     }
 
@@ -197,14 +206,37 @@ impl Meter {
         state.window.report(Instant::now(), route)
     }
 
-    pub fn arm(&self) -> Option<oneshot::Receiver<Probe>> {
+    // Keep at most one early result, even if the frame beats the ordered
+    // WebSocket copy. Only that authenticated socket can collect the result.
+    pub fn early_marker(&self, id: u32) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if !self.active.load(Ordering::Relaxed)
+            || state.probe.is_some()
+            || state.early.is_some()
+            || state.last_ws.is_some_and(|prev| id != prev.wrapping_add(1))
+        {
+            return;
+        }
+        let now = Instant::now();
+        let rx = state.arm(now);
+        state.early = Some((id, now, rx));
+    }
+
+    pub fn arm(&self, id: u32) -> Option<(oneshot::Receiver<Probe>, bool)> {
         let mut state = self.state.lock().ok()?;
         if !self.active.load(Ordering::Relaxed) {
             return None;
         }
-        let (tx, rx) = oneshot::channel();
-        state.probe = Some((Instant::now(), tx));
-        Some(rx)
+        state.last_ws = Some(id);
+        if let Some((early, when, rx)) = state.early.take()
+            && early == id
+            && when.elapsed() < Duration::from_millis(2200)
+        {
+            return Some((rx, true));
+        }
+        Some((state.arm(Instant::now()), false))
     }
 }
 
@@ -215,10 +247,10 @@ mod tests {
     #[test]
     fn probe_waits_for_a_new_sample_and_is_scoped_to_one_stream() {
         let meter = Meter::default();
-        assert!(meter.arm().is_none());
+        assert!(meter.arm(1).is_none());
         meter.report("local").unwrap();
         let earlier = Instant::now() - Duration::from_secs(1);
-        let mut rx = meter.arm().unwrap();
+        let (mut rx, _) = meter.arm(1).unwrap();
         for sampled in [None, Some(earlier)] {
             meter.record(
                 FrameTiming {
@@ -237,9 +269,45 @@ mod tests {
         assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
         meter.record(fresh, Instant::now(), 30);
         assert_eq!(rx.try_recv().unwrap().message(1), "probe 1 30");
-        let mut stale = meter.arm().unwrap();
-        let _current = meter.arm().unwrap();
+        let (mut stale, _) = meter.arm(2).unwrap();
+        let _current = meter.arm(3).unwrap();
         assert_eq!(stale.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+    }
+
+    #[test]
+    fn first_copy_marks_one_fresh_frame_in_either_order() {
+        let meter = Meter::default();
+        meter.report("ipv6").unwrap();
+        let frame = |stamp| {
+            meter.record(
+                FrameTiming {
+                    sampled: Some(Instant::now()),
+                    ..Default::default()
+                },
+                Instant::now(),
+                stamp,
+            )
+        };
+        meter.early_marker(u32::MAX);
+        frame(17);
+        meter.early_marker(u32::MAX);
+        frame(18);
+        let (mut rx, early) = meter.arm(u32::MAX).unwrap();
+        assert!(early);
+        assert_eq!(rx.try_recv().unwrap().stamp, 17);
+        let (mut rx, early) = meter.arm(0).unwrap();
+        assert!(!early);
+        meter.early_marker(0);
+        frame(19);
+        assert_eq!(rx.try_recv().unwrap().stamp, 19);
+        meter.early_marker(u32::MAX);
+        assert!(meter.state.lock().unwrap().early.is_none());
+        meter.early_marker(1);
+        frame(20);
+        let (mut rx, early) = meter.arm(2).unwrap();
+        assert!(!early);
+        frame(21);
+        assert_eq!(rx.try_recv().unwrap().stamp, 21);
     }
 
     #[test]
@@ -267,11 +335,11 @@ mod tests {
     fn a_hidden_panel_stops_accumulating_and_cancels_pending_work() {
         let meter = Meter::default();
         meter.report("local").unwrap();
-        let mut rx = meter.arm().unwrap();
+        let (mut rx, _) = meter.arm(1).unwrap();
         meter.state.lock().unwrap().window.since = Some(Instant::now() - Duration::from_secs(4));
         meter.record(FrameTiming::default(), Instant::now(), 9);
         assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed));
-        assert!(meter.arm().is_none());
+        assert!(meter.arm(2).is_none());
         assert_eq!(meter.state.lock().unwrap().window.frames, 0);
     }
 

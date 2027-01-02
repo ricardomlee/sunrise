@@ -83,7 +83,7 @@ def match_rate(encode, baseline, initial, rate):
     return best
 
 
-def run(ffmpeg, bench, clip, vmaf=False, match=False):
+def run(ffmpeg, bench, clip, vmaf=False, match=False, web=False):
     frames, remainder = divmod(clip.stat().st_size, I420)
     if remainder or not 60 <= frames <= 120 or not clip.is_file():
         raise ValueError("expected 60 to 120 whole 1920x1080 I420 frames")
@@ -97,15 +97,21 @@ def run(ffmpeg, bench, clip, vmaf=False, match=False):
         reference = ["-f", "rawvideo", "-pixel_format", "yuv420p", "-video_size",
                      "1920x1080", "-framerate", str(fps), "-i", str(clip.resolve())]
         probes = []
+        timings = {}
 
         def encode(preset, kbps):
             # Explicit byte pipes also work in Windows PowerShell 5.1.
+            matrix = "bt709" if web else "bt601"
             with sp.Popen([*common, *reference, "-vf",
-                           "scale=in_range=tv:in_color_matrix=bt601:out_range=pc,format=bgra",
+                           f"scale=in_range=tv:in_color_matrix={matrix}:out_range=pc,format=bgra",
                            "-f", "rawvideo", "pipe:1"], stdout=sp.PIPE) as raw:
                 try:
-                    data = sp.run([bench, "quality", preset, str(fps), f"{kbps}k", str(frames)],
-                                  stdin=raw.stdout, stdout=sp.PIPE, check=True, timeout=60).stdout
+                    result = sp.run([bench, "quality-web" if web else "quality", preset,
+                                     str(fps), f"{kbps}k", str(frames)], stdin=raw.stdout,
+                                    stdout=sp.PIPE, stderr=sp.PIPE if web else None, check=True, timeout=60)
+                    data = result.stdout
+                    if web:
+                        timings[preset, kbps] = json.loads(result.stderr)
                 finally:
                     raw.stdout.close()
                 if raw.wait(timeout=10) or not data:
@@ -123,6 +129,7 @@ def run(ffmpeg, bench, clip, vmaf=False, match=False):
             row = dict(preset=preset, target_kbps=kbps, bytes=len(data),
                        mbps=round(len(data)*8*fps/frames/1e6, 5))
             row.update(score(common, reference, data, fps, frames, vmaf))
+            row.update(timings.get((preset, kbps), {}))
             rows.append(row)
         p2, p3 = sorted(rows, key=lambda r: r["preset"])
         delta = (p2["bytes"] / p3["bytes"] - 1) * 100
@@ -138,7 +145,8 @@ if __name__ == "__main__":
     parser.add_argument("--bench", type=Path,
                         default=Path("target/release/sunrise-media-engine.exe"))
     parser.add_argument("--vmaf", action="store_true")
+    parser.add_argument("--web", action="store_true", help="Use the Web SDR encoder and a BT.709 source")
     parser.add_argument("--match", action="store_true",
                         help="Tune P3 to the actual P2 byte count in up to five extra encodes")
     args = parser.parse_args()
-    run(args.ffmpeg, args.bench, args.clip, args.vmaf, args.match)
+    run(args.ffmpeg, args.bench, args.clip, args.vmaf, args.match, args.web)

@@ -9,6 +9,7 @@ mod cadence;
 #[cfg(any(windows, test))]
 mod desktop;
 mod metrics;
+pub mod modes;
 #[cfg(any(windows, test))]
 mod pipeline;
 #[cfg(any(windows, test))]
@@ -18,13 +19,17 @@ mod trials;
 #[cfg(any(windows, test))]
 mod vdd_protocol;
 #[cfg(any(windows, test))]
+mod vdd_stream;
+#[cfg(any(windows, test))]
 mod verify;
 #[cfg(windows)]
 mod windows;
 #[doc(hidden)]
 pub use metrics::CountingAllocator;
 #[cfg(windows)]
-pub use windows::{BgraEncoder, CaptureClock, GpuReplay, ReplayWindow};
+pub use windows::{
+    BgraEncoder, CaptureClock, GpuReplay, ReplayWindow, VddFrame, VddSource, VddTarget,
+};
 
 const USAGE: &str = "\
 sunrise-media-engine [--source gpu|window|monitor|dxgi|compare] [--mode serial|pooled|async|all]
@@ -35,8 +40,10 @@ sunrise-media-engine texture120|swapchain120|shared120|copy120 [--verify-ffmpeg 
 sunrise-media-engine pipeline 1080p120|1440p165|1440p240|4k120|4k144 serial|async1|async2
     [--preset p1|p2|p3] [--input bgra|nv12] [--gpu-load compute] [--sample-gpu] [--verify-ffmpeg PATH]
 sunrise-media-engine quality p2|p3 60|120 MBPS|KBPSk FRAMES  (raw BGRA 1080p stdin -> Annex B stdout)
+sunrise-media-engine quality-web p2|p3 60|120 MBPS|KBPSk FRAMES  (Web SDR settings, timing on stderr)
 sunrise-media-engine pipeline120 serial|async1|async2 [--verify-ffmpeg PATH]
 sunrise-media-engine iddcx120  (requires an active Sunrise VDD test device)
+sunrise-media-engine vdd-status  (read-only, no pattern or capture)
 sunrise-media-engine --replay FILE.h264 [--frames 600] [--warmup 60]
 
 gpu renders into encoder surfaces as fast as possible. window captures only
@@ -107,6 +114,8 @@ struct Options {
     bitrate: u32,
     preset: Preset,
     input: Input,
+    #[cfg(windows)]
+    web_sdr: bool,
     warmup: usize,
     frames: usize,
     depth: usize,
@@ -129,6 +138,8 @@ impl Default for Options {
             bitrate: 24_000_000,
             preset: Preset::default(),
             input: Input::default(),
+            #[cfg(windows)]
+            web_sdr: false,
             warmup: 60,
             frames: 600,
             depth: 2,
@@ -391,12 +402,38 @@ pub fn run_cli() -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
-    if matches!(args.peek().map(String::as_str), Some("quality")) {
-        let _opt = quality_args(args.skip(1))?;
+    if matches!(
+        args.peek().map(String::as_str),
+        Some("quality" | "quality-web")
+    ) {
+        let web_sdr = args.next().as_deref() == Some("quality-web");
+        let _opt = Options {
+            web_sdr,
+            ..quality_args(args)?
+        };
         #[cfg(windows)]
         return windows::quality(&_opt);
         #[cfg(not(windows))]
         bail!("quality requires Windows and NVENC");
+    }
+    if matches!(args.peek().map(String::as_str), Some("vdd-status")) {
+        args.next();
+        ensure!(args.next().is_none(), "vdd-status has no options");
+        #[cfg(windows)]
+        {
+            let output = VddSource::checked_target()?;
+            let m = output.mode();
+            println!(
+                "Sunrise VDD ready, {}x{} {} Hz, dedicated={}",
+                m.size.0,
+                m.size.1,
+                m.hz,
+                output.is_only_output()
+            );
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        bail!("vdd-status requires Windows");
     }
     if matches!(args.peek().map(String::as_str), Some("iddcx120")) {
         args.next();

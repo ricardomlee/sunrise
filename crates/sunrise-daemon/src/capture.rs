@@ -605,6 +605,8 @@ mod windows_capture_impl {
                 ));
             };
             self.reused_frame_count = self.reused_frame_count.saturating_add(1);
+            // Shared with the Rust 1.85 daemon, before integer is_multiple_of.
+            #[allow(clippy::manual_is_multiple_of)]
             if self.reused_frame_count == 1 || self.reused_frame_count % 300 == 0 {
                 tracing::debug!(
                     monitor_index = self.monitor_index,

@@ -1,364 +1,97 @@
-# ![Sunrise](docs/assets/sunrise-banner.png)
+![Sunrise](docs/assets/sunrise-banner.png)
 
-sunrise is a clean-room Rust foundation for a minimal Sunshine-compatible / NVIDIA GameStream-compatible host that Moonlight clients can probe.
+# Sunrise · 浏览器游戏串流
 
-This is intentionally not a full Sunshine replacement. The current milestone only exposes enough HTTP and HTTPS surface area for early Moonlight discovery experiments.
+[English](README.en.md) · [部署指南](docs/web.md) · [原生虚拟显示器](docs/native-vdd.md) · [延迟测试](docs/web.md#local-web-latency-test)
 
-## Browser preview
+Sunrise 让你在浏览器里打开自己的 Windows 桌面，启动游戏，用键鼠、手柄或触屏操作，听到主机的声音。主机运行 Rust 服务，客户端用 Chrome 或 Edge 打开链接即可。
 
-[Sunrise Web](docs/web.md) provides a Windows desktop host and Rust/WASM browser viewer.
-It starts in view-only mode. The host can separately allow playback of system audio
-and remote keyboard, mouse and touch control.
-[Game mode](docs/web.md#game-mode) targets 60 or 120 fps with native NVENC
-P2 and a persistent BGRA input. It offers optional mouse lock for first-person
-games. The [local Web benchmark](docs/web.md#local-web-latency-test) compares
-WebRTC and WebCodecs with the same reference frames.
-On a signed-in local Windows console, Sunrise can
-[create a Parsec display on demand](docs/web.md#on-demand-parsec-virtual-display)
-or [capture an existing virtual display](docs/web.md#viewing-an-existing-parsec-virtual-display).
+Sunrise 自研了 Windows 虚拟显示驱动、采集和编码管线、串流服务与 Rust/WebAssembly 播放器。浏览器串流独立运行，无需 RDP、Moonlight 或 Sunshine。
 
-## Media engine benchmark
+## Windows 桌面预发布包
 
-[Measure GPU capture and H.264 encoding](docs/media-engine.md) in isolation on Windows.
-The benchmark runs without a browser, a GameStream client or a listening socket.
-The [native VDD experiment](docs/native-vdd.md) covers the 1080p120 off-screen
-control and an unsigned Windows indirect display driver build.
+[Code signing policy](docs/code-signing.md) · [未签名预览版](docs/unsigned-preview.md) · [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)
 
-## Agent Quickstart
+Sunrise 正在准备申请免费开源签名。未签名预览包可配合已安装的兼容 VDD 使用，无法直接为新电脑安装虚拟屏。开发者可在 x64 VS Developer PowerShell 中运行 `.\scripts\package-web.ps1 -UnsignedPreview -RestoreWdk` 生成独立预览包。该命令只构建并校验，不安装设备。
 
-If you are an automated coding agent, start with [`AGENTS.md`](AGENTS.md) and [`docs/agent-runbook.md`](docs/agent-runbook.md).
+[0.1.0 桌面包](docs/windows-package.md) 同时包含浏览器播放器、主机、Sunrise VDD 和本机安装工具。用普通权限检查解压包，首次安装或升级驱动时再单独确认。标为 local-test 的版本只供已信任对应测试签名的开发机验证。启动时指定域名和本机公网 IPv6，域名证书另行配置。
 
-The fastest repeatable check is:
+从源码打包时，先准备[同一版本的签名驱动](docs/native-vdd.md#build-the-unsigned-lab-driver)，再用普通权限的 PowerShell 7.4+ 运行 `.\scripts\package-web.ps1 -VddPackage $signedDriverDir`。ZIP 和 SHA-256 校验文件保存在 `target\packages`。桌面版只开放串流和本机管理命令。下节的开发版支持回环测试、跑分和实验模式。
+
+## 从本机开始
+
+准备一台已登录并解锁的 Windows x64 主机，使用支持 NVENC 的 NVIDIA 显卡。安装稳定版 Rust 和 Visual Studio C++ 生成工具后，在仓库根目录用 PowerShell 运行以下命令。
 
 ```powershell
-.\scripts\agent-check.ps1
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.121 --locked
+.\scripts\build-web.ps1
+.\target\release\sunrise-web.exe
 ```
 
-When Moonlight is installed and a real stream check is needed:
+在本机浏览器打开终端打印的完整链接。这个配置采集现有桌面，只监听本机回环地址，默认静音、仅查看。首次验证无需安装虚拟显示驱动。按 Ctrl+C 停止服务，当前链接随之失效。
 
-```powershell
-.\scripts\agent-check.ps1 -MoonlightSmoke
-```
+| 想做什么 | 从哪里开始 |
+| --- | --- |
+| 在另一台设备上启动和操作游戏 | [公网 IPv6 直连桌面](docs/web.md#direct-ipv6-desktop-on-windows) · 指定一个 IPv6 地址，使用 TCP 和 UDP 48443 |
+| 使用独立的虚拟游戏桌面 | [Sunrise VDD](docs/native-vdd.md#stream-the-sunrise-display) · 已签名的驱动、本机控制台、60 或 120 fps 游戏档 |
+| 排查操作延迟、画面停顿或掉帧 | [性能面板](docs/web.md#finding-the-source-of-lag) · [采集和编码测试](docs/media-engine.md) · [断流恢复](docs/web.md#recovering-during-playback) |
 
-## Build
+**公网桌面会共享整个已解锁的 Windows 会话。** 该模式要求 Sunrise 虚拟屏是唯一活动显示器。普通权限进程提供网页服务，单独的采集进程访问驱动。
 
-```powershell
-cargo build
-```
+日常直接从浏览器登录 Sunrise。若临时用了 RDP，请在远程桌面仍连接时运行[切回 Sunrise VDD](scripts/return-to-vdd.ps1)。直接关闭 RDP 窗口可能使 Windows 会话留在断开状态，虚拟屏在线也无法采集。[切换步骤](docs/web.md#returning-from-rdp)
 
-## Run
+推荐使用[域名、自动续期和通行密钥](docs/web.md#https-domain-and-passkeys)。主机本地生成一次性配对码，10 分钟内在新设备上选择 **配对新设备**。以后用系统指纹、人脸或 PIN 登录。已配对的密钥在重启后仍有效。在 **设置 → 管理 → 可信设备** 中验证并撤销指定密钥，会同时断开使用它的连接。管理员输入需要单独授权。
 
-```powershell
-cargo run -p sunrise-daemon
-```
+直接用裸 IPv6 地址启动时，每次启动都会生成新的自签名证书和连接码。请先核对完整指纹。域名模式只接受通行密钥登录，证书校验失败时请停止连接。
 
-On first run, sunrise creates `sunrise.toml` in the current directory. To use another path:
+## 画面怎么传
 
-```powershell
-cargo run -p sunrise-daemon -- --config path\to\sunrise.toml
-```
+公网桌面默认自动匹配客户端屏幕，以 60 fps 串流。**设置** 里可以分别指定虚拟屏分辨率、刷新率、串流帧率和采集方式。选择 **应用并重连** 后，主机会临时切换唯一的 Sunrise 虚拟屏，支持 2560 × 1440、3840 × 2160 及 16:10 等原生模式。**信息** 显示实际模式和解码尺寸。断流约 10 秒后，如会话与显示器仍匹配，主机恢复连接前的模式。
 
-The daemon listens on:
+**串流设置 → 串流偏好** 默认 **均衡**，网络波动后会暂缓提速。共享 Wi-Fi 或频繁卡顿时选 **稳定优先**，给带宽多留余量。网络稳定、想更快恢复画面细节时选 **画质优先**。播放中可以随时切换，浏览器会记住选择，无需重连。
 
-- HTTP: `0.0.0.0:47989`
-- HTTPS: `0.0.0.0:47984`
-- RTSP: `0.0.0.0:48010`
+三档都按网络状况调节码率，保留所选的分辨率和目标帧率。**视频上限** 默认自动，也可以单独调低。打开串流设置，切到 **信息** 查看调节原因、实际接收码率、丢包率、缓冲和解码耗时。音频、重传和协议开销会额外占用带宽。
 
-If Windows reports `os error 10048` on one of the GameStream ports but `netstat` and
-`Get-NetTCPConnection` do not show an owner, bind sunrise to the LAN address that
-Moonlight will connect to:
+屏幕采集用 Windows Graphics Capture 获取虚拟屏的原生画面。直出优先走 IddCx，连续取不到画面时可切到同一块虚拟屏的 Windows 采集。两条路径都由 NVENC 编成 H.264。静止时桌面只偶尔重复一帧，实际帧率随游戏、网络和客户端显示能力变化。
 
-```powershell
-$env:SUNRISE_BIND_IP = "192.168.2.123"
-cargo run -p sunrise-daemon --features native-nvenc
-```
+视频只走 **WebRTC（UDP）**。如果网页能打开却一直没有首帧，先检查媒体端口的 UDP 连通性。原生视频和 Canvas 自绘共用同一条 WebRTC 视频轨。输入、声音和性能数据通过独立的 WebSocket 传输。
 
-This keeps the standard Moonlight ports while avoiding wildcard `0.0.0.0` bind
-conflicts from hidden reservations or stale listeners.
+开启自动恢复时，已有画面的连接中断后，播放器会按原画质最多尝试重连两次。恢复后需重新启用控制。[播放与断流恢复](docs/web.md#recovering-during-playback)
 
-## Test Locally
+## 开始操作
 
-Open:
+在主机授权相应功能后，连接到 IPv6 桌面并选择 **启用控制**。用通行密钥登录后，12 小时内刷新同一标签页会自动接回正在播放的画面。主动断开后再刷新只恢复登录。新标签页或主机服务重启后需要重新验证。
 
-```text
-http://127.0.0.1:47989/serverinfo
-```
+- **键鼠**　玩第一人称游戏时可选择 **锁定鼠标**。默认按 Esc 或切走窗口会立即松开按键。60 秒内回到同一连接，点画面即可继续，第一下点击不会传到主机。按 Shift+Esc 或点释放按钮结束控制。
+- **快捷键**　在 **输入** 面板向主机发送 Esc、Win 或 Alt+Tab。需要转发实体快捷键时，先点 **全屏**，再选 **启用控制 → 输入 → 捕获快捷键**。浏览器授权后 Esc 发给主机，Shift+Esc 释放控制。
+- **手柄**　将手柄连接到浏览器所在设备，按 A 后在 **输入** 面板查看识别状态。支持一个浏览器标准映射手柄，也可选 **切到触屏**。主机通过已安装的 ViGEmBus 提供虚拟 Xbox 360 手柄。
+- **声音**　选择 **开启声音** 收听 Windows 默认播放设备的声音，包括其他应用和通知。Sunrise 不采集麦克风。
+- **画质**　在 **信息** 查看显示比例、编码目标和实际视频码率。如果大屏放大后文字发糊，在 **设置** 中选 **原始像素 · 避免放大** 即可居中显示，无需重连。小屏仍会等比缩小。
 
-You should see XML with host identity and GameStream-like fields.
+普通控制遇到任务管理器等管理员窗口时，会退回仅查看。若出现 **切回上一窗口**，可以尝试返回刚才的普通窗口，确认画面后再点 **启用控制**。
 
-The HTTPS `/applist` endpoint uses a self-signed certificate, so command-line clients need certificate validation disabled:
+**通知区右键**　NVIDIA 的托盘菜单可能独占鼠标，连管理员控制也无法收起。远程桌面会拦截对 NVIDIA 图标的右键和触屏长按，无法及时识别的通知图标也会提示并跳过这次操作。当前控制保持有效。若受保护的菜单已打开，请在主机键盘按 Esc，再点 **启用控制**。
 
-```powershell
-curl.exe -k https://127.0.0.1:47984/applist
-```
+要操作管理员窗口，主机需另外启动[本机管理员输入进程](docs/web.md#optional-administrator-input)。使用通行密钥登录的主机可以运行 [设置口令工具](scripts/set-admin-password.ps1)，为 Sunrise 单独设置口令。启动输入进程时指定口令文件，服务重启后仍可用同一口令。未指定文件时沿用本次进程的 32 位控制码。连接后打开 **设置 → 管理**，输入口令或控制码，按回车或点 **启用**。若授权失败，先看输入框下方的原因。显示倒计时时，等倒计时结束再试。
 
-It returns one fake app:
+**个人设备可以只输一次口令。** 首次输入 Sunrise 口令时勾选 **记住本浏览器的管理员授权**，点 **启用**。以后用同一浏览器和同一把通行密钥登录，点 **启用管理员控制** 即可。可以随时在 **设置 → 管理** 选择 **取消授权**。更换浏览器、清除站点数据、撤销配对或重设口令后需要重新授权。UAC 提示请在主机上确认。
 
-- ID: `1`
-- AppTitle: `Desktop`
-- IsHdrSupported: `0`
+切换全屏或关闭设置后，页面仍有焦点时自动恢复控制。普通和管理员控制都能暂停 60 秒。使用本机口令授权后，刷新同一标签页也可在这 60 秒内点画面继续，第一次点击只用于恢复。再次刷新不会延长暂停。超时、主动释放或断开后需要重新启用控制。
 
-## Automated Moonlight Smoke Test
+## 游戏库（计划中）
 
-On Windows with Moonlight installed:
+目前请先连接桌面，再打开游戏。后续计划增加独立的游戏库入口。登录后可以用鼠标、触屏或手柄选择主机上已添加的游戏，一键启动并进入串流。已有游戏在运行时可以继续游玩，退出后可以返回游戏库。桌面入口会保留。
 
-```powershell
-.\scripts\moonlight-smoke.ps1
-```
+## 代码与测试
 
-The script builds sunrise, starts the daemon with a test PIN, runs the real Moonlight CLI to pair with `127.0.0.1`, then runs `Moonlight.exe list 127.0.0.1 --csv --verbose` and checks that `Desktop` is returned. It also probes `/launch`, sends RTSP `OPTIONS`, `DESCRIBE`, `SETUP`, and `PLAY` requests using Moonlight-compatible close-after-response TCP transactions, sends UDP pings, and verifies that video/audio RTP packets are returned.
+| 模块 | 职责 |
+| --- | --- |
+| [sunrise-vdd](drivers/sunrise-vdd) | Windows IddCx 虚拟显示驱动 |
+| [sunrise-media-engine](crates/sunrise-media-engine) | GPU 纹理交接、NVENC 编码与性能测量 |
+| [sunrise-web](crates/sunrise-web) | 会话与访问控制、基于 str0m 的 WebRTC 发送、输入与音频 |
+| [sunrise-viewer](crates/sunrise-viewer) | Rust/WASM 播放器、浏览器输入、性能面板与重连 |
 
-To reset the smoke-only config and run a real Moonlight stream long enough to verify video decode:
+运行 `cargo test --workspace --locked` 检查工作区。用[浏览器测试](docs/web.md#repeatable-tests)验证 WebRTC 视频、输入和重连。
 
-```powershell
-.\scripts\moonlight-smoke.ps1 -ResetConfig -RunStream
-```
-
-The stream smoke waits for Moonlight's real RTSP handshake, audio/video stream startup, and video decoder initialization. It also fails if Moonlight reports audio decrypt errors.
-
-To capture and replay the encrypted ENet control channel after the stream smoke:
-
-```powershell
-.\scripts\moonlight-smoke.ps1 -ResetConfig -RunStream -ReplayControlDump
-```
-
-The replay step writes packets under `target\moonlight-smoke\control-dump`, decrypts them with the session RI key, and prints a summary such as `control replay: packets=92 decrypted=92 inputs=2 failures=0`. To make the smoke fail unless at least one supported keyboard or mouse input event was decoded:
-
-```powershell
-.\scripts\moonlight-smoke.ps1 -ResetConfig -RunStream -ReplayControlDump -RequireControlInput
-```
-
-You can also replay an existing dump directly:
-
-```powershell
-cargo run -p sunrise-daemon -- control-replay --dump-dir target\moonlight-smoke\control-dump --require-input
-```
-
-To capture and inspect the outgoing video RTP packets from the same real Moonlight stream:
-
-```powershell
-.\scripts\moonlight-smoke.ps1 -ResetConfig -RunStream -InspectVideoRtpDump
-```
-
-The inspect step writes packets under `target\moonlight-smoke\video-rtp-dump`, parses the RTP and NV video headers, and prints a summary such as `video RTP inspect: packets=239 frames=239 complete_frames=239 sequence_gaps=0 failures=0`. To make the smoke fail unless at least one complete video frame was sent:
-
-```powershell
-.\scripts\moonlight-smoke.ps1 -ResetConfig -RunStream -InspectVideoRtpDump -RequireVideoRtp
-```
-
-You can also inspect an existing video RTP dump directly:
-
-```powershell
-cargo run -p sunrise-daemon -- video-rtp-inspect --dump-dir target\moonlight-smoke\video-rtp-dump --require-complete-frame
-```
-
-For live QSV/NVENC runs, the smoke script can also inspect the encoded H.264 preflight file before Moonlight connects:
-
-```powershell
-.\scripts\moonlight-smoke.ps1 -ResetConfig -VideoSource qsv -CaptureBackend wgc -RunStream -InspectH264Preflight -RequireH264Idr -RequireH264ParameterSets
-```
-
-The H.264 inspect step checks Annex B frames, NAL unit types, IDR frames, and whether SPS/PPS are available by the first IDR frame. You can run it directly on any encoded output:
-
-```powershell
-cargo run -p sunrise-daemon -- h264-inspect --input target\capture-smoke\qsv.h264 --require-idr --require-parameter-sets
-```
-
-To run the same stream smoke with Windows WASAPI loopback audio instead of synthetic Opus silence:
-
-```powershell
-.\scripts\moonlight-smoke.ps1 -ResetConfig -RunStream -UseWasapiAudio
-```
-
-The smoke config uses a dedicated `sunrise-smoke` host name so Moonlight's local certificate cache does not collide with real hosts or previous experiments using the Windows computer name.
-
-The smoke test uses local `ffmpeg.exe` to generate `target\moonlight-smoke\testsrc.h264`. To use your own Annex B H.264 elementary stream when running the daemon manually:
-
-```powershell
-$env:SUNRISE_H264_PATH = "C:\path\to\sample.h264"
-cargo run -p sunrise-daemon
-```
-
-## Windows Capture Smoke Test
-
-The first native Windows capture path is available behind the `capture-windows` feature. It uses `windows-capture` with DXGI Desktop Duplication to grab one monitor frame and writes a 32-bit BGRA BMP:
-
-```powershell
-cargo run -p sunrise-daemon --features capture-windows -- capture-list
-```
-
-`capture-list` prints each active monitor, its Windows display device, adapter string, resolution, refresh rate, and whether a DXGI duplication session can be created. This is useful on headless machines with virtual displays such as Parsec VDD. When no monitor is specified, sunrise probes the primary monitor first and then the remaining active monitors until one accepts DXGI duplication.
-
-```powershell
-cargo run -p sunrise-daemon --features capture-windows -- capture-smoke --output target\capture-smoke\frame.bmp
-```
-
-If DXGI Desktop Duplication rejects a virtual or headless display with `Access denied`, try the Windows Graphics Capture smoke path against the same monitor:
-
-```powershell
-cargo run -p sunrise-daemon --features capture-windows -- wgc-smoke --monitor 17 --output target\capture-smoke\wgc-frame.bmp
-```
-
-This uses the Windows Graphics Capture API instead of DXGI output duplication and is the intended fallback candidate for Parsec VDD and other virtual displays.
-
-Live CPU-frame capture defaults to `SUNRISE_CAPTURE_BACKEND=auto`: sunrise tries DXGI Desktop Duplication first and falls back to Windows Graphics Capture if duplication is rejected. You can force a backend while testing:
-
-```powershell
-$env:SUNRISE_CAPTURE_BACKEND = "wgc"   # or "dxgi" / "auto"
-```
-
-The capture source can also run a short continuous loop and report the observed capture throughput:
-
-```powershell
-cargo run -p sunrise-daemon --features capture-windows -- capture-loop --frames 120
-```
-
-To validate the next boundary, capture frames can be encoded to an Annex B H.264 elementary stream with ffmpeg. The default encoder is `auto`, which tries `h264_nvenc` first and falls back to `libx264` if NVENC is unavailable:
-
-```powershell
-cargo run -p sunrise-daemon --features capture-windows -- encode-smoke --frames 120 --fps 30 --output target\capture-smoke\capture.h264
-```
-
-For Intel integrated graphics, `qsv-smoke` validates the capture-to-H.264 path through FFmpeg's `h264_qsv` encoder:
-
-```powershell
-cargo run -p sunrise-daemon --features capture-windows -- qsv-smoke --frames 120 --fps 30 --output target\capture-smoke\qsv.h264
-```
-
-This supports 8-bit BGRA/RGBA surfaces and converts HDR-style `Rgba16F` desktop frames to SDR BGRA for the current CPU-side frame boundary. The QSV smoke path converts BGRA to NV12 and uploads frames into a QSV hardware device before encoding. It must run in an interactive Windows desktop session. If the capture API returns `Access denied`, rerun from a normal/elevated terminal outside restricted sandboxes.
-
-For the native no-ffmpeg path, `native-nvenc-smoke` captures a DXGI D3D11 texture and registers a D3D11 texture directly with NVENC:
-
-```powershell
-cargo run -p sunrise-daemon --features native-nvenc -- native-nvenc-smoke --frames 120 --fps 30 --output target\capture-smoke\native-nvenc.h264
-```
-
-If the desktop is exposed as HDR/scRGB (`Rgba16F`) or 10-bit RGB, sunrise performs a GPU render pass into a BGRA8 D3D11 texture before NVENC registration. This keeps the native path on the GPU side; it does not pipe raw frames through ffmpeg or a CPU raw-video boundary. This command requires an NVIDIA driver that exposes `nvEncodeAPI64.dll`.
-
-DXGI Desktop Duplication only produces a new frame when the desktop changes. During the native NVENC smoke test, sunrise keeps a persistent GPU input texture and reuses the last captured frame when `AcquireNextFrame` times out, so a static desktop can still produce the requested number of encoded frames.
-
-To make RTSP/RTP use live capture and native NVENC instead of `SUNRISE_H264_PATH`, run the daemon with the native feature and opt in explicitly:
-
-```powershell
-$env:SUNRISE_VIDEO_SOURCE = "native-nvenc"
-cargo run -p sunrise-daemon --features native-nvenc
-```
-
-When the `native-nvenc` feature is compiled in, the daemon defaults to live capture unless `SUNRISE_VIDEO_SOURCE` is explicitly set to `annex-b`, `file`, or `h264`. This prevents a stale `SUNRISE_H264_PATH` from silently masking capture failures during live testing.
-
-Optional knobs:
-
-```powershell
-$env:SUNRISE_VIDEO_FPS = "30"
-$env:SUNRISE_CAPTURE_MONITOR = "1"
-$env:SUNRISE_CAPTURE_TIMEOUT_MS = "33"
-```
-
-For Intel QSV live testing, build with the capture feature and select QSV explicitly:
-
-```powershell
-$env:SUNRISE_VIDEO_SOURCE = "qsv"
-cargo run -p sunrise-daemon --features capture-windows
-```
-
-The current QSV live source is an FFmpeg-backed bridge: Rust captures frames, feeds `h264_qsv`, reads Annex B H.264 from stdout, and reuses the normal RTP packetizer. A later native oneVPL/D3D11 source should remove this subprocess boundary.
-
-## Windows Audio Smoke Test
-
-The first live audio path is available behind the `audio-windows` feature. It captures the default Windows render endpoint through WASAPI loopback, encodes 20 ms stereo frames with bundled libopus, then feeds the normal encrypted audio RTP packetizer during RTSP streaming:
-
-```powershell
-cargo run -p sunrise-daemon --features audio-windows -- audio-smoke --packets 50
-```
-
-For live Moonlight testing:
-
-```powershell
-$env:SUNRISE_AUDIO_SOURCE = "wasapi"
-cargo run -p sunrise-daemon --features audio-windows
-```
-
-The current WASAPI path expects the default render endpoint mix format to be 48 kHz stereo float32 or int16. If the device uses a different sample rate or channel layout, sunrise logs the reason and falls back to synthetic Opus silence in RTSP until resampling/remixing is added.
-
-If native D3D11 NVENC cannot use DXGI duplication on a virtual display, `SUNRISE_VIDEO_SOURCE=native-nvenc` will fall back to an FFmpeg `h264_nvenc` live source instead of falling back to a file source. To force the capture side through Windows Graphics Capture:
-
-```powershell
-$env:SUNRISE_VIDEO_SOURCE = "native-nvenc"
-$env:SUNRISE_CAPTURE_BACKEND = "wgc"
-cargo run -p sunrise-daemon --features native-nvenc
-```
-
-On headless systems, run `capture-list` first. If the Parsec VDD output is not the primary monitor, set `SUNRISE_CAPTURE_MONITOR` to that one-based monitor index. If the VDD is exposed through a non-NVIDIA adapter, DXGI capture may still work but zero-copy NVENC may need a later cross-adapter copy path.
-
-If your Moonlight install is in a different location:
-
-```powershell
-.\scripts\moonlight-smoke.ps1 -MoonlightPath "C:\Path\To\Moonlight.exe"
-```
-
-## Test With Moonlight
-
-1. Start sunrise:
-
-   ```powershell
-   cargo run -p sunrise-daemon
-   ```
-
-2. Find the Windows host IP address on your LAN.
-3. In Moonlight, manually add that IP address.
-4. Start pairing from Moonlight.
-5. When sunrise prints a terminal prompt, type the PIN shown by Moonlight and press Enter.
-6. Watch the sunrise logs for `/serverinfo`, `/pair`, and `/applist` requests.
-
-The current pairing implementation is intentionally early-stage. It performs the PIN-derived AES challenge exchange and persists paired client certificates. Client certificate signature verification is still TODO.
-
-## Launch And RTSP Skeleton
-
-sunrise now accepts HTTPS `/launch` for the fake `Desktop` app and returns a plain RTSP session URL. It also starts a TCP RTSP listener on port `48010` that can answer the first control-plane requests Moonlight sends when a stream starts:
-
-- `OPTIONS`
-- `DESCRIBE`
-- `SETUP`
-- `ANNOUNCE`
-- `PLAY`
-- `GET_PARAMETER`
-- `TEARDOWN`
-
-After `SETUP` and `PLAY`, sunrise binds the advertised UDP ports, waits for the client's UDP ping, then sends RTP packets. The RTSP layer now delegates media production to a small framework:
-
-- `AnnexBVideoSource` reads an Annex B H.264 elementary stream from `SUNRISE_H264_PATH`, groups NAL units into access units, and exposes encoded frames.
-- `VideoPacketizer` emits Moonlight-style video RTP packets with the RTP extension flag, little-endian NV video headers, stream packet indices, and frame packet metadata.
-- `OpusSilenceSource`, `WasapiLoopbackCapture`, `CapturedOpusSource`, and `AudioPacketizer` provide synthetic or live Opus audio.
-
-For file-backed smoke testing with a native build, select the file source explicitly:
-
-```powershell
-$env:SUNRISE_VIDEO_SOURCE = "annex-b"
-$env:SUNRISE_H264_PATH = "C:\path\to\sample.h264"
-```
-
-This keeps the file-backed H.264 source as an explicit test source while leaving a clean place for live Windows capture plus NVENC output. The RTSP control `SETUP` also starts a minimal ENet listener on UDP `47999` so Moonlight can establish the control stream transport.
-
-## Current Limitations
-
-- Client certificate signature verification is not implemented.
-- `/launch` is a session skeleton and does not start a real desktop capture pipeline.
-- RTP video is driven through the media framework. Native builds default to live D3D11 NVENC capture; file-backed H.264 is still available with `SUNRISE_VIDEO_SOURCE=annex-b`.
-- Running the file source without `SUNRISE_H264_PATH` uses a tiny fallback placeholder and may show a black screen.
-- Windows capture has a DXGI frame source plus smoke/loop tests.
-- H.264 encode smoke can produce Annex B output from captured frames through ffmpeg, including `h264_qsv` for Intel hardware validation.
-- RTSP video can explicitly use an FFmpeg-backed QSV live source with `SUNRISE_VIDEO_SOURCE=qsv`.
-- Native D3D11 NVENC can register captured textures directly with NVENC and uses a GPU BGRA conversion pass for HDR/10-bit desktop frames. It still needs more testing on NVIDIA headless and virtual-display hosts.
-- RTP audio is encrypted with the `/launch` RI key. The default source is still synthetic Opus silence unless `SUNRISE_AUDIO_SOURCE=wasapi` is selected with the `audio-windows` feature.
-- ENet control accepts connections, stores `/launch` `rikey`/`rikeyid`, decrypts input packets, and injects keyboard events, relative mouse movement, and five mouse buttons through Windows `SendInput`. Absolute mouse movement, scrolling, text, touch, pen, controllers, required control replies, and outbound control encryption are not implemented. Windows UIPI can reject injection into a process running at a higher integrity level.
-- Live video capture-to-RTSP exists through native NVENC or FFmpeg-backed hardware encoders, but it is still experimental on headless, virtual-display, and multi-adapter systems. Live audio capture currently requires a 48 kHz stereo default render endpoint and still needs resampling/remixing.
-- The XML is plausible and easy to tweak, but may need field/value adjustments after testing against real Moonlight versions.
-
-## Next Milestones
-
-1. Verify the `/launch` and RTSP skeleton against more Moonlight clients.
-2. Gate HTTPS APIs by paired client certificates.
-3. Validate the GameStream control nonce/key handling against more Moonlight versions, then add required control replies and outbound AES-GCM encryption.
-4. Harden live capture/NVENC across headless, virtual-display, and multi-adapter systems.
-5. Add WASAPI resampling/remixing and audio/video clock drift handling.
-6. Add absolute mouse movement, scrolling, text, touch, pen, and virtual gamepad input.
+仓库另保留了 [GameStream 兼容性实验](docs/gamestream.md)。其中的 `sunrise-daemon`、Moonlight 配对流程和 RTSP 端口仅用于该实验。

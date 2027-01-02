@@ -1,4 +1,4 @@
-; Unsigned lab device description. The build does not install a device.
+; Sunrise virtual display. Keep the original hardware ID for in-place upgrades.
 [Version]
 Signature="$Windows NT$"
 Class=Display
@@ -6,14 +6,14 @@ ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 ClassVer=2.0
 Provider=%Vendor%
 PnpLockdown=1
-DriverVer=01/01/2026,0.1.0.0
+DriverVer=01/01/2026,0.3.0.1
 CatalogFile=SunriseVdd.cat
 
 [Manufacturer]
 %Vendor%=Models,NTamd64.10.0...22621
 
 [Models.NTamd64.10.0...22621]
-%Device%=Bench,Root\SunriseVddBench
+%Device%=DisplayDevice,Root\SunriseVddBench
 
 [DestinationDirs]
 Files=13
@@ -27,25 +27,28 @@ SunriseVdd.dll=1
 [Files]
 SunriseVdd.dll
 
-[Bench.NT]
+[DisplayDevice.NT]
 Include=WUDFRD.inf
 Needs=WUDFRD.NT
 CopyFiles=Files
 
-[Bench.NT.HW]
+[DisplayDevice.NT.HW]
 Include=WUDFRD.inf
 Needs=WUDFRD.NT.HW
 AddReg=Indirect
 
 [Indirect]
+; Dedicated output. Live access carries the display image. Restrict the device
+; to SYSTEM and local administrators. No installer or policy changes here.
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 HKR,,"UpperFilters",0x00010000,"IndirectKmd"
 HKR,"WUDF","DeviceGroupId",0x00000000,"SunriseBenchHost"
 
-[Bench.NT.Services]
+[DisplayDevice.NT.Services]
 Include=WUDFRD.inf
 Needs=WUDFRD.NT.Services
 
-[Bench.NT.Wdf]
+[DisplayDevice.NT.Wdf]
 UmdfService=SunriseVdd,Worker
 UmdfServiceOrder=SunriseVdd
 UmdfKernelModeClientPolicy=AllowKernelModeClients
@@ -57,5 +60,5 @@ UmdfExtensions=IddCx0102
 
 [Strings]
 Vendor="Sunrise"
-Device="Sunrise 1080p120 Benchmark Display"
-Media="Sunrise Benchmark Driver"
+Device="Sunrise Virtual Display"
+Media="Sunrise Virtual Display Driver"

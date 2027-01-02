@@ -5,50 +5,16 @@ use super::{
     manager::{self, Display, Slot},
     platform,
 };
+use crate::session::ready;
 use anyhow::{Context, Result, ensure};
 use std::{
     sync::{Arc, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use windows::Win32::{
-    Foundation::HANDLE,
-    System::StationsAndDesktops::{
-        CloseDesktop, DESKTOP_READOBJECTS, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
-    },
-};
 
 pub type Client = manager::Client<Binding>;
 pub type Manager = manager::Manager<Binding>;
-
-pub fn ready() -> Result<()> {
-    platform::console_session()?;
-    let mut name = [0u16; 128];
-    // SAFETY: request only metadata for the input desktop. The name buffer
-    // has the declared size. Close the desktop on both success and failure.
-    unsafe {
-        let desktop = OpenInputDesktop(Default::default(), false, DESKTOP_READOBJECTS)
-            .context("no accessible interactive desktop")?;
-        let result = GetUserObjectInformationW(
-            HANDLE(desktop.0),
-            UOI_NAME,
-            Some(name.as_mut_ptr().cast()),
-            size_of_val(&name) as u32,
-            None,
-        );
-        CloseDesktop(desktop)?;
-        result?;
-    }
-    let end = name
-        .iter()
-        .position(|n| *n == 0)
-        .context("invalid desktop name")?;
-    ensure!(
-        String::from_utf16(&name[..end])?.eq_ignore_ascii_case("Default"),
-        "the local user desktop must be unlocked"
-    );
-    Ok(())
-}
 
 fn vacant() -> Result<bool> {
     Ok(device::monitor_count()? == 0 && !platform::has_active_parsec()?)

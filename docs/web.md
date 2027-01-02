@@ -1,41 +1,607 @@
-# Sunrise Web preview
+# Sunrise Web host and browser player
 
-The Web host runs independently of the GameStream daemon. It needs an
-interactive desktop in the intended Windows session. It never switches sessions,
-installs a driver, enables a firewall rule, or captures a microphone. The default is silent, view-only streaming.
+Sunrise serves its Rust/WebAssembly player from the Windows host. Run
+`sunrise-web` in the interactive session you want to share. It starts silent
+and view-only. It never switches sessions, installs a driver, enables a
+firewall rule or captures a microphone.
+
+[Local setup](#build-on-windows-x64) · [WebRTC playback](#webrtc-playback) · [Direct IPv6 desktop](#direct-ipv6-desktop-on-windows) · [Game mode](#game-mode) · [Performance](#finding-the-source-of-lag) · [Recovery](#recovering-during-playback)
 
 ## Build on Windows x64
 
-Use recent stable Rust (tested with 1.92.0) and Visual Studio C++ build tools.
-Run from the repo root so Cargo picks up the WebCodecs bindings in .cargo/config.toml.
+For a desktop preview with an existing signed driver package, run `.\scripts\package-web.ps1 -VddPackage $signedDriverDir` with the matching INF, DLL and signed catalog in an ordinary PowerShell 7.4+ session after installing the toolchain below. The [unsigned build](signpath.md) can be inspected without installing a driver. The [Windows guide](windows-package.md) is also the README inside the ZIP. Use the development build for the diagnostic commands in this document.
+
+Use recent stable Rust (tested with 1.95.0) and Visual Studio C++ build tools.
+Run from the repository root so Cargo picks up the browser bindings in `.cargo/config.toml`.
 
 ```powershell
 rustup target add wasm32-unknown-unknown
-cargo install wasm-bindgen-cli --version 0.2.105 --locked
+cargo install wasm-bindgen-cli --version 0.2.121 --locked
 .\scripts\build-web.ps1
 .\target\release\sunrise-web.exe
 ```
 
-The last command runs on loopback. For a laptop on the same tailnet, stop the
-local instance first, then run the following command on the host.
+The last command runs on loopback. On the host PC, open the full private
+URL printed in the terminal in Chrome or Edge. The fragment
+is a per-process bearer secret. Keep it private, including in screen recordings
+and terminal transcripts. Refreshing a tab needs the full link again. Ctrl+C stops
+the host and invalidates the link. Stop this local instance before switching
+to the [direct IPv6 desktop](#direct-ipv6-desktop-on-windows) or
+[optional Tailscale mode](#optional-tailscale-mode).
+
+The HTTP listener defaults to 127.0.0.1:18091. For a local IPv6 run, pass
+`--loopback-v6` to sunrise-web or scripts/web-latency.py. Signaling and
+the ICE-lite UDP candidate both use `::1`, including after a port conflict.
+The local origin contains brackets around the address. This option cannot
+be combined with `--tailscale`. It never binds a wildcard, LAN or public
+address. The synthetic packet backlog fixture still uses IPv4.
+For immediate game playback between loopback endpoints only, the WebRTC
+packetizer targets 1440 bytes to reduce UDP sends per picture. Routed
+connections retain the library default. No adapter MTU is changed.
+
+## WebRTC playback
+
+The browser posts an SDP offer to `/offer`. Sunrise uses str0m to send
+H.264 over WebRTC/UDP and adjusts the game bitrate using receiver feedback.
+If the page loads but the first picture never arrives, check the UDP path
+and the ICE status in the [performance panel](#finding-the-source-of-lag).
+The direct IPv6 desktop uses TCP 48443 for HTTPS and UDP 48443 for video.
+
+Where available, **Canvas 自绘** switches how the browser draws the same
+WebRTC track. You can compare it with native video without reconnecting.
+A separate WebSocket carries input, audio and telemetry. After a
+[reconnect](#recovering-during-playback), select **启用控制** again.
+
+## Host modes
+
+### Optional Tailscale mode
+
+For a laptop on the same tailnet, run this command on the host and open
+the full private URL on the laptop. Ctrl+C also stops the foreground
+Tailscale Serve child.
 
 ```powershell
 .\target\release\sunrise-web.exe --tailscale
 ```
 
-Open the full private URL printed on the host in Chrome or Edge. The fragment
-is a per-process bearer secret. Keep it private, including in screen recordings
-and terminal transcripts. Refreshing a tab needs the full link again. Ctrl+C stops
-the host, invalidates the link and closes its foreground Tailscale Serve child.
-
-The HTTP listener stays on 127.0.0.1:18091. Remote mode uses the Tailscale CLI
+This mode uses the Tailscale CLI
 under Program Files, requires a running tailnet with HTTPS enabled, and reserves
 a temporary Serve listener on 8444. It rejects existing 8444 handlers. Never reset
 the existing Serve configuration. WebRTC tries UDP 48124 on the selected IP. On an address-in-use error, the OS
 chooses a free UDP port on that same IP and the SDP answer advertises it.
-If ICE fails or the browser cannot render a first frame, the viewer switches to
-same-origin HTTP streaming and a native WebCodecs decoder. Neither path uses a relay
-configured by this app. Tailnet routing and access policy remain under Tailscale.
+The browser needs UDP access to that port. Sunrise configures no relay.
+Tailnet routing and access policy remain under Tailscale.
+
+### Direct IPv6 desktop on Windows
+
+This shares the **entire unlocked Windows console**, including visible
+notifications. Use one dedicated Sunrise VDD 0.3.0.1 with no other active
+display. Pair only devices you trust with desktop control. The listener has no trial timer and runs
+until stopped. It does not install a service or start at Windows login.
+
+The default **屏幕采集 · WGC** profile streams at 60 fps. Open **设置** to
+adjust **虚拟屏分辨率**, **虚拟屏刷新率**, **串流帧率** or **采集方式**. Click
+**应用并重连** to apply the pending settings. **信息** shows the estimated
+screen size, actual Windows mode and decoded picture. **管理** handles
+administrator input and trusted devices. The overlay has its own button.
+
+Auto matches the closest supported screen using CSS screen dimensions,
+device pixel ratio and a short median of browser animation intervals.
+The browser sends only the selected native mode and stream settings. Zoom
+and presentation throttling can change the estimate. Resizing a window
+will not interrupt playback. Manual choices override either estimate.
+The browser saves the settings after successful playback.
+
+The host checks the unlocked console, driver identity and sole display,
+then temporarily changes the Windows mode before opening an encoder.
+Unsupported changes keep the current mode when it can still be verified.
+A brief blink or window rearrangement is possible. After ten seconds idle,
+the worker attempts to restore the original mode if the session and output
+still match. Reconnecting during that interval avoids a second modeset.
+
+| Capture | Native mode examples | 60 fps ceiling | 120 fps ceiling |
+| --- | --- | ---: | ---: |
+| WGC | 1280 × 720, 1280 × 800 | 18 Mbps | 27 Mbps |
+| WGC | 1600 × 900, 1600 × 1000 | 28 Mbps | 42 Mbps |
+| WGC | 1920 × 1080, 1920 × 1200 | 40 Mbps | 60 Mbps |
+| WGC | 2560 × 1440, 2560 × 1600 | 56 Mbps | 84 Mbps |
+| WGC | 3840 × 2160, 3840 × 2400 | 72 Mbps | 90 Mbps |
+| IddCx preferred | All native sizes | 24 Mbps | 45 Mbps |
+
+Display rates are 60, 75, 90, 120, 144 and 165 Hz. The stream target is
+independent. A 60 Hz desktop provides up to 60 distinct pictures per second.
+If the display runs faster than the requested stream and the ratio is
+non-integral, the host samples the latest WGC texture at the requested rate
+even in the IddCx preferred profile. The profile's bitrate ceiling stays
+in effect. Matching rates and 120 Hz at 60 fps retain the direct path.
+WGC and direct 120 prefer Canvas where available. Direct 60 uses native video.
+
+Use **串流偏好** to change how the desktop stream reacts to network
+fluctuations. The browser remembers the choice. Switching during playback
+keeps the connection, input and playout settings intact.
+
+| Preference | Starting target | Behavior |
+| --- | ---: | --- |
+| 稳定优先 | 8 Mbps | Keeps more bandwidth free and steps up slowly. Switching to it brings a high target down to at most 12 Mbps initially. |
+| 均衡 (default) | 12 Mbps | Pauses rate increases when the link stays busy after a burst of loss. |
+| 画质优先 | 16 Mbps | Restores detail sooner. Repeated drops in bandwidth may cause more stalls. |
+
+All three respect a lower ceiling. Switching to a higher preference still
+requires clean feedback before increasing the target.
+Leave **视频上限** on **自动** for network adaptation up to the profile
+ceiling. For a shared connection, select a lower ceiling at any time.
+It applies to the current stream and is saved separately from pending size
+changes. Raising it allows gradual recovery. It never forces an immediate
+jump. The limit applies to the NVENC target. Individual pictures, audio,
+retransmissions and protocol overhead can take the actual link rate higher.
+
+During playback the browser sends
+four interval measurements when available over the authenticated companion
+connection, even with diagnostics closed. These cover video goodput, loss,
+mean jitter buffer time and the fraction of the interval spent assembling
+multi-packet frames. The host keeps the latest sample in memory for up to
+1.6 seconds of use. Decode time stays local. A busy control socket skips
+the feedback. RTCP feedback still works without browser measurements.
+
+The desktop sender checks feedback every 20 ms. It holds back increases near
+saturation and reduces the budget on sustained queue growth or loss, down
+to 2 Mbps. A burst of retransmission requests can override a recent small
+reduction. When a severe cut forces a keyframe, the sender clears the old
+retransmission cache and can request one more keyframe after 65 ms to
+recover from a lost first keyframe. Recovery needs new clean reports and
+encoder demand. A quiet
+desktop or a temporary lack of feedback cannot drive the target higher.
+The selected size and frame rate remain fixed. **码率调节** explains the
+current decision. Compare **接收 / 丢包率** and **接收缓冲 / 解码** with
+**编码目标** when diagnosing stalls.
+
+Screen fit preserves the reference picture during ordinary bitrate
+changes. It requests a full picture at startup, on decoder refresh and
+when recovering from severe loss. This avoids a periodic drop in detail
+when a still image previously had to fit into one frame's bitrate budget
+every second. If the desktop stops moving, the encoder can refine the
+last picture for up to 12 frame intervals. It stops early when the next
+update is smaller than 1 KiB, then sends heartbeats about every 250 ms.
+The native direct path retains the driver's existing keyframe cadence.
+
+Screen fit signals limited-range BT.709 in the H.264 stream, including
+after a rate change. The video uses 4:2:0 chroma sampling. Adjacent single
+pixel lines of different colors share color information even on a lossless
+network. Check **原始像素** at 1080p to separate scaling from color fringing.
+
+Open two PowerShell terminals in the repository root on the same local
+console. In the regular terminal, enter one global unicast IPv6 address
+assigned to this PC. This example enables input, a virtual Xbox 360
+controller and system playback. Omit `--gamepad` if ViGEmBus is absent.
+Omit all three optional flags for silent viewing.
+
+```powershell
+$ipv6 = Read-Host 'Host IPv6 address without brackets'
+.\target\release\sunrise-web.exe --ipv6-desktop $ipv6 --allow-input --gamepad --audio
+```
+
+Within 35 seconds, start the capture worker in the elevated terminal.
+Enter the Web PID printed in the first terminal. This worker only opens
+the local display device and the local channel to the Web process.
+
+```powershell
+$webPid = [int](Read-Host 'Web host PID')
+.\target\release\sunrise-web.exe --desktop-worker $webPid
+```
+
+For a [named desktop](#https-domain-and-passkeys), set `SUNRISE_DOMAIN`
+in the ordinary host process before launch and use its HTTPS hostname.
+Otherwise use native IPv6 to open `https://[IPv6-address]:48443/`. Compare the
+full SHA-256 fingerprint with the host's local output before submitting
+the 48-character code. The certificate and code are new on each start.
+The listener uses TCP 48443 for HTTPS and the companion WebSocket, with
+WebRTC on UDP 48443 pinned to the same address and HTTPS peer. It does
+not change firewall rules or the trust store. Close the host with Ctrl+C
+to disconnect and revoke the current code.
+
+- Select **启用控制** to operate the desktop. Touch starts with desktop
+  gestures. Select **切到触屏** for the dual-stick overlay or **切到外接**
+  to switch back. Connect the controller to the viewing device. Focus the
+  picture and press a controller button. **输入** shows whether the browser
+  exposes a standard mapping and which controller is active.
+  Games requiring an XInput device at startup should be launched after the
+  host starts. Other programs can also see the controller.
+- Use **锁定鼠标** for relative mouse movement. By default Esc, losing pointer
+  lock or switching away pauses input and immediately releases held keys,
+  buttons and gamepad state. Click the picture within 60 seconds on the
+  same connection to continue. The resume click stays local. Use Shift+Esc
+  while controlling or the release button to end control. A new connection
+  starts in view-only mode.
+- Fullscreen transitions and closing **串流设置** automatically resume input
+  if the page kept focus and the pause has not expired. Reacquire mouse
+  lock or keyboard capture separately if needed. The host checks the same
+  sole display on resume and before non-release input.
+- Compare **编码目标** with **视频码率** under **信息**. An idle desktop may use
+  much less than its budget. When **显示比例** exceeds 100%, try **原始像素 ·
+  避免放大** to center the picture at its native pixel size. Smaller screens
+  still fit the complete picture. Scaling and volume changes apply locally.
+  Switching the quality profile requires **应用并重连**.
+- Select **输入** to send Esc, Win, Alt+Tab and other common shortcuts.
+  To forward physical shortcuts in a supporting browser, select **全屏**,
+  **启用控制**, then **输入 → 捕获快捷键**. Once granted, Esc goes to the
+  host and Shift+Esc releases control. Browser or OS reservations may still
+  apply. Leaving fullscreen or losing focus releases the lock.
+- The Web process requires ordinary desktop permissions. For elevated apps
+  such as Task Manager, use [a separate input worker](#optional-administrator-input)
+  or [return to the previous app](#returning-from-an-elevated-window).
+  The elevated display worker handles capture only.
+- **开启声音** plays the entire default Windows output, including other
+  apps and notification sounds. The microphone is never captured.
+- The idle desktop can send only a few frames per second. Direct capture
+  requests a small repaint if the first picture takes more than 80 ms.
+  After a 650 ms empty poll the viewer can continue on the same connection
+  using Windows Graphics Capture of the same verified VDD. The viewer shows
+  **Sunrise 桌面 · WGC**. Motion retains the 60 or 120 fps target.
+
+### Returning from RDP
+
+An RDP disconnect can leave the signed-in desktop detached from the console.
+The HTTPS page can still load while capture is unavailable. The virtual
+display provides an output for the active console session.
+
+If you use RDP to maintain the PC, keep that window open and run
+[`scripts/return-to-vdd.ps1`](../scripts/return-to-vdd.ps1) in PowerShell 7
+from your own RDP desktop. Use `-CheckOnly` to inspect without switching.
+The script checks for the same user's desktop, the Sunrise listener on
+48443 and a dedicated Sunrise display. It asks Windows to transfer the
+current session to the console using [tscon](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/tscon).
+Confirm elevation if prompted. RDP disconnects and the signed-in desktop
+becomes visible on the virtual display. Reconnect using your browser.
+
+The tool runs only when launched locally. It does not install a background
+task, configure automatic sign-in or add an HTTP method for switching sessions.
+If Windows is locked, sign in locally to resume capture.
+
+### HTTPS domain and passkeys
+
+Point a dedicated DNS-only AAAA record at the exact global IPv6 address
+assigned to the PC. Keep TCP and UDP 48443 direct. Use a dedicated name
+you control. Other ports on this name can share its WebAuthn relying party.
+Sunrise accepts the exact HTTPS origin including the port and checks Host
+separately. Browser and host both need native IPv6 connectivity. Keep DNS
+and the listener in sync when the address changes.
+
+The Windows certificate scripts use PowerShell 7.4 or later and
+[Posh-ACME's Cloudflare plugin](https://poshac.me/docs/v4/Plugins/Cloudflare/).
+Use a dedicated Cloudflare token restricted to DNS editing in the target
+zone. Avoid global keys. The dialog accepts the token locally, checks the
+zone and asks the operator to review the current subscriber agreement.
+The Windows user running the renewal task must be the user who saved the
+token. Other programs running as that user can also access this material.
+Keep this profile private. For stronger separation use a separate certificate
+manager and publish only the PEM bundle.
+
+```powershell
+$domain = 'desk.example.com'  # replace with your hostname
+$certs = Join-Path $env:LOCALAPPDATA 'Sunrise\Certificates'
+New-Item -ItemType Directory -Force -Path $certs | Out-Null
+Save-PSResource Posh-ACME -Version 4.37.1 -Path $certs -Repository PSGallery
+.\scripts\configure-certificate.ps1 -Domain $domain
+.\scripts\renew-certificate.ps1 -Domain $domain -Staging
+.\scripts\renew-certificate.ps1 -Domain $domain
+.\scripts\schedule-certificate.ps1 -Domain $domain
+```
+
+Run these as separate steps and check each result. Staging never publishes
+a certificate. [DNS-01](https://letsencrypt.org/docs/challenge-types/#dns-01-challenge)
+uses temporary TXT records and requires no HTTP challenge listener.
+The limited interactive task runs daily at 10:15 local time and catches
+up after a missed start when the user signs in. Check its last result and
+next run with `Get-ScheduledTaskInfo -TaskName "Sunrise TLS - $domain"`.
+Renewal checks the private key, hostname, validity and chain before
+atomically replacing the file. A changed agreement requires local review.
+Rerun the scheduling script after updating the renewal script.
+
+The Web host reads `%LOCALAPPDATA%\Sunrise\<hostname>\tls.pem` containing
+the leaf, intermediates and matching unencrypted private key. Protect this
+file from other users. Startup requires a usable bundle. Every 15 seconds
+Sunrise checks for replacements. A malformed, expired, wrong-name or
+mismatched bundle leaves the current in-memory identity intact. Existing
+connections continue without restarting the encoder.
+
+```powershell
+$env:SUNRISE_DOMAIN = $domain
+$ipv6 = Read-Host 'Assigned native IPv6 address'
+.\target\release\sunrise-web.exe --ipv6-desktop $ipv6 --allow-input --audio
+```
+
+Start the separate worker as in [direct desktop setup](#direct-ipv6-desktop-on-windows).
+Only the Web host needs the environment variable. It will print the HTTPS
+address without a bearer. Do not bypass a certificate warning. Keep using
+the same hostname across renewals. For a new device, run in another
+ordinary terminal under the host account:
+
+```powershell
+$domain = 'desk.example.com'
+.\scripts\pair-device.ps1 -Domain $domain
+# The CLI can issue or cancel the one pending invitation and list devices.
+.\target\release\sunrise-web.exe --trusted-devices $domain
+# .\target\release\sunrise-web.exe --pair-device $domain
+# .\target\release\sunrise-web.exe --cancel-pairing $domain
+# .\target\release\sunrise-web.exe --revoke-device $domain <device-uuid>
+```
+
+1. Generate an invitation locally. Send it privately to the intended device.
+   It expires in ten minutes. Generating another one invalidates the previous one.
+   Every paired credential grants desktop access and device management.
+2. In a current browser with WebAuthn JSON support, open the HTTPS origin.
+   Select **配对新设备**, enter a display name and invitation, then confirm
+   **创建通行密钥**. Use a discoverable passkey with user verification.
+3. On later visits select **使用通行密钥登录**. A login lasts up to twelve
+   hours from the original verification. Reloading the same tab restores its
+   login and any active stream. Disconnect stops playback. **退出登录**
+   also revokes the login. New tabs and host restarts require a new sign-in.
+4. Under **设置 → 管理 → 可信设备**, select a credential and verify again to
+   revoke it. All copies of a synced passkey share one registration.
+   Revocation also ends its active stream on the next session check, normally
+   within one second. If you lose access, use the local CLI to revoke the
+   lost credential and issue a new invitation. Protect the host's
+   `devices.json` against unauthorized changes or rollback.
+
+Reload requires a matching history entry and a separate host-only, Secure,
+HttpOnly, SameSite=Strict cookie. The browser sends both to the same-origin
+login endpoint. The media bearer stays in page memory. The viewer stores
+no passwords in history or Web Storage. A reload cannot extend either
+deadline. Sign out on shared devices.
+
+For an isolated test run `python scripts/passkey-smoke.py target/release/sunrise-web.exe --reload`
+with Playwright, Chromium, OpenSSL and FFmpeg. The test uses a temporary
+profile, virtual CTAP2 authenticators, a reserved test name, IPv6 loopback
+and a synthetic clip. It does not need DNS credentials or a Windows display.
+
+### Optional administrator input
+
+This grants keyboard and mouse control over the unlocked desktop, including
+administrator apps. Treat it as administrative access to the PC. Keep the
+second credential private. Leave this option off for ordinary game streaming.
+
+On a **passkey desktop**, you can set a separate Sunrise password once.
+After building the native host, run this on the PC in 64-bit PowerShell 7.3
+or later. Confirm elevation locally and type the password twice.
+
+```powershell
+.\scripts\set-admin-password.ps1
+```
+
+Choose a unique, long password. The dialog accepts at least six characters
+after trimming outer whitespace for the length check, up to 96 UTF-8 bytes.
+Spaces are significant. This never changes the Windows account password.
+The dialog passes the password over stdin and saves only a salted Argon2id
+verifier under the administrator-only Sunrise folder in Program Files.
+Run it again to reset the password. The worker checks for a change on
+the next heartbeat, before resuming and on every new grant. Five incorrect
+passwords pause attempts for 30 seconds across viewer reconnects.
+
+1. Start the regular IPv6 desktop host as above, adding `--admin-input`
+   alongside `--allow-input`. Start the capture worker as usual.
+2. Wait for `Waiting for local input worker`. Within 35 seconds, use a
+   third terminal, elevated under the same Windows account on the local
+   console. Use the Web PID again and the same build.
+
+   ```powershell
+   $webPid = [int](Read-Host 'Web host PID')
+   # Use the password set above on a named passkey desktop.
+   $verifier = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Sunrise-DesktopInput\admin.phc'
+   .\target\release\sunrise-web.exe --desktop-input-worker $webPid --password-file $verifier
+   ```
+
+   Omit `--password-file $verifier` for a fresh 32-character hex code
+   printed by this worker. Bare IPv6 desktops require that code mode.
+   A missing or invalid password file stops password mode without a fallback.
+
+3. Sign in with a passkey on a named desktop, or verify the fingerprint
+   and use the 48-character code on a bare IPv6 desktop.
+   Open **设置 → 管理** in the player or in fullscreen. Enter the Sunrise
+   password or the worker code and press Enter or select
+   **启用**. The control button changes to **释放管理员控制**.
+   Use **输入 → Esc** to dismiss a remote menu without releasing control.
+
+If a request fails, check the message below the field. A mismatch comes
+from the credential check. Other messages distinguish a busy worker,
+protected foreground, unavailable input device and unavailable service.
+During a cooldown the button shows the remaining seconds. Repeated clicks
+do not extend the interval. The page clears the input on submission and
+when leaving the management tab.
+
+On a private device, check **记住本浏览器的管理员授权** before submitting the
+Sunrise password. This option starts unchecked. The next time the same
+passkey signs in from this browser, click **启用管理员控制**. Select
+**取消授权** to drop the current grant and forget this browser. An ordinary
+release stops input and keeps the approval. A temporary code cannot be
+remembered.
+
+On a password-enabled desktop the authenticated browser receives a random
+Secure, HttpOnly, SameSite=Strict profile cookie with a one-year lifetime.
+This cookie cannot sign in or enable control on its own. The host binds it
+to the site and the current passkey enrollment. Only after an explicit
+request and successful password verification does the local worker store
+an approval digest beside the verifier in `admin.phc.browsers`. It keeps
+up to 64 approvals. Clearing site data loses the browser identifier.
+Revocation of a passkey ends its logins and a new pairing gets a new ID.
+Resetting the local password invalidates all previous approvals.
+
+The authenticated WebSocket relays the first credential to the local worker.
+The viewer clears the field on submission and never stores the password for
+reconnect. Both the page and the Web process must be trusted. The worker releases its input device on
+pause. A password grant can follow a reload for up to 60 seconds when
+the same login identifies its previous media session. Only the paused
+worker lease on the same local pipe can transfer. The first click resumes
+control locally. A temporary hex code grant cannot transfer to a new
+connection. Neither heartbeats nor reloads extend the pause. The worker
+rechecks the console, display and foreground before accepting input again.
+Explicit release, expiry or a disconnect requires a fresh click. A worker
+restart invalidates a temporary code. A configured password survives restarts.
+
+Only the ordinary process listens on the network and owns the virtual
+gamepad. The input worker connects to one local pipe pinned to the Web
+PID. Both sides check the executable, console, user and privilege level.
+The worker only accepts bounded input events on the same dedicated VDD.
+It drops stale requests and releases held keys and buttons on pipe loss
+or a missed two-second heartbeat deadline. The worker requires an unlocked
+Default desktop and rejects system or unidentified foreground owners.
+Handle UAC locally. The worker does not change UAC or switch desktops.
+
+### Returning from an elevated window
+
+Windows restricts [SendInput](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput)
+to targets of equal or lower integrity. With ordinary control selected, the
+host releases input on detecting an elevated app. If **切回上一窗口** appears,
+click it once, check that the expected app is visible, then select
+**启用控制**. The switch itself leaves the viewer in view-only mode.
+
+The button appears briefly if a recent ordinary foreground window was
+observed during this control session. The authenticated host accepts one
+request for up to 15 seconds. It checks the same active console, unlocked
+desktop, sole VDD, elevated foreground window and previous ordinary window.
+The browser cannot supply a window handle, PID or key sequence. A new
+control request or socket invalidates the offer.
+
+Windows can [decline foreground activation](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow).
+A tray menu can keep mouse capture even when the main window is hidden.
+On the public desktop the standard host checks right presses, including
+touch long presses, over the notification area before forwarding them to
+either input path. It skips the NVIDIA icon and unreadable or changing
+targets, shows a warning and consumes the matching release. It reads the
+icon label locally with a bounded wait. No label goes to the viewer.
+This is a precaution for a known popup, not a general permission check.
+
+If a protected menu already owns capture, press Esc on the **host keyboard**
+and re-enable control. The browser's normal Esc shortcut pauses control.
+Administrator input still cannot control a system-owned menu. If the previous app is unavailable
+or the switch fails, return to a normal window on the host. This action
+cannot control an elevated app or approve a UAC prompt. The host still
+requires the unlocked Default desktop.
+
+### Short direct IPv6 game trial on Windows
+
+Use this opt-in mode only for a dedicated, unlocked Sunrise VDD console
+with one 1920×1080 display. Start a game that covers the whole output.
+The source is the display, so notifications and overlays can be visible.
+This trial defaults to silent, view-only playback. Never send a private link to anyone
+who should not see this screen. There is no persistent listener, relay,
+Tailscale setup or automatic firewall configuration.
+
+In a regular terminal start the Web process with one specific, assigned
+global unicast IPv6 address. Within 35 seconds start the same executable's
+local capture worker in an elevated terminal on that console. Supply the
+PID printed by the first process and the local game's PID.
+
+```powershell
+& $web --ipv6-trial $ipv6
+& $web --ipv6-trial-worker $webPid --game-pid $gamePid
+```
+
+For manual SuperTuxKart play, start a single-player race without
+`--profile-time`. Add `--kart-controls` to the first command only. The
+worker passes the locally selected game PID to the regular Web process.
+That process checks the SuperTuxKart window, posts only driving keys
+directly to it and never grants desktop control. The game must keep
+covering the VDD. The public trial still rejects `--allow-input`.
+
+Select **启用驾驶** after connecting or entering fullscreen. Use WASD
+or the arrow keys, V to drift, N for nitro, Space to use an item, B to
+look back and Backspace to rescue the kart. Touchscreens show a pad
+with simultaneous steering and throttle. Press Esc or **退出驾驶** to
+release keys. Losing focus or disconnecting also releases input.
+Reconnects start in view-only mode.
+
+The first process listens for HTTPS on TCP 48443 for at most 15 minutes.
+Its in-memory certificate changes on every launch. Check the full SHA-256
+fingerprint from the local console against the certificate presented by
+the client before entering the 48-character connection code. Do not
+install the certificate as a trusted root. If the identity cannot be
+verified, do not submit the code. Use a browser with native IPv6 access.
+The URL without the secret is `https://[IPv6-address]:48443/`.
+
+The authenticated WebRTC offer binds UDP 48443 on that same IPv6.
+Media is restricted to the actual HTTPS peer IP. Proxying HTTPS alone,
+changing IPv6 addresses mid-session or blocking incoming UDP can prevent
+WebRTC playback. Check the ICE state and **IPv6 · 直连** in the performance
+panel. Neither a local browser test nor the presence of a public address confirms
+external reachability through a router or ISP. Stop the host with Ctrl+C
+to revoke access early. Any separately authorized firewall exceptions
+must have their own cleanup.
+
+### Game controllers and game audio
+
+The local `--bench-iddcx-game` and direct `--ipv6-trial` modes support
+three separate grants on the **Web process**. The local capture worker
+still takes only the Web PID and game PID. Start the Web process first if
+the game enumerates controllers at launch. Once the host prints its PID,
+launch the game on the dedicated display and start the worker within
+35 seconds.
+
+```powershell
+# Loopback example. Use the Web PID and game PID in the worker terminal.
+& $web --bench-iddcx-game --loopback-v6 --rtc-immediate --game-controls --gamepad --game-audio
+& $web --bench-iddcx-worker $webPid --game-pid $gamePid
+```
+
+- `--game-controls` delivers ordinary game keys, absolute pointer movement,
+  left/middle/right buttons and scrolling to the selected window. It uses
+  window messages. Games requiring raw input or relative mouse look may
+  ignore them. Esc releases control. Alt, Tab, Windows keys, function keys
+  and lock keys are excluded. This mode and `--kart-controls` are mutually
+  exclusive.
+- `--gamepad` also requires `--game-controls` and an existing working
+  ViGEmBus installation. The host creates one Xbox 360 controller for its
+  lifetime. **Other Windows applications can see this device.** Keep only
+  the intended game running on this console and share access only with a
+  trusted player. Sunrise does not install or update drivers.
+- `--game-audio` captures only the pinned game process and its children
+  through WASAPI application loopback. It can be granted independently.
+  Select **开启声音** and use the local volume slider in settings. Unsupported
+  capture or a game with no sound leaves the stream silent. There is no
+  fallback to the system mix. Audio uses 10 ms packets of 48 kHz stereo
+  PCM16 over the authenticated companion socket, about 1.54 Mbps plus
+  transport overhead.
+
+After connecting, select **启用控制**. Connect the physical controller to
+the viewing device, select **切到外接** if the touch pad is visible, and
+press a button. The first active controller with the browser's standard
+mapping gets the slot. **切到触屏** selects a multi-touch layout with two
+sticks, D-pad, ABXY, shoulders, triggers, stick clicks and menu buttons.
+Physical triggers are analog. Touch triggers are on/off. Guide, vibration
+and multiple simultaneous controllers are unsupported.
+
+The viewer sends complete controller snapshots on change and refreshes
+held states about every 75 ms. The host resets a non-neutral controller
+after 350 ms without a new report. Changing input source, losing focus or
+ending a control lease releases the controller. Reconnects require an
+explicit **启用控制**. Keyboard and mouse remain available in either mode.
+
+### Optional isolated Edge viewer on Windows
+
+Run `./scripts/Start-SunriseEdge.ps1 -LoopbackV6` from an ordinary
+PowerShell 7 terminal for the local IPv6 host. Omit `-LoopbackV6` for
+IPv4. For an existing Tailscale host run the script on the viewing PC
+with `-TailnetHost` followed by just the host's full `.ts.net` DNS name.
+Use `-Trial` for the trial port. Check the destination before pasting
+the private link in the viewer. Keep the link out of command arguments.
+Do not open a viewer on the same display that is being captured. Use
+the [headless game test](native-vdd.md#dedicated-game-benchmark) on a
+single-display host.
+
+The script starts Edge with a separate profile in the temporary directory
+(`Sunrise-Edge-Viewer`) and requests InPrivate mode. Keep this instance for
+Sunrise only. At launch the script requests early Dawn and DirectX
+capability queries to avoid a second GPU process during playback.
+This applies only when the script starts the viewer. Benchmark mode
+follows a running browser whose flags are chosen by the test harness.
+Its non-extension renderer children, including spares, receive
+High priority for up to 600 seconds by default. Use `-Seconds` to change
+the duration or `-WhatIf` to preview the target. The broker, GPU and
+other browser instances keep their original scheduling. High priority
+can compete with games and other workloads. This is an opt-in experiment.
+Leave the terminal running until the timer expires or close the dedicated
+viewer. The script restores surviving processes it changed on normal
+exit. Force-killing the script skips cleanup. Close the isolated instance
+in that case. The dedicated profile directory may remain on disk.
 
 ## Opt in on the host
 
@@ -68,13 +634,16 @@ device flags. Use only on your own active desktop with a trusted viewer.
   Keyboard shortcuts act on the foreground Windows application. Browser and OS
   shortcuts can stay local. The default pointer is absolute. See
   [game mode](#game-mode) for relative motion. IME text injection,
-  clipboard sync and gamepads are unavailable.
+  clipboard sync and gamepads are unavailable on the ordinary loopback
+  and Tailscale desktop. The [direct IPv6 desktop](#direct-ipv6-desktop-on-windows)
+  offers optional gamepad support.
 - Use **Esc** or **释放控制** to release input. Loss of focus, a hidden tab,
-  a broken control socket and a video transport switch all release held keys
+  a broken control socket and a video reconnect all release held keys
   and buttons. Re-enable control explicitly after reconnecting. Windows can
   reject input to a higher-integrity application. The host does not elevate.
-- In **串流设置**, select a profile and use **应用并重连**. Native NVENC and FFmpeg
-  NVENC retain the display dimensions. The choices set target frame rate and
+- In **串流设置**, select a profile and use **应用并重连**. For the dedicated
+  [IPv6 desktop](#direct-ipv6-desktop-on-windows) use the separate table above.
+  The following profiles retain the display size and set target frame rate and
   average encoder bitrate. Actual throughput depends on content and hardware.
   File replay has a fixed encoded quality. The panel reports encoded video
   throughput, control-socket round-trip time and recovery count. RTT excludes
@@ -115,22 +684,21 @@ playout hint. While receiving either game profile over WebRTC, toggle **串流�
 Canvas 自绘** to compare renderers without reconnecting. The trial starts
 with canvas enabled at 120 fps. Selecting 60 fps starts with native video.
 Ordinary launches still use native video by default.
-The viewer keeps the native video playing, draws from a clone of the same
-track with a one-frame queue, and falls back to video if the drawing path is
-unavailable, stalls or overloads the main thread. In canvas mode **性能**
+The viewer keeps the native video playing and draws from a cloned track.
+The 120 fps VDD canvas requests room for two decoded frames to tolerate a
+short main-thread stall. It consumes each frame immediately without waiting
+for the queue to fill. Other profiles request one slot. The viewer falls
+back to video if the drawing path is unavailable, stalls or overloads
+the main thread. In canvas mode **性能**
 counts draws and measures the synchronous draw call. Actual display time
 remains unknown. For lower bandwidth, choose **游戏 · 60 fps** and
 **应用并重连**. Neither profile changes the desktop refresh rate.
 
 ### Confirming a WebRTC trial
 
-Add `--rtc-only` to a `--trial` command when measuring WebRTC. This option
-keeps the same access permissions. The host denies HTTP video requests and
-the viewer stops with the reason if WebRTC fails. The native video renderer
-is still available on the same WebRTC track. Without this option, automatic
-recovery stays enabled by default. **性能** shows the current ICE state or
-the reason for switching to WebCodecs. A manual WebCodecs choice is labeled
-separately.
+All trials use WebRTC. Older `--trial` commands can still include
+`--rtc-only` with no effect. **性能** shows the ICE state. A successful
+handshake alone does not confirm that the player has displayed a frame.
 
 If the screen looks black, press **Esc** to release control. During a live
 WebRTC game trial, open **串流设置 → 检查黑屏并请求关键帧**. The button
@@ -151,20 +719,24 @@ which includes the private link.
 - Group records by `stream` within one file. `requested` identifies the selected
   profile and transport. `rtc_connected` records a handshake. Only a non-null
   `renderer` confirms that the connected browser reported frames advancing
-  on `canvas`, native `video` or `webcodecs`. The viewer sends this label on
+  on `canvas` or native `video`. The viewer sends this label on
   its authenticated companion channel even with the panel closed.
 - Check `viewer_reason` for the browser's decision and the ICE state it saw
   before closing the peer. If a connection never reaches the host or the
   browser cannot report back, this information may only appear in the viewer.
 - For each interval, `fresh_fps` counts newly sampled textures, `encoded_fps`
   includes repeats, and `submitted_fps` counts frames handed to the WebRTC
-  writer or HTTP response queue. Browser display rate is measured separately.
+  writer. Browser display rate is measured separately.
   `mean_encode_us` only uses frames with encoder timing. File replay reports
   null for capture and encoding. Counts survive intervals too short to show
   a rate. For a session average, divide total counts by total measured time
   using `duration_us`, including the final interval.
-- For WebRTC, `rtp_packets_sent` counts successful RTP datagram sends per
-  interval, including retransmissions. `rx` holds the latest **cumulative**
+- For WebRTC, `rtp_packets_sent` and `rtp_bytes_sent` count successful RTP
+  sends per interval, including retransmissions and excluding IP/UDP headers.
+  `peak_packets_ms` is the largest count in a fixed 1 ms bucket.
+  `max_picture_bytes` and `idrs` describe the encoded pictures offered to the
+  writer. `target_bps` is the latest requested encoder rate. The passive
+  `route` label may be unknown. `rx` holds the latest **cumulative**
   video receiver counters reported during the interval (packets, packets lost,
   frames received, frames decoded, frames dropped, decoded keyframes, PLI and
   NACK counts). Compare successive reports for the same receiver. Do not sum
@@ -172,11 +744,25 @@ which includes the private link.
   companion socket during a visible trial after playback starts, even with
   the panel closed. A request logged as `refresh_requested` is not proof that
   a new keyframe reached the decoder.
+- During a public game trial, opening the panel also enables `timings`.
+  Each entry pairs the same passive marker's `ws_us`, optional `rtc_us`,
+  first arrival at the host (`first`) and the matching frame's `probe_us`.
+  `wait_us`, `capture_us`, `encode_us`, `queue_us` and `render_us` describe
+  that picture. `ice_us` and `heartbeat_us` are nearby independent readings.
+  The browser reports a completed sample on the next panel tick. Compare
+  durations within a sample. The journal drops the marker ID.
 - Rows are written about once a second and when a session ends. Force-killing
   the host can lose the last interval. The report contains no URLs, IP
   addresses, session keys, SDP, input events or media.
 
 ## Game mode
+
+For a dedicated Sunrise display, see [native VDD setup and loopback
+tests](native-vdd.md#stream-the-sunrise-display). This mode requires a
+local console, uses the IddCx stream directly and limits the viewer to
+the two game presets. For a [split-process test](native-vdd.md#local-webrtc-tests)
+use `--iddcx --split` in the browser benchmark. Only the dedicated worker
+needs access to the display driver. The general desktop paths below are independent.
 
 Build with `scripts/build-web.ps1` and use the same host flags as above.
 Start with **串流设置 → 画质 → 游戏 · 60 fps → 应用并重连**. You can
@@ -207,15 +793,17 @@ Selecting game mode never grants input or sound.
   `ffmpeg-nvenc` host still validates its configured executable at startup
   for the other presets. A disconnected or minimized RDP session can still
   interrupt capture. The usual Parsec session and binding checks still apply.
-- Both game profiles use the [quality-tested encoder](media-engine.md#paired-game-quality-test)
-  with H.264 P2, ultra-low-latency tuning, CBR, one frame of VBV, no B frames,
+- Web SDR capture through WGC or DXGI uses the [quality-tested encoder](media-engine.md#paired-game-quality-test)
+  with H.264 P3 at 60 fps or P2 at 120 fps. This includes the default adaptive
+  resolution desktop. Direct IddCx capture retains the installed driver's
+  encoder settings. The Web SDR path uses ultra-low-latency tuning, CBR, one frame of VBV, no B frames,
   lookahead or multipass. The Web capture worker waits on the current completion
   event before reusing its texture. It has one picture in flight, unlike the
   two-slot throughput experiment. A keyframe request forces a fresh IDR with
   SPS and PPS. The ordinary native profiles keep their P3 path. A busy outgoing video channel skips a capture tick before
   encoding, keeping reference frames intact. Game mode requests a zero
   WebRTC jitter buffer target where supported. The browser determines actual
-  buffering. Automatic WebCodecs fallback keeps the same game preset.
+  buffering.
   The host flag `--rtc-immediate` additionally offers the negotiated
   [RTP playout delay extension](https://webrtc.googlesource.com/src/+/refs/heads/main/docs/native-code/rtp-hdrext/playout-delay/README.md)
   in game mode. When the receiver supports it, each video frame requests
@@ -225,6 +813,28 @@ Selecting game mode never grants input or sound.
   browser settings or grant remote access. An unsupported peer still plays.
   Under load the viewer can skip painting stale decoded images. It still
   decodes the H.264 reference chain and closes each frame.
+- During a static scene, live game capture sends a repeat about every
+  250 ms or on a refresh request. New textures can be sent at the next
+  frame deadline. The WebRTC sender uses RTCP loss, NACK and PLI feedback
+  to reduce the NVENC budget from the profile ceiling, down to 2 Mbit/s.
+  On congestion the dedicated sender uses absolute per-packet deadlines.
+  The [IPv6 desktop](#direct-ipv6-desktop-on-windows) limits the requested
+  pacing delay to 6.25 ms at 120 fps or 12.5 ms at 60 fps for four seconds
+  after a cut. Other game sessions use the following pacing and recovery
+  rules. The pacing budget for a large picture is 6.25 ms at 120 fps and up
+  to 24 ms at 60 fps. This bounds requested waits, excluding actual
+  socket and scheduling delays. After a second of clean feedback the
+  120 fps path shortens the packet spread while preserving the reduced
+  encoder target. Renewed loss or stale feedback cancels that change.
+  At 120 fps the 45 Mbit/s profile can regain 15% of the current budget
+  after at least two seconds of clean reports at most 1.5 seconds apart,
+  with RTCP RTT within 6 ms of its best clean sample. Repeated congestion
+  within 15 seconds disables that faster recovery for 20 seconds. Other
+  increases use the conservative five-second interval. The ceiling and
+  congestion reductions stay the same. The sender coalesces repeated
+  keyframe requests and retains encoded reference pictures. A missing
+  fragment can prevent a whole frame from reaching the decoder even
+  when ICE is connected and the packet counter advances.
 - Every five seconds the game path logs encoded fps, the rate of frames
   sampled from a new source frame (`fresh_fps`), and mean encoding time
   (`mean_encode_us`). An idle screen can reuse many textures. Neither the
@@ -233,8 +843,8 @@ Selecting game mode never grants input or sound.
 ## Finding the source of lag
 
 During playback, choose **性能** in the header or fullscreen toolbar. Compare
-the same moving scene for 15 seconds on WebRTC and then on WebCodecs with
-the same quality preset. The panel starts hidden, accepts no pointer input,
+the same moving scene for 15 seconds on native video and then on Canvas
+when available. Keep the quality fixed. The panel starts hidden, accepts no pointer input,
 and needs no additional permission. It updates about every 750 ms. A dash
 means a measurement is unavailable or still warming up.
 
@@ -245,16 +855,16 @@ means a measurement is unavailable or still warming up.
 | 编码均值 / 峰值 | Mean and maximum native encoder call time over the interval. FFmpeg exposes only the combined source call time because it can prefeed several inputs. |
 | 主机排队 / 主机跳采 | Time from encoder return to dequeue by the video transport, and game ticks skipped while its one-frame channel was full. |
 | 控制 / ICE 往返 | Round trip over the authenticated companion WebSocket and the selected WebRTC candidate pair when available. The two can take different paths. |
+| 同次回声 | The same passive marker over WebSocket and an optional WebRTC data channel. The last label identifies the copy that marked the frame on the host. A missing channel or lost echo leaves the other path usable. |
 | WebRTC | 收齐 → 提交合成 spans receipt of the last packet through submission for composition, including decode. 提交 → 预计显示 spans submission through estimated display. The jitter and decode rows use separate receiver counters and overlap these intervals. |
-| WebCodecs | Peak decoder queue at submission, time from submission to output callback, synchronous canvas draw time and skipped paints. |
 
 **探测往返** sends a marker without injecting input. With control enabled,
 **输入后首帧** samples real input instead. Move the pointer or drag a window
 to generate samples. The marker follows the input on the same ordered
 connection. The host returns the media timestamp of the first fresh sample
-after the marker. The browser matches that exact RTP or WebCodecs timestamp
+after the marker. The browser matches that exact RTP timestamp
 and measures elapsed time on its own clock. The endpoint is estimated display
-time for WebRTC and draw completion for WebCodecs. This cannot establish
+time for native video and draw completion for Canvas. This cannot establish
 that an application processed the event or that a physical display lit up.
 Unmatched probes expire. FFmpeg cannot reliably associate output with a fresh
 input sample, so the probe is unavailable there. Replay tests use file reads.
@@ -263,11 +873,14 @@ input sample, so the probe is unavailable there. Replay tests use file reads.
 The four host durations run from receipt of the marker to a new source
 timestamp, from that timestamp to encode start, from encode start to the
 completed access unit, then to dequeue for transport. The client duration
-starts at receipt of the last RTP packet or delivery of a complete HTTP
-packet to the viewer parser. Subtracting host and client durations from
+starts at receipt of the last RTP packet of that frame.
+Subtracting host and client durations from
 the total leaves a combined residual including the control uplink, framing,
 transport, and scheduling. This is not a one-way network measurement.
-Missing browser timestamps or negative residuals leave the split unavailable.
+When a browser omits the receive time, Canvas can still show **等新帧**
+and **其余耗时**. The first is the host wait for a fresh sample. The
+second includes everything else in that same round trip, including the
+control uplink. Missing or inconsistent host timings hide this breakdown.
 Decode and render measurements are contained within client playback and
 must not be added again. Each sample is joined by frame key. Absolute clocks,
 input and media are excluded from the data-trace attribute.
@@ -289,9 +902,8 @@ a 1080p popup and captures only that popup through WGC. Both use a single
 GPU copy to replay each reference frame. A temporary BGRA file is removed
 on normal exit. The benchmark flags accept only loopback, game profiles
 and read-only playback, using ephemeral ports. Neither mode opens a monitor
-capture if the test source fails. The headless browser tries each transport
-at 60 and 120 fps. A fallback fails the trial rather than changing labels.
-For a single case, append e.g. `--fps 120 --route WebRTC`. Each invocation
+capture if the test source fails. The headless browser tests WebRTC
+at 60 and 120 fps. For a single case, append `--fps 120`. Each invocation
 starts a fresh host and browser, so incomplete cases can be tested separately.
 
 The window fixture returns a local `wgc` summary for its entire lifetime,
@@ -308,9 +920,12 @@ When no probe matches, the ordinary probe test keeps the frame rates and reports
 
 Each `latency_ms` array reports [count, median, nearest-rank p95] in ms for
 exactly matched probes after warmup. Separate percentiles do not add up.
-Compare matched counts against requests: compositor coalescing can hide
-frames, especially at 120 fps. Read play_fps as the browser playback counter,
-not panel refresh. For a software-only transport check, replace the clip
+Compare matched counts with requests. Compositor coalescing can hide
+frames, especially at 120 fps. With instrumented WebRTC Canvas playback,
+`play_fps` divides completed draws by the full monotonic observation time,
+including freezes. `panel_play_fps` retains the arithmetic mean of the
+panel readings. Other modes report the panel mean as `play_fps`.
+For a software-only transport check, replace the clip
 options with --replay and an inspected local Annex B stream. This uses the
 normal local file server on port 18091, without GPU timing.
 
@@ -327,7 +942,7 @@ foreach ($playout in 'baseline', 'immediate', 'immediate', 'baseline') {
 
 Both modes request a zero receiver jitter buffer target where available.
 Only `immediate` enables `--rtc-immediate`. The benchmark checks the actual
-SDP answer and fails on unnegotiated hints or a fallback to WebCodecs.
+SDP answer and fails if the requested extension was not negotiated.
 The extra JavaScript collector runs only in the isolated benchmark tab.
 A playout comparison can still report valid browser samples with zero
 matched probes. In that case no probe round trip is available.
@@ -396,18 +1011,38 @@ Run `python scripts/test_rtc_render.py` for marker and rollover checks.
 #### Route sampling
 
 With `--tailscale`, a visible panel samples local `tailscale status --json` at
-most every ten seconds per stream. The peer comes from the outgoing media
-destination for WebRTC or Serve's single forwarded address for WebCodecs.
+most every ten seconds per stream. The peer comes from the outgoing
+WebRTC media destination.
 Only the path category reaches the viewer. Missing or inactive peers show
 an unknown route. No active pings, desktop pixels, key codes, peer names or
-addresses are included in telemetry. Reconnection and transport changes
-discard old browser samples.
+addresses are included in telemetry. Reconnecting clears old browser samples.
+
+### A single long frame about two minutes after opening Edge
+
+On one Windows setup, delayed browser GPU discovery interrupted D3D
+decoding for about 90 ms while video packets continued to arrive.
+See the [timing comparison](native-vdd.md#investigating-a-pause-near-browser-startup-plus-two-minutes).
+If this matches a trace, try a separate Edge process on the receiving PC.
+The following PowerShell example opens a blank tab with a distinct profile.
+It does not send the private Sunrise link through the command line.
+
+```powershell
+$edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+$profilePath = Join-Path $env:TEMP ("sunrise-edge-" + [guid]::NewGuid())
+& $edge "--user-data-dir=$profilePath" --collect-dawn-info-eagerly --no-delay-for-dx12-vulkan-info-collection about:blank
+```
+
+Paste the private link only inside that browser. The flags request early
+graphics queries in builds that support them. The site cannot change the
+startup flags of an existing browser. Closing this browser ends the
+experiment. The profile directory can remain on disk, so keep it private.
 
 ## Recovering during playback
 
-The settings panel can disable automatic recovery after a picture has appeared.
-Initial connection can still try the fallback. **更换链接** clears the current
-code from the disconnected viewer so you can paste a newly generated link.
+**中断后自动恢复** is on by default. The player starts automatic recovery
+only after a picture has appeared. A failed initial connection reports the
+error and stops. **更换链接** clears the current code from the disconnected
+viewer so you can paste a newly generated link.
 
 When automatic recovery is on, after 1.5 seconds without a new displayed frame
 on a connected WebRTC peer the viewer releases input and resumes a paused video
@@ -416,21 +1051,76 @@ The automatic attempt runs once per stall. The host accepts at most one extra
 request per two seconds per stream. This does not extend the trial or reset
 the watchdog. Enable input again only after the picture recovers.
 
-In normal mode a live WebRTC stream switches to the same-origin WebCodecs path
-if the peer closes or fails, or if the visible tab stops presenting new frames
-for 4.5 seconds. A WebRTC-only trial stops instead.
-The viewer samples playback every 750 ms. A hidden tab gets a fresh observation
-window when it returns to the foreground.
+With automatic recovery enabled, a closed or failed peer or a visible
+tab with no new picture for 4.5 seconds triggers a fresh WebRTC connection.
+The player keeps the applied quality and starts in view-only mode. Each
+manual connection allows at most two automatic attempts, including any
+replacement peer that fails to show its first frame. Stopping or changing
+the connection cancels a pending attempt. If a VDD canvas stalls while
+the native video is still advancing, the viewer can switch to native video
+on the same track.
 
-Once a picture has appeared, a broken HTTP stream can retry twice during the
-same viewing session, after delays of 1 and 2.5 seconds. A stalled live HTTP
-reader is aborted after eight seconds without progress. A manual stop, leaving
-the page, a rejected connection code or a disconnected Windows desktop ends
-automatic recovery. No tokens are persisted.
+While a retry is available, the VDD viewer watches for a previously
+observed companion becoming unavailable.
+When both Canvas and native video stop advancing, the viewer can make one
+read-only `POST /media-idle` after 75 ms of joint silence. The usual origin
+and bearer checks apply. Only a 204 response indicating no active session
+and a free media slot allows retry at 100 ms. A busy host responds with 200.
+Redirects, transport errors, unsupported hosts and stale replies cannot
+shorten the timeout. Without confirmation the viewer can retry at 550 ms
+(two 250 ms idle heartbeats plus a margin). The clock starts at the first
+observation of the loss. Activity on either sink restarts it and invalidates
+an old reply. The normal 4.5 second video timeout still
+applies while waiting for that evidence. If a working companion has never
+been observed, the missing-companion threshold remains one second.
+With the companion still connected, a 1.25 second threshold applies only
+when the native video has not advanced at the check and a fresh pair of
+host counters shows increasing encoded bytes since playback stalled.
+Otherwise the normal 4.5 second threshold applies. A VDD-only 25 ms
+timer rechecks startup and suspected stalls. The healthy stream keeps
+its normal telemetry interval. Actual recovery also includes detection,
+releasing the old lease and waiting for the replacement peer's first frame.
 
-For a direct comparison, disconnect using the page, enable **直接使用网页通道（WebCodecs）**
-and reconnect. This skips the WebRTC offer. The setting only applies to the
-current page. The footer reports the transport actually displaying the picture.
+A visible VDD game can keep drawing old pictures even though the host
+continues to encode. For Canvas, the viewer reads the picture's RTP
+timestamp after slow draws. It looks for at least three successive
+50–500 ms intervals spanning at least 650 ms, with the video clock
+advancing less than half as fast as the draw clock in each interval.
+Only then can the watchdog request extra companion samples at least
+150 ms apart. The viewer requires a recent pair of increasing host byte
+counts during this slowdown before starting another WebRTC connection.
+The same limit of two attempts applies. Missing
+timestamps, normal cadence or a visibility change clear the evidence.
+An idle desktop can send pictures every 250 ms with matching RTP
+progress and stay connected.
+
+The viewer samples playback every 750 ms. Passive VDD probes rotate
+through 25 offsets from this timer to sample different parts of the
+refresh cycle. Input markers still follow the event immediately. A hidden
+tab gets a fresh observation window when it returns to the foreground.
+
+During foreground VDD playback the viewer compares wall time with the
+monotonic browser clock. A clock step of at least 250 ms in either
+direction and a callback gap of at least 350 ms in the same sample or
+within the following 2.2 seconds indicate a possible clock-related pause.
+With a retry available, recovery enabled and the game companion
+connected, the viewer releases held input and requests a keyframe on
+resume. A non-trial VDD game lease accepts at most one such request every
+two seconds after streaming starts. The viewer allows 300 ms for playback
+to resume before a stall retry. After a pause shorter than 1.2 seconds,
+one more gap of at least 350 ms ending within 1.2 seconds can renew this
+grace period once. A closed or failed peer bypasses it. The last frame
+timestamp and monotonic timeout remain intact.
+
+For a VDD browser on the host itself, the authenticated companion checks
+for echo support once. A host clock step of at least 250 ms opens a
+2.2-second window for numbered page checks. If a reply remains outstanding
+for at least 25 ms, Sunrise temporarily slows new capture requests to one
+every 400 ms, with keyframe requests allowed through. A late reply after
+350 ms can trigger a fresh keyframe. A prompt reply to a fresh check,
+socket teardown or expiry restores normal capture. This keeps the H.264
+reference chain intact. Remote viewers have independent clocks and never
+use this host-side throttle. See the [paired pause test](native-vdd.md#testing-two-pauses-around-a-clock-correction).
 
 ## Reconnecting from a laptop
 
@@ -513,7 +1203,7 @@ app, which could be on another monitor. Press **Esc** to release control.
 After a reconnect, explicitly enable control again.
 
 An explicit stop received for the active session starts cleanup after capture
-ends. A transport switch, quality change or lost video connection allows up to
+ends. A quality change or lost video connection allows up to
 15 seconds after capture ends to reuse the screen. After that Sunrise removes
 the output. Driver operations can take several seconds. Ctrl+C requests cleanup
 even during the reconnect interval. If removal cannot be verified, check the
@@ -601,7 +1291,9 @@ For the offline browser test, supply Python Playwright, local Chrome and FFmpeg
 with libx264. The script uses only a moving test pattern and keeps artifacts under
 target/web-smoke. It checks authorization, a changing image, exclusive viewing,
 fullscreen, stop, an immediate reconnect with a delayed stop, a late session id
-and simulated disconnected-session replies. Skip --chrome to use Playwright's installed browser.
+and simulated disconnected-session replies. Desktop signaling tests use
+emulated screens at 100%, 125% and 150% scale. Skip --chrome to use
+Playwright's installed browser.
 
 ```powershell
 cargo test --workspace --locked
@@ -611,18 +1303,73 @@ cargo run -p sunrise-daemon -- h264-inspect --input $env:SUNRISE_H264_PATH --req
 cargo test --locked -p sunrise-web udp_round_trip -- --ignored --nocapture
 ```
 
+To check real desktop video in isolation, first build the embedded viewer
+and run `cargo test --release --locked -p sunrise-web --features native-nvenc --no-run`.
+Use the printed test executable in two terminals with `SUNRISE_DOMAIN`
+unset. In the ordinary terminal set `$env:SUNRISE_TEST_DESKTOP_ROLE='viewer'`
+and run the executable with `--ignored --exact tests::desktop_video_loopback --nocapture`.
+In the device-access terminal set the same variable to the waiting host's
+numeric PID and run the same test. It shares the unlocked VDD on IPv6
+loopback only, without input or audio. Keep the printed link private.
+Check **收到的画面** after changing sizes, switch to both direct profiles,
+then back to automatic. Stop the viewer host to release the worker.
+Set `SUNRISE_TEST_EMPTY_LEASE=1` only in the test worker to simulate a single
+empty IddCx request. Check that the first direct stream shows the WGC notice
+and the next connection can still use the same worker.
+
+For the bandwidth test use the same test executable in an ordinary console
+with no other loopback test on port 18091. It runs NVENC on synthetic BGRA
+frames and never opens a display, an input worker or an audio endpoint.
+The Rust fixture binds only to IPv6 loopback. It adds 10 ms each way and
+limits the video queue to 48 ms. Over 57 seconds it changes the downstream
+rate from 80 to 15 Mbps and back twice. It leaves the host network settings
+alone. Supply the test executable path in `$testHost` and a browser executable
+path in `$chrome`.
+
+```powershell
+rustc --edition 2024 -O scripts/rtc-capacity.rs -o target/rtc-capacity.exe
+ffmpeg -f lavfi -i "mandelbrot=size=1920x1080:rate=60" -frames:v 60 -vf "format=gray,drawgrid=w=64:h=64:t=1:c=white@0.4" -pix_fmt bgra -f rawvideo target/capacity.bgra
+python scripts/web-capacity.py $testHost target/capacity.bgra --chrome $chrome
+python scripts/web-capacity.py $testHost target/capacity.bgra --chrome $chrome --cap 12
+python scripts/web-capacity.py $testHost target/capacity.bgra --chrome $chrome --preference stable
+python scripts/web-capacity.py $testHost target/capacity.bgra --chrome $chrome --preference quality
+python scripts/web-capacity.py $testHost target/capacity.bgra --chrome $chrome --switch
+cargo test --locked --release -p sunrise-media-engine --lib web_sdr_ -- --ignored --nocapture --test-threads=1
+```
+
+The switch test checks all three choices on a single peer connection.
+The hardware tests require NVENC, ffprobe and ffmpeg. They check the color
+tags and decoded patch values across bitrate changes, a still reference at
+60 and 120 fps, and explicit decoder refresh after a rate cut.
+
+Each output row covers one second. Compare freeze duration (`pause`, in ms),
+freeze count, decoded fps, lost packets, the encoder target and received
+throughput (`rx`, in Mbps). The longest gap between Canvas draw calls
+(`draw_gap_ms`) can reveal short hitches that escape the browser's freeze
+counter. It is null when no draw interval ended during the sample, including
+on native video. This measures draw scheduling before display scanout.
+The synthetic clip and shaped link
+are for repeatable comparisons. Verify actual image quality on the client.
+
 For an isolated Chrome loopback test, add `--recovery` to the Python command.
 It tests both loss of a real local WebRTC peer and loss of video without a close
-notification, then interrupts the fallback HTTP stream. The test launches its
-own browser instance with loopback ICE enabled and mDNS address hiding disabled.
+notification, the two-attempt limit and cancellation during recovery.
+The test launches its own browser instance with loopback ICE enabled and mDNS address hiding disabled.
 Use those flags only in the isolated test environment.
 
 Add `--devices` to the script with Playwright 1.48 or later to simulate a
 permitted device socket in the browser. It checks decoded stereo samples,
 volume, game profile switching, pointer lock and release, simultaneous mouse
 buttons, touch mapping, keyboard input, focus loss and narrow layouts.
+It also simulates keyboard lock approval and denial, late replies after
+focus loss, controller discovery, an elevated menu, and accepted and
+denied requests to return to the previous ordinary window. The optional
+administrator tests simulate refusal, explicit approval, fullscreen,
+focus loss, pause, resume, timeout, Enter submission and clearing both
+password and code fields. Desktop checks
+also cover native-size pointer mapping and local consumption of a resume click.
 These checks never inject input on the host. A Windows
-hardware test should also verify both transports using a separate laptop,
+hardware test should also verify WebRTC playback using a separate laptop,
 a disposable text editor window and a short sound played through the default
 speaker device. Disconnect with a modifier held and verify it is released.
 Run a video-only instance separately and verify device controls are absent.
@@ -635,20 +1382,25 @@ it as a test video. File mode never activates on desktop failure.
 
 Rust owns the native host, browser logic and viewer lifecycle. wasm-bindgen provides
 JavaScript bindings. Chrome or Edge performs H.264 decoding. SDP offers contain one
-receive-only video track. No ICE server or public listener is configured.
+receive-only video track. The IPv6 trial and local game benchmark
+also accept one optional SCTP section for passive markers. A lossy, unordered
+data channel can carry a copy of the numeric marker. The first arrival arms
+one measurement. The authenticated WebSocket collects the exact frame ID
+even if video beats both echoes. This channel cannot send input, change
+settings or request refreshes. The default host uses no ICE server and
+listens on loopback.
 An optional same-origin WebSocket serves measurements, input and speaker
-packets for both video transports. The first message must present the bearer
+packets. The first message must present the bearer
 and current session ID within three seconds. It allows one socket per video
-session. A five-second missing heartbeat closes the socket. Session teardown
-revokes it. No keys or audio samples are logged.
-The HTTP fallback sends a length-prefixed Annex B stream and draws decoded frames
-on a canvas. Its 16-byte header is defined in crates/sunrise-web/src/frames.rs.
-A zero-length record ends the HTTP stream with a one-byte error category.
-Detailed error messages stay on the host. Both authenticated transports return
+session. Missing heartbeats close the socket after two seconds during
+active pinned game or IPv6 desktop control and five seconds otherwise. Session teardown revokes
+it. No keys or audio samples are logged.
+
+The authenticated WebRTC offer returns
 HTTP 423 before capture when Windows reports WTSDisconnected for the host's
 own session. The stop route remains available. Test video replay skips the check.
 
 The viewer waits up to four seconds for pending signaling cleanup before a new
-attempt. Both transports share a session lease. The capture thread separately
+attempt. A session lease limits playback to one viewer. The capture thread separately
 owns an exclusive permit through encoder teardown, with a bounded wait for a
 new worker. Start a new host to revoke a link.

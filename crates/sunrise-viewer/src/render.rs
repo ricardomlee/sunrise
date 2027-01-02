@@ -10,8 +10,47 @@ use web_sys::{
 fn toggle() -> HtmlInputElement {
     element("rtc-fast").unchecked_into()
 }
-fn canvas() -> HtmlCanvasElement {
+pub(super) fn canvas() -> HtmlCanvasElement {
     element("rtc-canvas").unchecked_into()
+}
+
+// A presentation choice only. Keep one decoded surface at source size and
+// constrain its CSS box in physical pixels without cropping small screens.
+pub(super) fn fit_picture() {
+    let v = video();
+    let (w, h) = (v.video_width(), v.video_height());
+    let stage = element("stage");
+    let native = element("pixel-fit")
+        .unchecked_into::<HtmlInputElement>()
+        .checked();
+    let dpr = window().device_pixel_ratio();
+    if w == 0 || h == 0 || !dpr.is_finite() || dpr <= 0. {
+        let _ = stage.remove_attribute("data-native-pixels");
+        show("scale-row", false);
+        return;
+    }
+    if native {
+        let style = stage.unchecked_ref::<web_sys::HtmlElement>().style();
+        let _ = style.set_property("--picture-w", &format!("{}px", w as f64 / dpr));
+        let _ = style.set_property("--picture-h", &format!("{}px", h as f64 / dpr));
+        let _ = stage.set_attribute("data-native-pixels", "");
+    } else {
+        let _ = stage.remove_attribute("data-native-pixels");
+    }
+    if !element("panel").has_attribute("hidden") {
+        let r = stage.get_bounding_client_rect();
+        let fit = (r.width() / w as f64).min(r.height() / h as f64) * dpr;
+        let ratio = if native { fit.min(1.) } else { fit };
+        let label = if (ratio - 1.).abs() < 0.001 {
+            "原始像素"
+        } else if ratio < 1. {
+            "缩小"
+        } else {
+            "放大"
+        };
+        text("scale", &format!("{:.1}% · {label}", ratio * 100.));
+        show("scale-row", true);
+    }
 }
 
 // Manual, local-only probe. Read a single tiny sample from the original
@@ -32,7 +71,7 @@ pub(super) fn near_black() -> JsResult<bool> {
         .ok_or(JsValue::NULL)?
         .dyn_into::<CanvasRenderingContext2d>()?;
     ctx.draw_image_with_html_video_element_and_dw_and_dh(&v, 0., 0., 32., 18.)?;
-    let rgba = ctx.get_image_data(0., 0., 32., 18.)?.data();
+    let rgba = ctx.get_image_data(0, 0, 32, 18)?.data();
     // Tolerate compression noise and a few bright cursor pixels. A very
     // dark scene can also match, so never act on this hint automatically.
     Ok(rgba
@@ -55,6 +94,7 @@ struct Progress {
     failed: Cell<bool>,
     last: Cell<f64>,
     frames: Cell<u32>,
+    lag: Cell<stall::RtpLag>,
 }
 
 pub(super) struct Surface {
@@ -88,7 +128,16 @@ impl Surface {
         let track = Track(source.clone());
         let init = Object::new();
         Reflect::set(&init, &"track".into(), &track.0)?;
-        Reflect::set(&init, &"maxBufferSize".into(), &1.into())?;
+        // Do not wait for a second picture. Allow one extra frame only
+        // for short bursts while the main thread is busy. The pump
+        // consumes it immediately without a timer or animation callback.
+        let depth =
+            if element("app").has_attribute("data-vdd") && selected_quality().ends_with("120") {
+                2
+            } else {
+                1
+            };
+        Reflect::set(&init, &"maxBufferSize".into(), &depth.into())?;
         let processor = Reflect::construct(&ctor, &Array::of1(&init))?;
         let stream = Reflect::get(&processor, &"readable".into())?.dyn_into::<ReadableStream>()?;
         let node = canvas();
@@ -126,21 +175,25 @@ async fn pump(
     ctx: &CanvasRenderingContext2d,
     meter: &performance::Monitor,
 ) -> JsResult<()> {
-    let mut task_start = now();
+    let clock = window().performance().unwrap();
+    let done = JsValue::from_str("done");
+    let value = JsValue::from_str("value");
+    let mut task_start = clock.now();
     let mut previous = task_start;
     let mut sample_start = task_start;
+    let vdd = element("app").has_attribute("data-vdd");
     let mut busy = 0.;
     while !state.stopped.get() {
         let result = JsFuture::from(reader.read()).await?;
-        if Reflect::get(&result, &"done".into())?.is_truthy() {
+        if Reflect::get(&result, &done)?.is_truthy() {
             break;
         }
-        let frame = Reflect::get(&result, &"value".into())?.dyn_into::<VideoFrame>()?;
+        let frame = Reflect::get(&result, &value)?.dyn_into::<VideoFrame>()?;
         if state.stopped.get() {
             frame.close();
             break;
         }
-        let start = now();
+        let start = clock.now();
         if start - previous > 1. {
             task_start = start;
         }
@@ -149,9 +202,20 @@ async fn pump(
             node.set_height(frame.display_height());
         }
         let result = ctx.draw_image_with_video_frame(&frame, 0., 0.);
-        let end = now();
+        let end = clock.now();
         if result.is_ok() && meter.active() {
             meter.drawn(&frame, start, end);
+        }
+        // No extra metadata calls at normal playback rates. Discard the
+        // entire slow run on a fresh burst or when timestamps are absent.
+        if vdd {
+            if end - state.last.get() >= 50. && !doc().hidden() {
+                let mut lag = state.lag.get();
+                lag.draw(end, performance::frame_rtp(&frame));
+                state.lag.set(lag);
+            } else {
+                state.lag.set(stall::RtpLag::default());
+            }
         }
         frame.close();
         result?;
@@ -185,13 +249,26 @@ async fn pump(
                 }
             });
             JsFuture::from(turn).await?;
-            task_start = now();
+            task_start = clock.now();
         }
     }
     Ok(())
 }
 
 impl App {
+    pub(super) fn clear_canvas_lag(&self) {
+        if let Some(s) = self.surface.borrow().as_ref() {
+            s.progress.lag.set(stall::RtpLag::default());
+        }
+    }
+
+    pub(super) fn canvas_lag_since(&self, now: f64) -> Option<f64> {
+        self.surface
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.progress.lag.get().behind_since(now))
+    }
+
     pub(super) fn clear_surface(&self) {
         self.surface.take();
         show("rtc-choice", false);
@@ -220,9 +297,17 @@ impl App {
         self.remote.notify("自绘不可用或过慢，已切回原生视频。");
     }
 
-    pub(super) fn canvas_sample(&self, t: f64) -> Option<(u32, u32, u32, &'static str)> {
+    pub(super) fn canvas_sample(
+        &self,
+        t: f64,
+        native_advanced: bool,
+    ) -> Option<(u32, u32, u32, &'static str)> {
         let progress = self.surface.borrow().as_ref()?.progress.clone();
-        if progress.failed.get() || t - progress.last.get() > 1800. {
+        // When both sinks stop, let the VDD watchdog recover the source.
+        // Only switch renderers if native playback is still advancing.
+        if (progress.failed.get() || t - progress.last.get() > 1800.)
+            && (native_advanced || !element("app").has_attribute("data-vdd"))
+        {
             self.native_only();
             return None;
         }
@@ -240,21 +325,39 @@ impl App {
 }
 
 pub(super) fn profile_changed() {
-    // Preserve native playback for the 60 fps comparison. The user can
-    // switch sinks on either game profile without changing the encoder.
+    // Keep native playback on the lightweight 60 fps direct path.
+    // Detail and high refresh can draw immediately if supported.
     toggle().set_checked(
-        quality().value() == "game120" && element("app").has_attribute("data-trial-ms"),
+        matches!(
+            quality().value().as_str(),
+            "detail60" | "detail120" | "game120"
+        ) && (element("app").has_attribute("data-trial-ms")
+            || element("app").has_attribute("data-vdd")),
     );
 }
 
 pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
+    event(&element("pixel-fit"), "change", fit_picture)?;
+    event(&window(), "resize", fit_picture)?;
+    event(&element("video"), "resize", fit_picture)?;
+    if element("app").has_attribute("data-vdd") {
+        let select = quality();
+        while let Some(option) = select.query_selector("option:not([value^=game])")? {
+            option.remove();
+        }
+        // Local measurement hosts keep their explicit 120 Hz baseline.
+        if element("app").has_attribute("data-desktop") {
+            display::install(app)?;
+        } else if element("app").has_attribute("data-local-display") {
+            select.set_value("game60");
+        } else {
+            select.set_value("game120");
+        }
+        profile_changed();
+    }
     let a = app.clone();
     event(&toggle(), "change", move || {
-        if a.link
-            .borrow()
-            .as_ref()
-            .is_some_and(|l| l.live && l.http.is_none())
-        {
+        if a.link.borrow().as_ref().is_some_and(|l| l.live) {
             a.select_surface();
         }
     })?;

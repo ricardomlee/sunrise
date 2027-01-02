@@ -1,0 +1,17 @@
+<!-- Draft for the sunrise-signing-input workflow artifact. No signing credentials. -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <pe-file path="sunrise-web.exe" product-name="Sunrise" product-version="0.1.0"
+             original-filename="sunrise-web.exe" file-version="0.1.0.0">
+      <authenticode-sign/>
+    </pe-file>
+    <pe-file path="driver/sunrise-vdd-setup.exe" product-name="Sunrise" product-version="0.1.0"
+             original-filename="sunrise-vdd-setup.exe" file-version="0.1.0.0">
+      <authenticode-sign/>
+    </pe-file>
+    <!-- Preserve the exact DLL and INF covered by this catalog. -->
+    <catalog-file path="driver/SunriseVdd.cat">
+      <authenticode-sign/>
+    </catalog-file>
+  </zip-file>
+</artifact-configuration>

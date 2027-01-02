@@ -1,0 +1,76 @@
+# Sunrise 0.1.0 · Windows x64 桌面预发布包
+
+用 Chrome 或 Edge 打开自己的 Windows 桌面。默认自动选择虚拟屏分辨率和刷新率，以 60 fps、均衡画质串流。
+
+## 开始之前
+
+- 使用已登录、已解锁的本机控制台。当前 Windows 桌面的所有内容都会出现在串流里。
+- 主机需要 Windows 11 x64（版本号 22621 或更高）、支持 H.264 NVENC 的 NVIDIA 显卡。启动公网桌面时，Sunrise 虚拟屏须为唯一活动显示器。安装驱动不会自动停用其他显示器。
+- 使用 Windows x64、标准安装位置的 PowerShell 7.4 或更高版本。公网进程以当前用户普通权限运行。采集和可选的管理员输入进程在同一会话单独运行，启动时需在主机确认 UAC。
+- 主机和客户端需要可直连的 IPv6。域名的 AAAA 记录直接指向主机本地的公网 IPv6。网络须允许该地址的 TCP 和 UDP 48443。启动器不会修改防火墙、安装服务或设置开机启动。
+- 从可信来源核对整个 ZIP 的 SHA-256，解压到仅可信用户能修改的目录。包内校验用于发现损坏。请勿在来源不明的脚本上确认 UAC。参阅 [Code signing policy](code-signing.md) 了解签名、隐私和卸载说明。
+- **如果包内有 UNSIGNED.md**，主程序、安装工具和驱动均未签名。请先阅读该文件。仅在已有兼容驱动时使用桌面功能，跳过安装步骤。没有驱动的用户可以等待签名版。
+
+## 检查或安装虚拟屏
+
+在解压目录中用普通权限运行以下检查。它们不会开启端口、安装驱动、添加信任或重启电脑。
+
+```powershell
+.\Start-Sunrise.ps1 -CheckOnly
+.\Install-SunriseVdd.ps1
+```
+
+显示 `Already installed.` 即可跳到启动。标有 `local-test` 的包仅供已信任对应测试证书的开发机使用。其他机器请使用适用于该主机的正式签名驱动包。不要为安装关闭 Windows 签名验证。
+
+首次安装或升级时，先停止 Sunrise，保存工作并备好旧驱动。仅在本机管理员 PowerShell 中执行 `.\Install-SunriseVdd.ps1 -Install`。可能短暂黑屏。工具只匹配 Sunrise 的设备 ID，不会强制降级或自动重启。若 Windows 提示重启，请先在本机处理，随后再次检查。出现问题时，停止 Sunrise，在设备管理器中找到 Sunrise 虚拟显示适配器，使用“回退驱动程序”或选择已保存的旧版。不要卸载显卡驱动。
+
+## 选择画面
+
+**设置** 中的分辨率和刷新率控制 Windows 虚拟屏。支持 16 种尺寸，包括 2560 × 1440、3840 × 2160 和 1920 × 1200、2560 × 1600、3840 × 2400 等 16:10 尺寸。可选 60、75、90、120、144 或 165 Hz。自动模式根据屏幕像素和浏览器绘制间隔估算。浏览器缩放、省电或后台限速可能影响估算，可手动指定。
+
+**串流帧率** 单独选择 60 或 120 fps。60 Hz 笔记本建议先用 60 fps 和屏幕采集。需要更低采集延迟时可选 IddCx 直出。虚拟屏 120 Hz 配 60 fps 有效，反过来 60 Hz 不能产生每秒 120 张不同画面。游戏、显卡和带宽都会影响实际帧率。
+
+选择直出优先时，如果虚拟屏刷新率高于串流帧率且两者不能整除，例如 144 Hz 配 120 fps，主机会用 WGC 按指定速率采集。60 Hz 配 60 fps、120 Hz 配 60 或 120 fps 保留直出路径。
+
+点 **应用并重连** 后，桌面可能闪烁，游戏窗口也可能重新布局。可在 **信息** 核对主机虚拟屏和收到的画面。浏览器只保存成功播放的选项。断开后约 10 秒内重连会保留模式，之后会尝试恢复原模式。若会话、设备或显示布局变更，主机会放弃恢复，避免误改其他屏幕。
+
+## 启动
+
+从解压目录打开普通权限 PowerShell。
+
+```powershell
+$domain = 'desk.example.com'   # 换成自己的域名
+$ip = Read-Host '输入本机公网 IPv6 地址'
+.\Start-Sunrise.ps1 -Domain $domain -IPv6 $ip -Audio
+```
+
+启动前请将域名证书链和对应的未加密私钥合并到 `%LOCALAPPDATA%\Sunrise\<域名>\tls.pem`，仅允许可信账户读取。已有证书的主机可直接使用。需要签发证书时，参见下方的可选步骤。
+
+在另一个普通权限 PowerShell 窗口中，运行 `.\scripts\pair-device.ps1 -Domain desk.example.com`。客户端打开 `https://desk.example.com:48443/`，选择 **配对新设备**，在 10 分钟内输入本机显示的一次性配对码，然后设置通行密钥。示例域名请换成自己的域名。
+
+键鼠默认可用，须在页面点击启用。加 `-ViewOnly` 可限制为观看。已安装兼容 ViGEmBus 的主机可加 `-Gamepad`，将浏览器手柄映射为 Xbox 手柄。按 Ctrl+C 停止本次服务。升级或回退时先停止进程，再从另一份解压目录启动整套程序。请勿混用不同版本的网页和本机进程。
+
+## 可选的管理员输入
+
+首次在本机运行 `.\scripts\set-admin-password.ps1` 设置独立的 Sunrise 口令。该工具会请求 UAC 确认，并在 Program Files 下建立受限应用目录。启动时加 `-AdminInput`。在浏览器的 **设置 → 管理** 中输入口令，个人设备可勾选 **记住本浏览器的管理员授权** 后点 **启用**。
+
+授权跟随该浏览器配置和该次通行密钥配对。再次登录后点 **启用管理员控制** 即可。**取消授权** 会释放控制。重设本机口令会让全部已记住的授权失效。设备遗失时，从另一设备的 **可信设备** 撤销相应通行密钥。
+
+只支持同一用户、同一普通桌面中的管理员窗口。UAC、安全桌面和 SYSTEM 窗口仍需在主机处理。远程右键点击 NVIDIA 通知图标或未能识别的通知图标时会跳过该次点击，避免菜单占用鼠标。
+
+## 可选的域名证书自动续期
+
+若使用 Cloudflare 托管 DNS，可在本机单独配置仅限该区域的 DNS 编辑令牌。以下命令需分别执行并检查结果。配置工具会要求确认签发条款。测试签发不会替换线上证书。最后一步会创建当前用户的续期计划任务。使用其他证书管理器时跳过此节。
+
+```powershell
+$domain = 'desk.example.com'
+$certs = Join-Path $env:LOCALAPPDATA 'Sunrise\Certificates'
+New-Item -ItemType Directory -Force -Path $certs | Out-Null
+Save-PSResource Posh-ACME -Version 4.37.1 -Path $certs -Repository PSGallery
+.\scripts\configure-certificate.ps1 -Domain $domain
+.\scripts\renew-certificate.ps1 -Domain $domain -Staging
+.\scripts\renew-certificate.ps1 -Domain $domain
+.\scripts\schedule-certificate.ps1 -Domain $domain
+```
+
+请保护用于配置的 Windows 账户及其应用数据。同一账户下运行的程序能够访问这些材料。

@@ -1621,12 +1621,43 @@ mod native_nvenc_impl {
     pub(crate) struct GameTexture {
         stage: NvencInputStage,
         size: (u32, u32),
+        downscale: Option<Bgra8GpuConverter>,
     }
 
     #[allow(dead_code)]
     impl GameTexture {
-        pub(crate) fn bgra(&self) -> &ID3D11Texture2D {
-            self.stage.texture()
+        /// Register one persistent output with NVENC. Never reinterpret
+        /// an SDR desktop as linear HDR or upscale a smaller source.
+        pub(crate) fn output(&mut self, requested: Option<(u32, u32)>) -> Result<&ID3D11Texture2D> {
+            if let Some((w, h)) = requested.filter(|&size| size != self.size) {
+                // Only the legacy 1080p desktop has a scaled profile.
+                // Native mode requests always encode at the capture size.
+                anyhow::ensure!(
+                    self.size == (1920, 1080) && matches!((w, h), (1280, 720) | (1600, 900)),
+                    "unsupported GPU resize"
+                );
+                let NvencInputStage::Copy(input) = &self.stage else {
+                    bail!("expected SDR desktop texture")
+                };
+                self.downscale = Some(Bgra8GpuConverter::new(
+                    &input.device,
+                    &input.context,
+                    w,
+                    h,
+                    true,
+                )?);
+            }
+            Ok(self
+                .downscale
+                .as_ref()
+                .map_or(self.stage.texture(), |c| &c.output_texture))
+        }
+
+        pub(crate) fn prepare(&self) -> Result<()> {
+            if let Some(c) = &self.downscale {
+                c.convert(self.stage.texture())?;
+            }
+            Ok(())
         }
         pub(crate) fn update(
             slot: &mut Option<Self>,
@@ -1644,6 +1675,7 @@ mod native_nvenc_impl {
                 Some(t) if t.size != size => bail!("WGC display size changed"),
                 Some(t) => t,
                 None => slot.insert(Self {
+                    downscale: None,
                     stage: NvencInputStage::Copy(D3D11CopyFrameBuffer::new(
                         frame.device(),
                         frame.device_context(),
@@ -1741,7 +1773,7 @@ mod native_nvenc_impl {
         ) -> Result<Self> {
             if needs_bgra_gpu_conversion(source_format) {
                 Ok(Self::Convert(Bgra8GpuConverter::new(
-                    device, context, width, height,
+                    device, context, width, height, false,
                 )?))
             } else {
                 Ok(Self::Copy(D3D11CopyFrameBuffer::new(
@@ -1932,6 +1964,7 @@ mod native_nvenc_impl {
             context: &ID3D11DeviceContext,
             width: u32,
             height: u32,
+            resize_sdr: bool,
         ) -> Result<Self> {
             let mut output_texture = None;
             let texture_desc = D3D11_TEXTURE2D_DESC {
@@ -1974,7 +2007,9 @@ mod native_nvenc_impl {
             .context("failed to compile GPU conversion vertex shader")?;
             let pixel_bytecode = compile_shader(
                 GPU_CONVERTER_HLSL,
-                c"ps_main".as_ptr().cast(),
+                if resize_sdr { c"ps_scale" } else { c"ps_main" }
+                    .as_ptr()
+                    .cast(),
                 c"ps_5_0".as_ptr().cast(),
             )
             .context("failed to compile GPU conversion pixel shader")?;
@@ -2387,6 +2422,10 @@ VsOut vs_main(uint vertex_id : SV_VertexID) {
 
 Texture2D<float4> source_texture : register(t0);
 SamplerState source_sampler : register(s0);
+
+float4 ps_scale(VsOut input) : SV_Target {
+    return float4(source_texture.Sample(source_sampler, input.uv).rgb, 1.0);
+}
 
 float4 ps_main(VsOut input) : SV_Target {
     float4 color = source_texture.Sample(source_sampler, input.uv);

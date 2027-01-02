@@ -158,10 +158,9 @@ impl Device {
                 size,
                 None,
                 Some(&mut op),
-            ) {
-                if e.code() != ERROR_IO_PENDING.to_hresult() {
-                    return Err(e.into());
-                }
+            ) && e.code() != ERROR_IO_PENDING.to_hresult()
+            {
+                return Err(e.into());
             }
             if let Err(wait) = GetOverlappedResultEx(file, &op, &mut bytes, timeout, false) {
                 let _ = CancelIoEx(file, Some(&op));

@@ -1,13 +1,13 @@
-# Windows x64. Prerequisites: Rust, wasm32-unknown-unknown, wasm-bindgen-cli 0.2.105.
+# Windows x64. Prerequisites: Rust, wasm32-unknown-unknown, wasm-bindgen-cli 0.2.121.
 [CmdletBinding()]
-param()
+param([switch]$DesktopRelease)
 $ErrorActionPreference = "Stop"
 $previousViewer = $env:SUNRISE_VIEWER_DIR
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
     $bindgenVersion = & wasm-bindgen --version
-    if ($LASTEXITCODE -ne 0 -or $bindgenVersion -ne 'wasm-bindgen 0.2.105') {
-        throw "Use wasm-bindgen-cli 0.2.105 to match Cargo.lock"
+    if ($LASTEXITCODE -ne 0 -or $bindgenVersion -ne 'wasm-bindgen 0.2.121') {
+        throw "Use wasm-bindgen-cli 0.2.121 to match Cargo.lock"
     }
     $metadata = & cargo metadata --no-deps --format-version 1 --locked
     if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed" }
@@ -19,7 +19,13 @@ try {
     & wasm-bindgen --target web --no-typescript --out-name viewer --out-dir $viewerDir $wasm
     if ($LASTEXITCODE -ne 0) { throw "WASM bindings failed" }
     $env:SUNRISE_VIEWER_DIR = $viewerDir
-    & cargo build --locked --release -p sunrise-web --features native-nvenc
+    $features = if ($DesktopRelease) { 'desktop-release' } else { 'native-nvenc' }
+    if($DesktopRelease){
+        $res=& "$PSScriptRoot\build-version.ps1" -FileName sunrise-web.exe -OutputDirectory $targetDir
+        & cargo rustc --locked --release -p sunrise-web --bin sunrise-web --features $features -- -C "link-arg=$res"
+    } else {
+        & cargo build --locked --release -p sunrise-web --features $features
+    }
     if ($LASTEXITCODE -ne 0) { throw "Host build failed" }
     Write-Host (Join-Path $targetDir "release/sunrise-web.exe")
 } finally {

@@ -10,21 +10,22 @@ rust-version.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wasm-bindgen = "=0.2.105"
-wasm-bindgen-futures = "=0.4.55"
-js-sys = "=0.3.82"
-web-sys = { version = "=0.3.82", features = [
+wasm-bindgen = "=0.2.121"
+wasm-bindgen-futures = "=0.4.71"
+js-sys = "=0.3.98"
+web-sys = { version = "=0.3.98", features = [
+  "Navigator", "Gamepad", "GamepadButton", "GamepadMappingType",
   "WebSocket", "BinaryType", "MessageEvent", "DomRect", "HtmlSelectElement", "Node",
   "MouseEvent", "WheelEvent", "PointerEvent", "FocusEvent", "EventListenerOptions", "AddEventListenerOptions",
   "BaseAudioContext", "AudioContext", "AudioContextState", "AudioDestinationNode", "AudioBuffer",
   "AudioBufferSourceNode", "AudioScheduledSourceNode", "GainNode", "AudioParam", "AudioNode",
-  "Document", "Element", "Event", "EventTarget", "Headers", "HtmlElement", "HtmlInputElement",
+  "Document", "Element", "Event", "EventTarget", "Headers", "HtmlElement", "HtmlInputElement", "CssStyleDeclaration",
   "HtmlMediaElement", "HtmlVideoElement", "KeyboardEvent", "Location", "MediaStream", "MediaStreamTrack",
   "Request", "RequestInit", "Response", "RtcPeerConnection", "RtcPeerConnectionState",
+  "RtcDataChannel", "RtcDataChannelInit", "RtcDataChannelState",
   "RtcRtpReceiver", "RtcRtpTransceiver", "RtcRtpTransceiverDirection", "RtcRtpTransceiverInit", "RtcSdpType",
   "RtcSessionDescription", "RtcSessionDescriptionInit", "RtcTrackEvent", "Window", "History",
-  "RtcIceGatheringState", "Performance", "VideoPlaybackQuality",
-  "AbortController", "AbortSignal", "ReadableStream", "ReadableStreamDefaultReader", "VideoDecoder",
-  "VideoDecoderConfig", "VideoDecoderInit", "EncodedVideoChunk", "EncodedVideoChunkInit",
-  "EncodedVideoChunkType", "VideoFrame", "CanvasRenderingContext2d", "HtmlCanvasElement", "ImageData",
+  "RtcIceGatheringState", "Performance", "VideoPlaybackQuality", "Storage", "Screen",
+  "ReadableStream", "ReadableStreamDefaultReader",
+  "VideoFrame", "CanvasRenderingContext2d", "HtmlCanvasElement", "ImageData",
 ] }
