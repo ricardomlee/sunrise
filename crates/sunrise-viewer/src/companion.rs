@@ -502,12 +502,8 @@ impl Remote {
                 };
                 text("access", &format!("{controls}{speakers}"));
             }
-            ["display", size, hz]
-                if element("app").has_attribute("data-desktop") && display::actual(size, hz) =>
-            {
-                self.notify(
-                    &format!("主机当前为 {} · {hz} Hz。全屏游戏可能覆盖虚拟屏设置，可在游戏内选择相同分辨率或无边框窗口。",size.replace('x', " × ")),
-                );
+            ["display", size, hz] if element("app").has_attribute("data-desktop") => {
+                display::actual(size, hz);
             }
             ["adapt", max, phase] if element("app").has_attribute("data-desktop") => {
                 display::status(max, phase)

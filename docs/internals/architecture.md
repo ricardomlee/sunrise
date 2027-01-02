@@ -155,7 +155,12 @@ Retain the compile-time check whenever the table changes.
 
 Automatic selection considers physical pixel dimensions and observed frame cadence.
 Browser zoom, power saving and background throttling can affect estimates.
-Manual mode must still match an advertised tuple.
+The default selects 120 fps when the nearest measured display tier is at
+least 120 Hz and 60 fps otherwise, including when measurement is unavailable.
+Store automatic choices separately from the resolved offer. Resolve the fps
+before codec selection. The requested display Hz always equals stream fps.
+If the game replaces the swap chain, follow the actual mode on that same
+output and keep the encoder target. A display switch may pause delivery.
 A stream at 60 fps can sample a display running at 120 Hz.
 A 144 Hz display feeding 120 fps has no integer sampling ratio.
 With VDD 0.3.0.4 or later the producer uses the nearest display arrival to each
@@ -173,12 +178,13 @@ Matched modes and 120 Hz to 60 fps retain the native fast path.
 | --- | --- |
 | `x-sunrise-quality` | Profile and stream rate |
 | `x-sunrise-resolution` | Requested native size |
-| `x-sunrise-hz` | Requested native refresh rate |
+| `x-sunrise-hz` | Display rate derived from the profile, retained for wire compatibility |
 
 A desktop offer must include a complete valid display tuple.
 The direct profiles are `game60` and `game120`.
 Older clients can send detail60 and detail120 as aliases for the corresponding direct rate.
-Reject contradictory or duplicated headers before taking the lease.
+Validate size and refresh against the supported tuples. Normalize a valid legacy
+refresh preference to the profile fps and reject duplicate or malformed headers.
 Return the actual display mode to the viewer.
 Store preferences after successful playback.
 
@@ -251,7 +257,8 @@ and HEVC uses 2. READ and STOP must match the original codec.
 The reply's first DWORD is 2 with the codec ID in the high word, including
 empty replies. This preserves legacy H.264 clients. Validate the tag and
 complete access unit before delivery. Reopening preserves the codec.
-Follow mode pins the current sole display even on the first open.
+A transport retry or unchanged tab resume sends `x-sunrise-display: follow`
+to pin the current sole display without undoing an in-game mode switch.
 It never requests a mode switch. Reopen always respects the current mode.
 Web SDR uses P3 on a 60 fps device profile and P2 on a 120 fps device profile.
 The direct producer tags the output with Web SDR color metadata.

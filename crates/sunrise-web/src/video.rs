@@ -43,10 +43,9 @@ pub enum Quality {
     Local {
         fps: u32,
     },
-    Native {
-        mode: crate::modes::Mode,
-        fps: u32,
-    },
+    // Only the initial request is coupled. A game can subsequently change
+    // the actual VDD mode without changing the negotiated encoder rate.
+    Native(crate::modes::Mode),
 }
 impl Quality {
     pub fn negotiate(
@@ -69,17 +68,18 @@ impl Quality {
         if !desktop {
             return None;
         }
-        let mode = crate::modes::Mode::parse(
+        let mut mode = crate::modes::Mode::parse(
             std::str::from_utf8(resolution?).ok()?,
             std::str::from_utf8(hz).ok()?,
         )?;
-        // Accept older clients' profile names as rate aliases only.
-        let fps = match profile {
+        // Validate the legacy Hz field above, then normalize it. Older
+        // clients may still send a separate saved display preference.
+        mode.hz = match profile {
             b"game60" | b"detail60" => 60,
             b"game120" | b"detail120" => 120,
             _ => return None,
         };
-        Some(Self::Native { mode, fps })
+        Some(Self::Native(mode))
     }
 
     pub fn game(self) -> bool {
@@ -89,7 +89,7 @@ impl Quality {
         Some(match self {
             Self::Host => return None,
             Self::Local { fps } => (fps, if fps == 120 { 45_000_000 } else { 24_000_000 }),
-            Self::Native { mode, fps } => (fps, mode.budget(true, fps) * 1_000_000),
+            Self::Native(mode) => (mode.hz, mode.budget(true, mode.hz) * 1_000_000),
         })
     }
 }
@@ -154,7 +154,7 @@ impl Stream {
     pub fn game120(&self) -> bool {
         matches!(
             self.quality,
-            Quality::Local { fps: 120 } | Quality::Native { fps: 120, .. }
+            Quality::Local { fps: 120 } | Quality::Native(crate::modes::Mode { hz: 120, .. })
         )
     }
 
@@ -176,8 +176,8 @@ impl Stream {
         let network = desktop.filter(|_| max > 0).map(|settings| {
             let net = crate::network::Network::new(max, settings, codec);
             match quality {
-                Quality::Native { mode, fps } => {
-                    net.with_mode_budget(mode.budget(false, fps) * 1_000_000)
+                Quality::Native(mode) => {
+                    net.with_mode_budget(mode.budget(false, mode.hz) * 1_000_000)
                 }
                 _ => net,
             }
@@ -437,19 +437,27 @@ impl Feed {
 struct Recovery {
     since: Option<Instant>,
     failures: u32,
+    was_streaming: bool,
 }
 #[cfg(any(test, all(windows, feature = "native-nvenc")))]
 impl Recovery {
     fn retry(&mut self, now: Instant, progress: bool) -> Option<(u32, Duration)> {
         if progress {
-            *self = Self::default();
+            *self = Self {
+                was_streaming: true,
+                ..Self::default()
+            };
         }
         let since = *self.since.get_or_insert(now);
         let remaining = Duration::from_secs(7).checked_sub(now.saturating_duration_since(since))?;
         if remaining.is_zero() {
             return None;
         }
-        let delay = Duration::from_millis(16 << self.failures.min(4));
+        // Windows can replace the swap chain between two OPEN attempts.
+        // Avoid a 256 ms blind spot immediately after a live modeset.
+        // Keep the slower backoff for unavailable devices and cold starts.
+        let fast = self.was_streaming && now.duration_since(since) < Duration::from_millis(650);
+        let delay = Duration::from_millis(16 << self.failures.min(if fast { 1 } else { 4 }));
         self.failures += 1;
         Some((self.failures, delay.min(remaining)))
     }
@@ -506,7 +514,7 @@ fn produce_vdd(
     let bitrate = stream.stats.bitrate.load(Ordering::Relaxed);
     // Negotiate once. Reopening must follow the game's current mode, not
     // fight exclusive fullscreen by reapplying the browser's preference.
-    let negotiated = if let Quality::Native { mode, .. } = stream.quality {
+    let negotiated = if let Quality::Native(mode) = stream.quality {
         ensure!(
             kind == crate::vdd::Kind::Desktop,
             "dedicated desktop required"
@@ -674,7 +682,31 @@ mod tests {
     }
 
     #[test]
-    fn native_display_and_frame_rate_are_independent_and_desktop_only() {
+    fn live_display_switch_has_a_short_bounded_retry_window() {
+        let mut recovery = Recovery::default();
+        let start = Instant::now();
+        for ms in [0, 20, 70, 140, 275, 530, 649] {
+            let (_, wait) = recovery
+                .retry(start + Duration::from_millis(ms), ms == 0)
+                .unwrap();
+            assert!(wait <= Duration::from_millis(32));
+        }
+        assert_eq!(
+            recovery
+                .retry(start + Duration::from_millis(650), false)
+                .unwrap()
+                .1,
+            Duration::from_millis(256)
+        );
+        assert!(
+            recovery
+                .retry(start + Duration::from_secs(7), false)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn desktop_profile_controls_display_hz_even_with_stale_preferences() {
         for (p, fps) in [
             ("detail60", 60),
             ("detail120", 120),
@@ -698,10 +730,7 @@ mod tests {
                 assert!(q.game());
                 assert_eq!(
                     q,
-                    Quality::Native {
-                        mode: crate::modes::Mode::parse(size, hz).unwrap(),
-                        fps
-                    }
+                    Quality::Native(crate::modes::Mode::parse(size, &fps.to_string()).unwrap())
                 );
                 assert_eq!(q.settings().unwrap().0, fps);
                 assert!(make(false).is_none());

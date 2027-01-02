@@ -61,6 +61,10 @@ fn desktop_video_loopback() -> Result<()> {
             ..Default::default()
         })
     } else {
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .try_init();
         vdd::split::worker(role.parse()?, None, true)
     }
 }

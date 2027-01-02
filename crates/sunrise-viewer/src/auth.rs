@@ -144,8 +144,9 @@ pub(super) fn remember(app: &App, session: &str) {
         set(&state, "quality", &selected_quality().into())?;
         if let Some(choice) = element("resolution").get_attribute("data-choice") {
             set(&state, "resolution", &choice.into())?;
-            if let Some(hz) = element("refresh").get_attribute("data-choice") {
-                set(&state, "refresh", &hz.into())?;
+            set(&state, "pixels", &display::current().into())?;
+            if let Some(fps) = element("stream-fps").get_attribute("data-choice") {
+                set(&state, "fps", &fps.into())?;
             }
         }
         window().history()?.replace_state(&state, "")
@@ -214,21 +215,24 @@ pub(super) fn restore(app: &Rc<App>, state: JsValue) {
             text("hint", "已登录，点「重新连接」继续。");
             return;
         }
-        if let Ok(profile) = string(&state, "quality") {
+        if let Ok(choice) = string(&state, "resolution") {
+            display::restore_choice(&choice);
+            // Preserve the automatic choice across a reload, not just its
+            // last measured rate. Old tabs only recorded the resolved profile.
+            if let Ok(fps) = string(&state, "fps").or_else(|_| string(&state, "quality")) {
+                display::restore_fps(&fps);
+            }
+            if let (Ok(pixels), Ok(profile)) = (string(&state, "pixels"), string(&state, "quality"))
+            {
+                display::resume(&pixels, &profile);
+            }
+        } else if let Ok(profile) = string(&state, "quality") {
             let options = quality();
             let current = options.value();
             options.set_value(&profile);
             if options.value().is_empty() {
                 options.set_value(&current);
             }
-        }
-        if let Ok(choice) = string(&state, "resolution") {
-            display::restore_choice(&choice);
-            if let Ok(hz) = string(&state, "refresh") {
-                display::restore_refresh(&hz);
-            }
-            display::sync_profile();
-            display::describe();
         }
         // pagehide may not have delivered /stop. Only this login's exact
         // previous media id can be closed. start_peer waits for the reply.

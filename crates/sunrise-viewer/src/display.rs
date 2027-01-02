@@ -3,12 +3,10 @@ use super::*;
 
 const CODEC: &str = "sunrise.desktop.codec";
 const PROFILE: &str = "sunrise.desktop.profile";
-const HZ: &str = "sunrise.desktop.refresh";
 const SIZE: &str = "sunrise.desktop.resolution";
 const LIMIT: &str = "sunrise.desktop.mbps";
 const PREFERENCE: &str = "sunrise.desktop.preference";
 const CHOICES: [&str; 3] = ["stable", "balanced", "quality"];
-const DEFAULT: &str = "game60";
 const FULL: &str = "1920x1080";
 
 fn selection() -> web_sys::HtmlSelectElement {
@@ -30,17 +28,20 @@ fn set_valid(id: &str, value: &str) {
 pub(super) fn restore_choice(value: &str) {
     set_valid("resolution", value)
 }
-pub(super) fn restore_refresh(value: &str) {
-    set_valid("refresh", value)
-}
-
-pub(super) fn sync_profile() {
-    let q = quality().value();
-    select("stream-fps").set_value(if q.ends_with("120") { "120" } else { "60" });
+pub(super) fn restore_fps(value: &str) {
+    set_valid(
+        "stream-fps",
+        match value {
+            "detail120" | "game120" | "120" => "120",
+            "detail60" | "game60" | "60" => "60",
+            _ => "auto",
+        },
+    );
+    sync_controls();
 }
 
 fn sync_controls() {
-    quality().set_value(&format!("game{}", select("stream-fps").value()));
+    quality().set_value(&format!("game{}", fps()));
     describe();
 }
 
@@ -62,28 +63,24 @@ fn automatic() -> String {
 
 fn resolved() -> String {
     let size = selection().value();
-    if matches!(size.as_str(), "auto" | "follow") {
-        automatic()
-    } else {
-        size
-    }
+    if size == "auto" { automatic() } else { size }
 }
 
 fn detected() -> String {
-    element("refresh")
+    element("stream-fps")
         .get_attribute("data-detected")
         .unwrap_or_else(|| "60".into())
 }
 
-fn hz() -> String {
-    let choice = select("refresh").value();
+fn fps() -> String {
+    let choice = select("stream-fps").value();
     if choice == "auto" { detected() } else { choice }
 }
 
 // rAF measures browser presentation cadence, which may be lower than the
 // physical display refresh. Never sample in a per-frame playback callback.
 fn measure() {
-    let target = element("refresh");
+    let target = element("stream-fps");
     if target.has_attribute("data-sampling") {
         return;
     }
@@ -107,18 +104,18 @@ fn measure() {
         }
         let _ = target.remove_attribute("data-sampling");
         if let Some(rate) = modes::measured_rate(&times) {
-            let _ = target.set_attribute("data-detected", &rate.to_string());
+            // Use the highest supported stream tier the client can present.
+            let _ = target.set_attribute("data-detected", if rate >= 120 { "120" } else { "60" });
         }
-        describe();
+        sync_controls();
     });
 }
 
 pub(super) async fn finish_measurement() {
-    let target = element("refresh");
+    let target = element("stream-fps");
     if !target.has_attribute("data-wait") {
         return;
     }
-    let _ = target.remove_attribute("data-wait");
     // First open can beat the initial sample on loopback. Bound that one
     // wait, including background tabs where requestAnimationFrame pauses.
     for _ in 0..14 {
@@ -130,36 +127,59 @@ pub(super) async fn finish_measurement() {
         });
         let _ = JsFuture::from(timeout).await;
     }
-    if !target.has_attribute("data-current") {
-        let _ = target.set_attribute("data-current", &detected());
+}
+
+// Freeze the same profile for codec selection, signaling and all retries.
+// A late measurement can update the menu, never an established stream.
+pub(super) fn finish_profile() {
+    let rate = element("stream-fps");
+    if rate.has_attribute("data-wait") {
+        let _ = rate.remove_attribute("data-wait");
+        let _ = element("quality").set_attribute("data-current", &format!("game{}", detected()));
     }
 }
 
-pub(super) fn current_hz() -> String {
-    element("refresh")
-        .get_attribute("data-current")
-        .unwrap_or_else(|| "60".into())
+pub(super) fn current_hz() -> &'static str {
+    if selected_quality() == "game120" {
+        "120"
+    } else {
+        "60"
+    }
 }
 
-pub(super) fn actual(size: &str, rate: &str) -> bool {
-    let Some(_) = modes::Mode::parse(size, rate) else {
-        return false;
-    };
+pub(super) fn actual(size: &str, rate: &str) {
+    if modes::Mode::parse(size, rate).is_none() {
+        return;
+    }
     text("source", "Sunrise 桌面 · IddCx");
+    let status = if current() == size && current_hz() == rate {
+        ""
+    } else {
+        " · 已适配"
+    };
     text(
         "native-size",
-        &format!("{} · {rate} Hz", size.replace('x', " × ")),
+        &format!("{} · {rate} Hz{status}", size.replace('x', " × ")),
     );
     show("native-row", true);
-    !following() && (current() != size || current_hz() != rate)
 }
 
+// Only recovery may preserve a game's current mode. A new request always
+// starts from the chosen size and fps, even if an old browser saved "follow".
 pub(super) fn following() -> bool {
-    element("resolution")
-        .get_attribute("data-choice")
-        .as_deref()
-        == Some("follow")
+    let size = element("resolution");
+    size.has_attribute("data-follow")
+        || size
+            .get_attribute("data-previous")
+            .is_some_and(|old| old == format!("{}:{}", current(), selected_quality()))
 }
+
+pub(super) fn resume(pixels: &str, profile: &str) {
+    // A tab may have moved to a different display before reload. Only
+    // preserve the game mode when the client's resolved request still fits.
+    let _ = element("resolution").set_attribute("data-resume", &format!("{pixels}:{profile}"));
+}
+
 pub(super) fn current() -> String {
     element("resolution")
         .get_attribute("data-current")
@@ -169,29 +189,35 @@ pub(super) fn current() -> String {
 pub(super) fn pending() -> bool {
     element("app").has_attribute("data-desktop")
         && (current() != resolved()
-            || current_hz() != hz()
-            || ["resolution", "refresh", "video-codec"].iter().any(|id| {
-                element(id).get_attribute("data-choice").as_deref()
-                    != Some(select(id).value().as_str())
-            }))
+            || current_hz() != fps()
+            || ["resolution", "stream-fps", "video-codec"]
+                .iter()
+                .any(|id| {
+                    element(id).get_attribute("data-choice").as_deref()
+                        != Some(select(id).value().as_str())
+                }))
 }
 
 pub(super) fn commit() {
     if element("app").has_attribute("data-desktop") {
         let _ = element("resolution").set_attribute("data-current", &resolved());
-        for id in ["resolution", "refresh", "video-codec"] {
+        for id in ["resolution", "stream-fps", "video-codec"] {
             let _ = element(id).set_attribute("data-choice", &select(id).value());
         }
-        let rate = element("refresh");
-        if select("refresh").value() == "auto"
+        let size = element("resolution");
+        let _ = size.remove_attribute("data-follow");
+        let _ = size.remove_attribute("data-previous");
+        if let Some(old) = size.get_attribute("data-resume") {
+            let _ = size.remove_attribute("data-resume");
+            let _ = size.set_attribute("data-previous", &old);
+        }
+        let rate = element("stream-fps");
+        let _ = rate.remove_attribute("data-wait");
+        if select("stream-fps").value() == "auto"
             && !rate.has_attribute("data-detected")
             && rate.has_attribute("data-sampling")
         {
-            let _ = rate.remove_attribute("data-current");
             let _ = rate.set_attribute("data-wait", "");
-        } else {
-            let _ = rate.set_attribute("data-current", &hz());
-            let _ = rate.remove_attribute("data-wait");
         }
         show("native-row", false);
         describe();
@@ -250,8 +276,6 @@ pub(super) fn describe() {
     if !element("app").has_attribute("data-desktop") {
         return;
     }
-    let follow = selection().value() == "follow";
-    show("refresh-row", !follow);
     if let Some((w, h)) = screen_pixels() {
         text("screen-size", &format!("{w} × {h}"));
         show("screen-row", true);
@@ -262,16 +286,11 @@ pub(super) fn describe() {
         "resolution-auto",
         &format!("自动 · {}", automatic().replace('x', " × ")),
     );
-    text("refresh-auto", &format!("自动 · 约 {} Hz", detected()));
-    let fps = if quality().value().ends_with("120") {
-        120
-    } else {
-        60
-    };
-    let Some(mode) = modes::Mode::parse(&resolved(), &hz()) else {
+    text("fps-auto", &format!("自动 · {} fps", detected()));
+    let Some(mode) = modes::Mode::parse(&resolved(), &fps()) else {
         return;
     };
-    let budget = mode.budget(true, fps);
+    let budget = mode.budget(true, mode.hz);
     let limit = cap().parse::<u32>().unwrap_or_default();
     let effective = if limit == 0 {
         budget
@@ -286,22 +305,16 @@ pub(super) fn describe() {
             _ => "兼顾清晰度和流畅度，网络波动后暂缓提速。",
         },
     );
+    let cap_info = if limit == 0 {
+        "码率自动调整。".to_owned()
+    } else {
+        format!("最高 {effective} Mbps。")
+    };
     text(
         "profile-info",
         &format!(
-            "{}{}",
-            if limit == 0 {
-                "自动上限随编码和偏好调整，连接后可在「信息」查看。".to_owned()
-            } else {
-                format!("最高 {effective} Mbps。")
-            },
-            if follow {
-                "保留游戏的实际分辨率和刷新率。串流帧率仍可单独选择。"
-            } else if mode.hz < fps {
-                "虚拟屏刷新率低于串流帧率，新画面数量受刷新率限制。"
-            } else {
-                "虚拟屏直出，串流帧率可独立设置。更改显示模式时画面可能短暂闪烁。"
-            }
+            "{cap_info}连接时同步至 {} Hz，游戏切屏时自动适配。",
+            mode.hz
         ),
     );
     let v = video();
@@ -329,14 +342,9 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
             &format!("{w} × {h} · {aspect}"),
         )?;
     }
-    let mut rates = modes::RATES.to_vec();
-    rates.sort_unstable();
-    for rate in rates {
-        option("refresh", &rate.to_string(), &format!("{rate} Hz"))?;
-    }
     show("quality-row", false);
     show("codec-row", true);
-    for id in ["stream-fps-row", "refresh-row", "resolution-row"] {
+    for id in ["stream-fps-row", "resolution-row"] {
         show(id, true);
     }
     show("profile-info", true);
@@ -353,17 +361,9 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
             .flatten()
             .and_then(|s| s.get_item(name).ok().flatten())
     };
-    quality().set_value(match get(PROFILE).as_deref() {
-        // Older viewers saved the capture path in the frame-rate preference.
-        Some("detail120" | "game120") => "game120",
-        _ => DEFAULT,
-    });
-    sync_profile();
+    restore_fps(get(PROFILE).as_deref().unwrap_or("auto"));
     if let Some(value) = get(CODEC) {
         set_valid("video-codec", &value);
-    }
-    if let Some(rate) = get(HZ) {
-        restore_refresh(&rate);
     }
     measure();
     if let Some(size) = get(SIZE) {
@@ -401,13 +401,8 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
         describe();
     })?;
     describe();
-    event(&element("quality"), "change", || {
-        sync_profile();
-        describe();
-    })?;
     event(&element("stream-fps"), "change", sync_controls)?;
     event(&element("video-codec"), "change", describe)?;
-    event(&element("refresh"), "change", describe)?;
     event(&element("resolution"), "change", describe)?;
     event(&element("video"), "resize", describe)?;
     event(&window(), "resize", || {
@@ -422,17 +417,19 @@ pub(super) fn remember() {
     if !element("app").has_attribute("data-desktop") {
         return;
     }
+    // A transport retry must not force a fullscreen game back to the
+    // display mode negotiated before it took ownership.
+    let _ = element("resolution").set_attribute("data-follow", "");
     if let Ok(Some(store)) = window().local_storage() {
-        let profile = selected_quality();
+        let _ = store.remove_item("sunrise.desktop.refresh");
         let choice = element("resolution")
             .get_attribute("data-choice")
             .unwrap_or_default();
-        let rate = element("refresh")
+        let profile = element("stream-fps")
             .get_attribute("data-choice")
             .unwrap_or_default();
         for (key, value, default) in [
-            (HZ, rate.as_str(), "auto"),
-            (PROFILE, profile.as_str(), DEFAULT),
+            (PROFILE, profile.as_str(), "auto"),
             (CODEC, codec_choice().as_str(), "auto"),
             (SIZE, choice.as_str(), "auto"),
         ] {

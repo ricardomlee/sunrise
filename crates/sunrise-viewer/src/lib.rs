@@ -285,7 +285,7 @@ fn post(
         if element("app").has_attribute("data-desktop") {
             request
                 .headers()
-                .set("x-sunrise-hz", &display::current_hz())?;
+                .set("x-sunrise-hz", display::current_hz())?;
             request
                 .headers()
                 .set("x-sunrise-resolution", &display::current())?;
@@ -582,6 +582,13 @@ impl App {
             JsFuture::from(peer.create_offer()).await?.unchecked_into();
         let sdp = offer.get_sdp().ok_or("浏览器没有返回 SDP。")?;
         let desktop = element("app").has_attribute("data-desktop");
+        if desktop {
+            display::finish_measurement().await;
+            if self.generation.get() != epoch {
+                return Ok(None);
+            }
+            display::finish_profile();
+        }
         let format = if desktop && !self.compatibility.get() {
             codec::choose(&sdp).await
         } else {
@@ -597,9 +604,6 @@ impl App {
             return Ok(Some("no_h264"));
         }
         JsFuture::from(peer.set_local_description(&offer)).await?;
-        if element("app").has_attribute("data-desktop") {
-            display::finish_measurement().await;
-        }
         if self.generation.get() != epoch {
             return Ok(None);
         }
@@ -708,7 +712,6 @@ impl App {
             #[cfg(feature = "bench")]
             Some("bench-iddcx-game") => "Sunrise 游戏实测",
             Some("native-vdd") => "Sunrise 虚拟屏",
-            #[cfg(feature = "bench")]
             #[cfg(feature = "bench")]
             Some("bench-window") => "WGC 窗口测试",
             Some("rdp") => "RDP 桌面",

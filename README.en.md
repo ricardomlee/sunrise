@@ -12,15 +12,15 @@ The browser needs no client installation, and the virtual display lets your PC r
 
 **Match the screen you play on.**
 The Sunrise IddCx virtual display offers 16 resolutions and six refresh rates from 60 to 165 Hz.
-Choose automatic matching or set the display mode yourself, including 16:10 sizes.
-Select 60 or 120 fps independently of the display. Starting with VDD 0.3.0.4, fractional ratios such as 144 Hz to 120 fps use frame selection before encoding.
+By default Sunrise matches the client screen. You can also choose a resolution and frame rate manually.
+Selecting 60 or 120 fps sets the virtual display to 60 or 120 Hz respectively. If a fullscreen game changes the mode, capture adapts on the same connection.
 For example, try 3840 × 2160 at 60 fps on a TV or 2560 × 1440 at 120 fps on a high-refresh laptop.
 The packaged host uses direct Sunrise VDD output only. After a display change or a capture failure, it reopens the same virtual display and requests a keyframe on the current connection.
 About ten seconds after disconnect, the worker attempts to restore the previous mode if the display still matches.
 
 **Keep the video queue short.**
 The host and player use Rust 2024 with a small C++ interface for the Windows display driver.
-The host uses NVIDIA’s `nvEncodeAPI64.dll` with a one-frame VBV and no B-frames. Direct output supports H.264, AV1 and HEVC. Direct AV1 and HEVC require VDD 0.3.0.3 or later, a compatible GPU and a browser that offers the format over WebRTC. Select **跟随游戏 · 不切屏** to keep an exclusive fullscreen game’s current display mode.
+The host uses NVIDIA’s `nvEncodeAPI64.dll` with a one-frame VBV and no B-frames. Direct output supports H.264, AV1 and HEVC. Direct AV1 and HEVC require VDD 0.3.0.3 or later, a compatible GPU and a browser that offers the format over WebRTC.
 `str0m` sends video over WebRTC to the Rust/WebAssembly player bundled with the page.
 Playback needs neither FFmpeg nor the CUDA SDK.
 
@@ -69,7 +69,7 @@ Substitute your domain throughout.
 
 The first command only checks the driver. Installation requires a trusted signed driver and an explicit `-Install`.
 Open `https://desk.example.com:48443/` on your client and choose **配对新设备** within ten minutes.
-Start with the default 60 fps balanced profile. Change the quality preference during playback.
+Screen matching and balanced quality are the defaults. Change the quality preference during playback.
 
 ## Status and compatibility
 

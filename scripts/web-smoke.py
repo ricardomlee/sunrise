@@ -165,9 +165,13 @@ def test_late_reply(browser, link):
 
 def test_desktop_quality(browser, link):
     """Test the real viewer's display negotiation without desktop access."""
-    for width, height, dpr, expected in [
-            (1280, 720, 1, "1280x720"), (1280, 800, 1.25, "1600x1000"),
-            (1280, 720, 1.5, "1920x1080"), (2560, 1600, 1, "2560x1600"), (1920,1080,2,"3840x2160")]:
+    for width, height, dpr, expected, hz, fps in [
+            (1280, 720, 1, "1280x720", 60, 60),
+            (1280, 800, 1.25, "1600x1000", 75, 60),
+            (1280, 720, 1.5, "1920x1080", 90, 60),
+            (2560, 1600, 1, "2560x1600", 120, 120),
+            (1920, 1080, 2, "3840x2160", 144, 120),
+            (1600, 900, 1, "1600x900", 165, 120)]:
         page = browser.new_page(viewport={"width": 900, "height": 615},
                                 screen={"width": width, "height": height},
                                 device_scale_factor=dpr)
@@ -181,11 +185,23 @@ def test_desktop_quality(browser, link):
                 'id="app"', 'id="app" data-vdd data-desktop', 1))
 
         page.route(ORIGIN + "/", desktop)
+        # Simulate screen cadence without changing the machine running the test.
+        page.add_init_script("""{
+            const raf = window.requestAnimationFrame.bind(window);
+            let t = 0;
+            window.requestAnimationFrame = f => raf(time => {
+                if (document.querySelector('#stream-fps[data-sampling]')) f(t += 1000 / RATE);
+                else f(time);
+            });
+        }""".replace("RATE", str(hz)))
         page.route("**/offer", lambda route: route.fulfill(status=423))
         page.goto(ORIGIN)
         page.locator("#connect").wait_for()
         page.locator("#settings").click()
-        assert page.locator("#quality").input_value() == "game60"
+        assert page.locator("#refresh, #refresh-row, #resolution option[value=follow]").count() == 0
+        assert page.locator("#stream-fps").input_value() == "auto"
+        page.locator(f"#stream-fps[data-detected='{fps}']").wait_for()
+        assert page.locator("#quality").input_value() == f"game{fps}"
         assert page.locator("#resolution").input_value() == "auto"
         assert page.locator("#net-cap").input_value() == "0"
         assert page.locator("#pref-balanced").is_checked()
@@ -202,25 +218,23 @@ def test_desktop_quality(browser, link):
         page.locator("#dismiss").click()
         page.locator("#key").fill(link)
 
-        def negotiate(profile, size, cap="0", preference="balanced", hz=None, follow=False):
+        def negotiate(profile, size, cap="0", preference="balanced"):
             with page.expect_request("**/offer") as sent:
                 page.locator("#connect").click()
             headers = sent.value.headers
             assert headers["x-sunrise-quality"] == profile
             codec = headers["x-sunrise-codec"]
             assert codec in ("h264", "av1", "hevc")
-            if profile == "game120" or follow:
+            if profile == "game120":
                 assert codec == "h264"
-            assert headers.get("x-sunrise-display") == ("follow" if follow else None)
+            assert "x-sunrise-display" not in headers
             assert headers.get("x-sunrise-resolution") == size
-            assert headers["x-sunrise-hz"] in ("60","75","90","120","144","165")
-            if hz:
-                assert headers["x-sunrise-hz"] == hz
+            assert headers["x-sunrise-hz"] == profile.removeprefix("game")
             assert headers["x-sunrise-limit"] == cap
             assert headers["x-sunrise-preference"] == preference
             page.locator("#hint", has_text="Windows 会话已断开").wait_for()
 
-        negotiate("game60", expected)
+        negotiate(f"game{fps}", expected)
         if dpr == 1.5:
             page.locator("#settings").click()
             page.locator("#resolution").select_option("1280x720")
@@ -231,11 +245,18 @@ def test_desktop_quality(browser, link):
             page.locator("#dismiss").click()
             negotiate("game60", "1280x720", "12", "stable")
             page.reload()
-            page.evaluate("localStorage.setItem('sunrise.desktop.profile', 'detail120')")
+            page.evaluate("""{
+                localStorage.setItem("sunrise.desktop.profile","detail120");
+                localStorage.setItem("sunrise.desktop.refresh","60");
+                localStorage.setItem("sunrise.desktop.resolution","follow");
+            }""")
             page.reload()
             assert page.locator("#stream-fps").input_value() == "120"
             assert page.locator("#quality").input_value() == "game120"
-            page.evaluate("localStorage.removeItem('sunrise.desktop.profile')")
+            assert page.locator("#resolution").input_value() == "auto"
+            page.evaluate("""{
+                for (const k of ["profile","refresh","resolution"]) localStorage.removeItem("sunrise.desktop." + k);
+            }""")
             page.locator("#key").fill(link)
             page.locator("#settings").click()
             assert page.locator("#net-cap").input_value() == "12"
@@ -246,31 +267,29 @@ def test_desktop_quality(browser, link):
             page.locator("#net-cap").select_option("0")
             assert page.locator("#capture-path").count() == 0
             page.locator("#stream-fps").select_option("120")
-            page.locator("#refresh").select_option("60")
             page.locator("#resolution").select_option("2560x1600")
             assert page.locator("#resolution-row").is_visible()
             page.locator("#dismiss").click()
-            negotiate("game120", "2560x1600", hz="60")
+            negotiate("game120", "2560x1600")
             page.locator("#settings").click()
-            page.locator("#refresh").select_option("144")
             page.locator("#stream-fps").select_option("60")
-            assert "虚拟屏直出" in page.locator("#profile-info").inner_text()
+            assert "同步至 60 Hz" in page.locator("#profile-info").inner_text()
             assert page.locator("#codec-row").is_visible()
-            assert page.locator("#resolution option").count() == 18
-            assert page.locator("#refresh option").count() == 7
+            assert page.locator("#resolution option").count() == 17
+            assert page.locator("#stream-fps option").count() == 3
             page.locator("#dismiss").click()
-            negotiate("game60", "2560x1600", hz="144")
+            negotiate("game60", "2560x1600")
             assert page.locator("#rtc-fast").is_checked()
             page.locator("#settings").click()
             page.locator("#video-codec").select_option("h264")
-            page.locator("#resolution").select_option("follow")
-            assert page.locator("#refresh-row").is_hidden()
+            page.locator("#resolution").select_option("auto")
+            page.locator("#stream-fps").select_option("auto")
             page.locator("#dismiss").click()
-            negotiate("game60", expected, follow=True)
+            negotiate("game60", expected)
             assert page.evaluate("!localStorage.length")
         assert not errors, errors
         page.close()
-    print("PASS VDD-only desktop defaults, physical screen fit, manual size and video cap")
+    print("PASS desktop screen fit, automatic fps, unified display rate, old preferences and video cap")
 
 
 def test_session_errors(browser, link):

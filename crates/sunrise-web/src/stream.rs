@@ -631,10 +631,10 @@ mod rtc_smoke {
         // A static desktop only repeats a few frames per second.
         let (quality, count) = if codec != VideoCodec::H264 {
             (
-                Quality::Native {
-                    mode: crate::modes::Mode::from_id(0).unwrap(),
-                    fps,
-                },
+                Quality::Native(crate::modes::Mode {
+                    size: (1920, 1080),
+                    hz: fps,
+                }),
                 12,
             )
         } else if source.is_file() {

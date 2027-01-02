@@ -57,7 +57,7 @@ Bare IPv6 mode generates a new self-signed certificate and connection code at ea
 
 ## How the picture reaches you
 
-The direct IPv6 desktop automatically matches the client screen and defaults to 60 fps. Set resolution, display refresh and stream fps independently under **设置** and select **应用并重连**. Windows temporarily switches the sole Sunrise display to the native mode, including 2560 × 1440, 3840 × 2160 and 16:10 sizes. Check **信息** for the actual display and decoded picture. After about ten seconds idle, the host restores the previous mode if the session and display still match.
+Desktop streaming defaults to automatic screen matching. **设置** offers resolution and fps. Sunrise chooses the closest supported size and estimates browser cadence. It selects 120 fps for a detected rate of 120 Hz or higher and 60 fps otherwise, including when measurement is unavailable. Manual 60 and 120 fps choices set the virtual display to 60 and 120 Hz respectively. Use **应用并重连** to apply changes. After about ten seconds idle, the host attempts to restore the previous mode if the session and display still match.
 
 **串流设置 → 串流偏好** defaults to **均衡** (Balanced), which delays rate increases after congestion. Choose **稳定优先** (Stability) to leave more bandwidth free on a shared network, or **画质优先** (Quality) to restore detail sooner on a reliable link. Switch during playback without reconnecting. The browser remembers your choice.
 
@@ -65,7 +65,7 @@ All three adapt the encoder target while preserving your selected dimensions and
 
 Desktop builds use IddCx direct output. If pictures stop arriving, the host verifies the console and reopens the same virtual display on the current connection. The display refresh rate limits the number of distinct frames. For example, a 75 Hz display can supply up to 75 new frames per second even with a 120 fps stream target. For 144 Hz or 165 Hz displays, VDD 0.3.0.4 can select frames before encoding. VDD 0.3.0.3 adds direct AV1 and HEVC. Older drivers fall back to direct H.264. An idle desktop sends occasional repeats. Game performance, network conditions and the viewing device affect the actual display rate.
 
-Choose **跟随游戏 · 不切屏** to leave resolution and refresh rate under the game's control, independently of stream fps. If the game selects 720p, this option preserves 720p. Check the actual host mode in **信息**, then set the resolution in the game or use a borderless window with a fixed virtual display mode.
+When a fullscreen game changes the mode, capture adapts on the same connection. The picture can pause briefly. Check **信息** for the actual display mode and decoded size. If the game selects 720p, change its own resolution or use a borderless window.
 
 Auto at 60 fps prefers AV1, then HEVC, when the browser offers that WebRTC format and reports smooth, power-efficient decoding. Auto at 120 fps keeps H.264. You can also select a codec manually. The host needs NVENC support for that codec. At 1080p60 the automatic AV1 limits for Stable, Balanced and Quality are 12, 16 and 24 Mbps. HEVC uses 20, 24 and 24 Mbps after applying the driver ceiling. Direct output has a hard limit of 24 Mbps at 60 fps or 45 Mbps at 120 fps. A manual cap overrides the automatic limit. Congestion feedback still applies. A failed negotiation or missing first frame after connecting can trigger one H.264 retry. **信息** shows the negotiated format and capture path.
 
