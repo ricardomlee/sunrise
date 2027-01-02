@@ -140,6 +140,8 @@ struct Options {
     input: Input,
     #[cfg(windows)]
     web_sdr: bool,
+    #[cfg(windows)]
+    codec: sunrise_types::VideoCodec,
     #[cfg(feature = "bench")]
     warmup: usize,
     #[cfg(feature = "bench")]
@@ -175,6 +177,8 @@ impl Default for Options {
             input: Input::default(),
             #[cfg(windows)]
             web_sdr: false,
+            #[cfg(windows)]
+            codec: Default::default(),
             #[cfg(feature = "bench")]
             warmup: 60,
             #[cfg(feature = "bench")]

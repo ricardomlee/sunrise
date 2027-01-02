@@ -145,11 +145,8 @@ fn native_vdd_is_an_explicit_game_source_and_defaults_to_view_only() {
     assert!(video::Source::configured(opts.mode).is_err());
 }
 
-#[tokio::test]
-async fn only_current_authenticated_stop_can_end_a_display_lease() {
-    use std::sync::atomic::Ordering;
-
-    let host = Arc::new(Host {
+fn test_host(options: Options) -> Host {
+    Host {
         auth: None,
         admin_password: false,
         #[cfg(all(windows, feature = "native-nvenc"))]
@@ -160,8 +157,51 @@ async fn only_current_authenticated_stop_can_end_a_display_lease() {
         slot: Arc::new(Semaphore::new(1)),
         active: Mutex::new(None),
         source: video::Source::File,
-        options: Options::default(),
+        options,
+    }
+}
+
+#[test]
+fn desktop_codec_and_display_requests_are_constrained() {
+    use sunrise_types::VideoCodec;
+    let host = test_host(Options {
+        mode: Mode::Ipv6Desktop(None),
+        ..Default::default()
     });
+    let mut h = HeaderMap::new();
+    for (key, value) in [
+        ("x-sunrise-quality", "detail60"),
+        ("x-sunrise-resolution", "1920x1080"),
+        ("x-sunrise-hz", "120"),
+        ("x-sunrise-display", "follow"),
+    ] {
+        h.insert(key, value.parse().unwrap());
+    }
+    let default = host.stream(&h).unwrap();
+    assert!(default.follow_display);
+    assert_eq!(default.codec, VideoCodec::H264);
+    for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
+        h.insert("x-sunrise-codec", codec.name().parse().unwrap());
+        assert_eq!(host.stream(&h).unwrap().codec, codec);
+    }
+    h.insert("x-sunrise-quality", "game60".parse().unwrap());
+    assert!(host.stream(&h).is_err());
+    h.insert("x-sunrise-quality", "detail60".parse().unwrap());
+    h.insert("x-sunrise-codec", "vp9".parse().unwrap());
+    assert!(host.stream(&h).is_err());
+    h.insert("x-sunrise-codec", "h264".parse().unwrap());
+    h.append("x-sunrise-codec", "av1".parse().unwrap());
+    assert!(host.stream(&h).is_err());
+    h.remove("x-sunrise-codec");
+    h.insert("x-sunrise-display", "unknown".parse().unwrap());
+    assert!(host.stream(&h).is_err());
+}
+
+#[tokio::test]
+async fn only_current_authenticated_stop_can_end_a_display_lease() {
+    use std::sync::atomic::Ordering;
+
+    let host = Arc::new(test_host(Options::default()));
     for (handoff, finish) in [(Some("1"), false), (None, true), (Some("0"), true)] {
         let stats = Arc::new(video::Stats {
             game: handoff.is_some(),

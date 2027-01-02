@@ -12,7 +12,7 @@ The host must check both before opening capture.
 ```text
 Browser
   │ HTTPS          WebSocket            WebRTC
-  │ page / offer   control / audio      H.264 / probes
+  │ page / offer   control / audio      video / probes
   └────────────────────┬───────────────────────────┘
                   sunrise-web                standard user
                        │
@@ -223,7 +223,10 @@ A disconnected session cannot be made usable by changing capture APIs.
 ### NVENC
 
 The browser path uses D3D11 BGRA input and NVIDIA's encode API.
-The Web SDR configuration uses H.264 with no B-frames.
+Web SDR uses H.264, AV1 or HEVC without B-frames or lookahead.
+Only desktop WGC may negotiate AV1 or HEVC. The driver contract remains H.264.
+Follow mode pins the current sole display even on the first open.
+It never requests a mode switch. Reopen always respects the current mode.
 Web SDR uses P3 at 60 fps and P2 at 120 fps.
 The direct driver producer uses the game preset P2 at both rates.
 VBV capacity is the bitrate divided by the target frame rate.
@@ -245,6 +248,11 @@ Use the same 90 kHz RTP timestamp for delivery and frame diagnostics.
 
 The adaptive desktop consumes recent transport and browser feedback.
 The three preferences change how much headroom the sender keeps.
+AV1 starts at two thirds of the policy's H.264 rate and HEVC at four fifths.
+The same feedback controller runs for each format. Automatic AV1 ceilings
+use 30%, 40% and 60% of the mode budget for Stable, Balanced and Quality.
+HEVC uses 50%, 60% and 80%. Round down to whole Mbps. A manual limit
+overrides this automatic ceiling within the original display budget.
 An explicit user cap further bounds the encoder target.
 Neither action changes the selected display tuple.
 Video payload, packet overhead, retransmissions and audio have different costs.

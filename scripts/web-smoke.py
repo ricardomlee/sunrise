@@ -202,11 +202,16 @@ def test_desktop_quality(browser, link):
         page.locator("#dismiss").click()
         page.locator("#key").fill(link)
 
-        def negotiate(profile, size, cap="0", preference="balanced", hz=None):
+        def negotiate(profile, size, cap="0", preference="balanced", hz=None, follow=False):
             with page.expect_request("**/offer") as sent:
                 page.locator("#connect").click()
             headers = sent.value.headers
             assert headers["x-sunrise-quality"] == profile
+            codec = headers["x-sunrise-codec"]
+            assert codec in ("h264", "av1", "hevc")
+            if profile.startswith("game") or follow:
+                assert codec == "h264"
+            assert headers.get("x-sunrise-display") == ("follow" if follow else None)
             assert headers.get("x-sunrise-resolution") == size
             assert headers["x-sunrise-hz"] in ("60","75","90","120","144","165")
             if hz:
@@ -245,10 +250,18 @@ def test_desktop_quality(browser, link):
             page.locator("#refresh").select_option("144")
             page.locator("#stream-fps").select_option("60")
             assert "WGC" in page.locator("#profile-info").inner_text()
-            assert page.locator("#resolution option").count() == 17
+            assert page.locator("#codec-row").is_hidden()
+            assert page.locator("#resolution option").count() == 18
             assert page.locator("#refresh option").count() == 7
             page.locator("#dismiss").click()
             negotiate("game60", "2560x1600", hz="144")
+            page.locator("#settings").click()
+            page.locator("#capture-path").select_option("detail")
+            page.locator("#video-codec").select_option("h264")
+            page.locator("#resolution").select_option("follow")
+            assert page.locator("#refresh-row").is_hidden()
+            page.locator("#dismiss").click()
+            negotiate("detail60", expected, follow=True)
             assert page.evaluate("!localStorage.length")
         assert not errors, errors
         page.close()

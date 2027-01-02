@@ -84,7 +84,7 @@ impl Quality {
         Some(Self::Native { mode, direct, fps })
     }
 
-    fn detail_size(self) -> Option<(u32, u32)> {
+    pub(crate) fn detail_size(self) -> Option<(u32, u32)> {
         match self {
             Self::Native {
                 mode,
@@ -158,6 +158,8 @@ impl Stats {
 
 #[derive(Clone)]
 pub struct Stream {
+    pub codec: sunrise_types::VideoCodec,
+    pub follow_display: bool,
     pub source: Source,
     quality: Quality,
     pub stats: Arc<Stats>,
@@ -176,13 +178,14 @@ impl Stream {
 
     #[cfg(test)]
     pub fn new(source: Source, quality: Quality) -> Self {
-        Self::configured(source, quality, None)
+        Self::configured(source, quality, None, Default::default())
     }
 
     pub fn configured(
         source: Source,
         quality: Quality,
         desktop: Option<crate::network::Settings>,
+        codec: sunrise_types::VideoCodec,
     ) -> Self {
         let max = quality
             .settings()
@@ -190,8 +193,10 @@ impl Stream {
             .map_or(0, |(_, bps)| bps);
         let network = desktop
             .filter(|_| max > 0)
-            .map(|settings| crate::network::Network::new(max, settings));
+            .map(|settings| crate::network::Network::new(max, settings, codec));
         Self {
+            codec,
+            follow_display: false,
             source,
             quality,
             stats: Arc::new(Stats {
@@ -498,6 +503,11 @@ fn produce_vdd(
             "dedicated desktop required"
         );
         let output = match *pin {
+            // Observe the current native display without issuing any mode
+            // change. The normal OPEN revalidates this exact target and layout.
+            None if stream.follow_display => crate::vdd::split::Reader::pin_desktop()?
+                .output
+                .context("current VDD unavailable")?,
             None => crate::vdd::split::select_mode(mode)?,
             Some(original) => original.current_sole()?,
         };
@@ -546,7 +556,7 @@ fn produce_vdd(
     }
     let monitor = crate::controls::vdd_monitor(out, None)?;
     let bps = stream.stats.bitrate.load(Ordering::Relaxed);
-    let camera = crate::game::desktop_wgc(monitor, size, fps, bps)?;
+    let camera = crate::game::desktop_wgc(monitor, size, fps, bps, stream.codec)?;
     ensure!(out.is_only_output(), "virtual desktop changed");
     stream
         .stats

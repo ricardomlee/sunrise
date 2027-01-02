@@ -15,6 +15,7 @@ use web_sys::{
 };
 
 mod auth;
+mod codec;
 mod companion;
 mod control_state;
 mod controls;
@@ -271,6 +272,12 @@ fn post(
     if url == "/offer" {
         if element("app").has_attribute("data-desktop") {
             request.headers().set("x-sunrise-limit", &display::cap())?;
+            if display::following() {
+                request.headers().set("x-sunrise-display", "follow")?;
+            }
+            if let Some(codec) = element("video-codec").get_attribute("data-request") {
+                request.headers().set("x-sunrise-codec", &codec)?;
+            }
             request
                 .headers()
                 .set("x-sunrise-preference", display::preference())?;
@@ -321,6 +328,7 @@ struct App {
     surface: RefCell<Option<render::Surface>>,
     remote: Rc<companion::Remote>,
     recoveries: Cell<u32>,
+    compatibility: Cell<bool>,
     link: RefCell<Option<Link>>,
     key: RefCell<String>,
     tab: RefCell<String>,
@@ -451,6 +459,7 @@ impl App {
             }
             let _ = element("quality").set_attribute("data-current", &quality().value());
             display::commit();
+            self.compatibility.set(false);
             self.recoveries.set(0);
             text("attempts", "0");
         }
@@ -575,7 +584,20 @@ impl App {
         let offer: RtcSessionDescriptionInit =
             JsFuture::from(peer.create_offer()).await?.unchecked_into();
         let sdp = offer.get_sdp().ok_or("浏览器没有返回 SDP。")?;
-        if !sdp.contains("H264/90000") {
+        let desktop = element("app").has_attribute("data-desktop");
+        let format =
+            if desktop && !self.compatibility.get() && selected_quality().starts_with("detail") {
+                codec::choose(&sdp).await
+            } else {
+                "h264"
+            };
+        if self.generation.get() != epoch {
+            return Ok(None);
+        }
+        if desktop {
+            element("video-codec").set_attribute("data-request", format)?;
+        }
+        if format == "h264" && !sdp.contains("H264/90000") {
             return Ok(Some("no_h264"));
         }
         JsFuture::from(peer.set_local_description(&offer)).await?;
@@ -593,11 +615,35 @@ impl App {
             return Ok(None);
         }
         match response.status() {
+            422 if format != "h264" => {
+                self.retry_compatible();
+                return Ok(None);
+            }
             422 => return Ok(Some("offer_422")),
             503 => return Ok(Some("offer_503")),
             _ => {}
         }
         self.record_response(&response)?;
+        if desktop {
+            let accepted = response
+                .headers()
+                .get("x-sunrise-codec")?
+                .unwrap_or_else(|| "h264".into());
+            let fallback = self.compatibility.get()
+                || (selected_quality().starts_with("detail")
+                    && matches!(display::codec_choice().as_str(), "av1" | "hevc")
+                    && accepted == "h264");
+            text(
+                "codec-used",
+                match accepted.as_str() {
+                    "av1" => "AV1",
+                    "hevc" => "HEVC · H.265",
+                    _ if fallback => "H.264 · 兼容回退",
+                    _ => "H.264",
+                },
+            );
+            show("codec-info", true);
+        }
         let sdp = JsFuture::from(response.text()?)
             .await?
             .as_string()
@@ -611,6 +657,13 @@ impl App {
             .await
             .is_err()
         {
+            if self.generation.get() != epoch {
+                return Ok(None);
+            }
+            if format != "h264" {
+                self.retry_compatible();
+                return Ok(None);
+            }
             return Ok(Some("answer"));
         }
         Ok(None)
@@ -671,6 +724,15 @@ impl App {
             text("source", label);
         }
         Ok(())
+    }
+
+    // One format retry per user-initiated connection, never on authentication
+    // failures. The old session must release its slot before the new offer.
+    fn retry_compatible(self: &Rc<Self>) {
+        self.compatibility.set(true);
+        self.remote.detach(false);
+        self.release_link(true);
+        self.start_peer(true);
     }
 
     fn note_recovery(&self) {
@@ -902,6 +964,22 @@ impl App {
                 && self
                     .canvas_lag_since(t)
                     .is_some_and(|since| self.remote.media_advanced_since(since, t));
+            if !link.live
+                && !link.id.is_empty()
+                && !self.compatibility.get()
+                && element("app").has_attribute("data-desktop")
+                && matches!(
+                    element("video-codec")
+                        .get_attribute("data-request")
+                        .as_deref(),
+                    Some("av1" | "hevc")
+                )
+                && ((state == State::Connected && gap > 3200.) || peer_ended)
+            {
+                drop(current);
+                self.retry_compatible();
+                return;
+            }
             if peer_ended || ((gap > limit || behind) && !resuming) {
                 let code = match state {
                     State::Closed => "connection_closed",

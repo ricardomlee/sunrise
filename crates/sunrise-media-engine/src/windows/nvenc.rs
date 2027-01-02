@@ -24,7 +24,7 @@ use std::{ffi::c_void, mem::MaybeUninit, ptr::null_mut};
 type Ptr = *mut c_void;
 type CreateInstance = unsafe extern "C" fn(*mut NV_ENCODE_API_FUNCTION_LIST) -> NVENCSTATUS;
 const TUNING: NV_ENC_TUNING_INFO = NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
-const CODEC: GUID = NV_ENC_CODEC_H264_GUID;
+use sunrise_types::VideoCodec;
 
 fn check(status: NVENCSTATUS, operation: &str) -> Result<()> {
     ensure!(
@@ -97,6 +97,11 @@ impl Session {
     }
 
     fn configure(&self, opt: &Options, mode: Mode, reconfigure: bool) -> Result<()> {
+        let codec = match opt.codec {
+            VideoCodec::H264 => NV_ENC_CODEC_H264_GUID,
+            VideoCodec::Hevc => NV_ENC_CODEC_HEVC_GUID,
+            VideoCodec::Av1 => NV_ENC_CODEC_AV1_GUID,
+        };
         let guid = match opt.preset {
             #[cfg(feature = "bench")]
             Preset::P1 => NV_ENC_PRESET_P1_GUID,
@@ -111,7 +116,7 @@ impl Session {
             (*p).version = NV_ENC_PRESET_CONFIG_VER;
             (*p).presetCfg.version = NV_ENC_CONFIG_VER;
         }
-        call!(self, nvEncGetEncodePresetConfigEx, CODEC, guid, TUNING, p)?;
+        call!(self, nvEncGetEncodePresetConfigEx, codec, guid, TUNING, p)?;
         let cfg = unsafe { &mut (*p).presetCfg };
         // A one-frame CBR budget buys a much poorer full picture than a
         // predicted update on a static desktop. Let WebRTC request refreshes
@@ -132,14 +137,40 @@ impl Session {
         rc.set_enableLookahead(0);
         rc.set_zeroReorderDelay(1);
         rc.multiPass = NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED;
-        let h264 = unsafe { &mut cfg.encodeCodecConfig.h264Config };
-        h264.set_repeatSPSPPS(1);
-        h264.idrPeriod = cfg.gopLength;
-        if opt.web_sdr {
-            // BGRA from the SDR Web capture path encodes as limited-range
-            // BT.709. Describe the conversion in every SPS, including the
-            // one generated when the bitrate changes. No pixel conversion.
-            let vui = &mut h264.h264VUIParameters;
+        // Read only the union member returned for this codec. Recreate
+        // sequence headers on keyframes, including after a rate change.
+        let vui = match opt.codec {
+            VideoCodec::H264 => {
+                let h = unsafe { &mut cfg.encodeCodecConfig.h264Config };
+                h.set_repeatSPSPPS(1);
+                h.idrPeriod = cfg.gopLength;
+                Some(&mut h.h264VUIParameters)
+            }
+            VideoCodec::Hevc => {
+                let h = unsafe { &mut cfg.encodeCodecConfig.hevcConfig };
+                h.set_repeatSPSPPS(1);
+                h.idrPeriod = cfg.gopLength;
+                h.set_chromaFormatIDC(1);
+                Some(&mut h.hevcVUIParameters)
+            }
+            VideoCodec::Av1 => {
+                let av = unsafe { &mut cfg.encodeCodecConfig.av1Config };
+                av.set_outputAnnexBFormat(0); // sized OBUs for the RTP packetizer
+                av.set_repeatSeqHdr(1);
+                av.set_enableBitstreamPadding(0);
+                av.set_chromaFormatIDC(1);
+                av.idrPeriod = cfg.gopLength;
+                av.colorRange = 0;
+                av.colorPrimaries = NV_ENC_VUI_COLOR_PRIMARIES::NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+                av.transferCharacteristics =
+                    NV_ENC_VUI_TRANSFER_CHARACTERISTIC::NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+                av.matrixCoefficients = NV_ENC_VUI_MATRIX_COEFFS::NV_ENC_VUI_MATRIX_COEFFS_BT709;
+                None
+            }
+        };
+        if opt.web_sdr
+            && let Some(vui) = vui
+        {
             vui.videoSignalTypePresentFlag = 1;
             vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT::NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
             vui.videoFullRangeFlag = 0;
@@ -151,7 +182,7 @@ impl Session {
         }
         let mut init = NV_ENC_INITIALIZE_PARAMS {
             version: NV_ENC_INITIALIZE_PARAMS_VER,
-            encodeGUID: CODEC,
+            encodeGUID: codec,
             presetGUID: guid,
             encodeWidth: opt.width,
             encodeHeight: opt.height,
@@ -690,16 +721,31 @@ pub struct BgraEncoder {
 
 impl BgraEncoder {
     pub fn game(texture: &ID3D11Texture2D, fps: u32, bitrate: u32) -> Result<Self> {
-        Self::from_bgra(texture, fps, bitrate, false)
+        Self::from_bgra(texture, fps, bitrate, false, VideoCodec::H264)
     }
 
     /// SDR desktop and synthetic Web fixtures. The driver and the offline
     /// encoders retain their own stream contracts.
     pub fn web_sdr(texture: &ID3D11Texture2D, fps: u32, bitrate: u32) -> Result<Self> {
-        Self::from_bgra(texture, fps, bitrate, true)
+        Self::web_codec(texture, fps, bitrate, VideoCodec::H264)
     }
 
-    fn from_bgra(texture: &ID3D11Texture2D, fps: u32, bitrate: u32, web_sdr: bool) -> Result<Self> {
+    pub fn web_codec(
+        texture: &ID3D11Texture2D,
+        fps: u32,
+        bitrate: u32,
+        codec: VideoCodec,
+    ) -> Result<Self> {
+        Self::from_bgra(texture, fps, bitrate, true, codec)
+    }
+
+    fn from_bgra(
+        texture: &ID3D11Texture2D,
+        fps: u32,
+        bitrate: u32,
+        web_sdr: bool,
+        codec: VideoCodec,
+    ) -> Result<Self> {
         ensure!(
             matches!(fps, 60 | 120) && (1_000_000..=100_000_000).contains(&bitrate),
             "unsupported game rate"
@@ -719,6 +765,7 @@ impl BgraEncoder {
                 Preset::P2
             },
             web_sdr,
+            codec,
             ..Default::default()
         };
         Self::for_quality(texture, &opt)
@@ -797,7 +844,7 @@ impl BgraEncoder {
         slot.event.as_ref().context("missing game event")?.wait()?;
         let mut data = Vec::new();
         let result = slot.collect(&enc.session, id, &self.clock, false, true, |packet| {
-            crate::bitstream::validate_picture(packet, id == 0)?;
+            crate::bitstream::validate_web(packet, id == 0, self.options.codec)?;
             data.extend_from_slice(packet);
             Ok(())
         });
@@ -885,76 +932,84 @@ mod tests {
                 0,
             );
         }
-        let mut encoder = BgraEncoder::web_sdr(&surface.texture, 60, 12_000_000)?;
-        for bps in [12_000_000, 5_000_000, 40_000_000] {
-            encoder.set_bitrate(bps)?;
-            encoder.request_idr();
-            let idr = encoder.encode()?;
-            let pipe = |exe: &str, args: &[&str]| -> Result<Vec<u8>> {
-                let mut child = Command::new(exe)
-                    .args(["-v", "error", "-f", "h264", "-i", "pipe:0"])
-                    .args(args)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .spawn()?;
-                child.stdin.take().unwrap().write_all(&idr)?;
-                let output = child.wait_with_output()?;
-                ensure!(output.status.success(), "{exe} failed");
-                Ok(output.stdout)
-            };
-            let fields = String::from_utf8(pipe(
-                "ffprobe",
-                &[
-                    "-show_entries",
-                    "stream=color_range,color_space,color_transfer,color_primaries,pix_fmt",
-                ],
-            )?)?;
-            for key in [
-                "color_range=tv",
-                "color_space=bt709",
-                "color_transfer=bt709",
-                "color_primaries=bt709",
-                "pix_fmt=yuv420p",
-            ] {
-                assert!(fields.lines().any(|f| f == key), "{bps} {fields}");
+        for (codec, format) in [
+            (VideoCodec::H264, "h264"),
+            (VideoCodec::Av1, "obu"),
+            (VideoCodec::Hevc, "hevc"),
+        ] {
+            eprintln!("checking {codec:?}");
+            let mut encoder = BgraEncoder::web_codec(&surface.texture, 60, 12_000_000, codec)?;
+            for bps in [12_000_000, 5_000_000, 40_000_000] {
+                encoder.set_bitrate(bps)?;
+                encoder.request_idr();
+                let idr = encoder.encode()?;
+                let pipe = |exe: &str, args: &[&str]| -> Result<Vec<u8>> {
+                    let mut child = Command::new(exe)
+                        .args(["-v", "error", "-f", format, "-i", "pipe:0"])
+                        .args(args)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .spawn()?;
+                    child.stdin.take().unwrap().write_all(&idr)?;
+                    let output = child.wait_with_output()?;
+                    ensure!(output.status.success(), "{exe} failed");
+                    Ok(output.stdout)
+                };
+                let fields = String::from_utf8(pipe(
+                    "ffprobe",
+                    &[
+                        "-show_entries",
+                        "stream=color_range,color_space,color_transfer,color_primaries,pix_fmt",
+                    ],
+                )?)?;
+                for key in [
+                    "color_range=tv",
+                    "color_space=bt709",
+                    "color_transfer=bt709",
+                    "color_primaries=bt709",
+                    "pix_fmt=yuv420p",
+                ] {
+                    assert!(fields.lines().any(|f| f == key), "{bps} {fields}");
+                }
+                let raw = pipe(
+                    "ffmpeg",
+                    &[
+                        "-frames:v",
+                        "1",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-f",
+                        "rawvideo",
+                        "pipe:1",
+                    ],
+                )?;
+                // Limited-range BT.709 Y', Cb, Cr at the centre of each bar.
+                let area = 1920 * 1080;
+                assert_eq!(raw.len(), area * 3 / 2);
+                for (i, expected) in [
+                    [16, 128, 128],
+                    [235, 128, 128],
+                    [63, 102, 240],
+                    [173, 42, 26],
+                    [32, 240, 118],
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let x = i * 384 + 192;
+                    let uv = area + 270 * 960 + x / 2;
+                    let actual = [raw[540 * 1920 + x], raw[uv], raw[uv + area / 4]];
+                    assert!(
+                        actual
+                            .into_iter()
+                            .zip(expected)
+                            .all(|(v, w)| v.abs_diff(w) <= 3),
+                        "{bps} {i} {actual:?}"
+                    );
+                }
             }
-            let raw = pipe(
-                "ffmpeg",
-                &[
-                    "-frames:v",
-                    "1",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-f",
-                    "rawvideo",
-                    "pipe:1",
-                ],
-            )?;
-            // Limited-range BT.709 Y', Cb, Cr at the centre of each bar.
-            let area = 1920 * 1080;
-            assert_eq!(raw.len(), area * 3 / 2);
-            for (i, expected) in [
-                [16, 128, 128],
-                [235, 128, 128],
-                [63, 102, 240],
-                [173, 42, 26],
-                [32, 240, 118],
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let x = i * 384 + 192;
-                let uv = area + 270 * 960 + x / 2;
-                let actual = [raw[540 * 1920 + x], raw[uv], raw[uv + area / 4]];
-                assert!(
-                    actual
-                        .into_iter()
-                        .zip(expected)
-                        .all(|(v, w)| v.abs_diff(w) <= 3),
-                    "{bps} {i} {actual:?}"
-                );
-            }
+            encoder.finish()?;
         }
-        encoder.finish()
+        Ok(())
     }
 }

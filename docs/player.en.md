@@ -63,7 +63,11 @@ The direct IPv6 desktop automatically matches the client screen and defaults to 
 
 All three adapt the encoder target while preserving your selected dimensions and target frame rate. **视频上限** defaults to automatic. You can lower it independently during playback. Select **信息** for the adjustment reason, received rate, loss, buffering and decode time. Audio, retransmissions and transport overhead use additional bandwidth.
 
-Windows Graphics Capture reads the verified Sunrise display at native resolution. Direct profiles use the driver's IddCx texture path and can fall back to Windows capture of the same display if pictures stop arriving. Both encode H.264 with NVENC. An idle desktop sends occasional repeats. Game performance, network conditions and the viewing device affect the actual display rate.
+Windows Graphics Capture reads the verified Sunrise display at native resolution. Direct profiles use the driver's IddCx texture path and can fall back to Windows capture of the same display if pictures stop arriving. Direct profiles use H.264. An idle desktop sends occasional repeats. Game performance, network conditions and the viewing device affect the actual display rate.
+
+Choose **跟随游戏 · 不切屏** to leave resolution and refresh rate under the game's control, independently of stream fps. If the game selects 720p, this option preserves 720p. Check the actual host mode in **信息**, then set the resolution in the game or use a borderless window with a fixed virtual display mode.
+
+For screen capture, Auto at 60 fps prefers AV1, then HEVC, when the browser offers that WebRTC format and reports smooth, power-efficient decoding. Auto at 120 fps keeps H.264. You can also select a codec manually. The host needs NVENC support for that codec. At 1080p60 the automatic AV1 limits for Stable, Balanced and Quality are 12, 16 and 24 Mbps. HEVC uses 20, 24 and 32 Mbps. A manual cap overrides the automatic limit. Congestion feedback still applies. A failed negotiation or missing first frame after connecting can trigger one H.264 retry. **信息** shows the negotiated format.
 
 Video uses **WebRTC over UDP**. If the page loads but no picture appears, check UDP connectivity to the media port. Native video and Canvas use the same WebRTC track. A separate WebSocket carries input, audio and performance data.
 

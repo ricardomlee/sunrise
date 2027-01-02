@@ -20,7 +20,7 @@ About ten seconds after disconnect, the worker attempts to restore the previous 
 
 **Keep the video queue short.**
 The host and player use Rust 2024 with a small C++ interface for the Windows display driver.
-The host calls `nvEncodeAPI64.dll` from the NVIDIA driver for H.264 encoding with a one-frame VBV and no B-frames.
+The host uses NVIDIA’s `nvEncodeAPI64.dll` with a one-frame VBV and no B-frames. Screen capture supports H.264, AV1 and HEVC. Direct profiles use H.264. Select **跟随游戏 · 不切屏** to keep an exclusive fullscreen game’s current display mode.
 `str0m` sends video over WebRTC to the Rust/WebAssembly player bundled with the page.
 Playback needs neither FFmpeg nor the CUDA SDK.
 

@@ -506,7 +506,7 @@ impl Remote {
                 if element("app").has_attribute("data-desktop") && display::actual(size, hz) =>
             {
                 self.notify(
-                    "虚拟屏未能切换，已沿用主机当前模式。可在「信息」查看实际分辨率和刷新率。",
+                    &format!("主机当前为 {} · {hz} Hz。全屏游戏可能覆盖虚拟屏设置，可在游戏内选择相同分辨率或无边框窗口。",size.replace('x', " × ")),
                 );
             }
             ["capture", "wgc"] if element("app").has_attribute("data-desktop") => {

@@ -46,6 +46,83 @@ pub fn validate_picture(data: &[u8], first: bool) -> Result<()> {
     anyhow::bail!("missing H.264 picture")
 }
 
+#[cfg(any(windows, test))]
+pub fn validate_web(data: &[u8], first: bool, codec: sunrise_types::VideoCodec) -> Result<()> {
+    use sunrise_types::VideoCodec::*;
+    match codec {
+        H264 => validate_picture(data, first),
+        Hevc => {
+            ensure!(
+                data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1]),
+                "missing HEVC start code"
+            );
+            let mut parameters = 0u8;
+            for (i, nal) in data
+                .windows(6)
+                .enumerate()
+                .filter(|(_, w)| w[..3] == [0, 0, 1])
+            {
+                ensure!(
+                    nal[3] & 128 == 0 && nal[4] & 7 != 0,
+                    "invalid HEVC NAL at {i}"
+                );
+                let kind = (nal[3] >> 1) & 63;
+                match kind {
+                    32..=34 => parameters |= 1 << (kind - 32),
+                    0..=31 => {
+                        ensure!(nal[5] & 128 != 0, "missing first HEVC slice");
+                        ensure!(
+                            !first || (parameters == 7 && matches!(kind, 19 | 20)),
+                            "missing HEVC headers or IDR"
+                        );
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+            anyhow::bail!("missing HEVC picture")
+        }
+        Av1 => {
+            let mut bytes = data;
+            let mut sequence = false;
+            let mut frame = false;
+            while let Some(&header) = bytes.first() {
+                ensure!(header & 0x83 == 2, "invalid or unsized AV1 OBU");
+                bytes = bytes
+                    .get(1 + usize::from(header & 4 != 0)..)
+                    .ok_or_else(|| anyhow::anyhow!("short AV1 extension"))?;
+                let mut len = 0u64;
+                for shift in (0..56).step_by(7) {
+                    let Some((&b, rest)) = bytes.split_first() else {
+                        anyhow::bail!("short AV1 length")
+                    };
+                    bytes = rest;
+                    len |= u64::from(b & 127) << shift;
+                    if b & 128 == 0 {
+                        break;
+                    }
+                    ensure!(shift < 49, "AV1 length overflow");
+                }
+                ensure!(len <= bytes.len() as u64, "truncated AV1 OBU");
+                match (header >> 3) & 15 {
+                    1 if len > 0 => sequence = true,
+                    3 | 6 if len > 0 => {
+                        ensure!(
+                            !first || (sequence && bytes[0] & 0xe0 == 0),
+                            "missing AV1 sequence or keyframe"
+                        );
+                        frame = true;
+                    }
+                    _ => {}
+                }
+                bytes = &bytes[len as usize..];
+            }
+            ensure!(frame, "missing AV1 picture");
+            Ok(())
+        }
+    }
+}
+
 // Same sink for the synchronous and asynchronous encoders. No packet
 // may escape the lock. A transport retaining a packet needs its own storage.
 #[cfg(any(test, feature = "bench"))]
@@ -100,6 +177,30 @@ pub fn replay(data: &[u8], warmup: usize, frames: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn web_keyframes_require_headers_and_complete_units() {
+        use sunrise_types::VideoCodec::{Av1, Hevc};
+        let mut obu = [0x12, 0, 0x0a, 1, 1, 0x32, 1, 0];
+        assert!(validate_web(&obu, true, Av1).is_ok());
+        assert!(validate_web(&obu[5..], true, Av1).is_err());
+        obu[7] = 0x30;
+        assert!(validate_web(&obu, true, Av1).is_err());
+        assert!(validate_web(&obu[5..], false, Av1).is_ok());
+        for bytes in [&obu[..7], &[0x36], &[0x32, 0x80], &[0x32, 0xff, 0x7f]] {
+            assert!(validate_web(bytes, false, Av1).is_err());
+        }
+        let mut nal = vec![];
+        for kind in [32, 33, 34, 19] {
+            nal.extend_from_slice(&[0, 0, 1, kind << 1, 1, 128]);
+        }
+        assert!(validate_web(&nal, true, Hevc).is_ok());
+        assert!(validate_web(&nal[6..], true, Hevc).is_err());
+        nal[21] = 2;
+        assert!(validate_web(&nal, true, Hevc).is_err());
+        assert!(validate_web(&nal[18..], false, Hevc).is_ok());
+        assert!(validate_web(&nal[..23], false, Hevc).is_err());
+    }
+
     #[test]
     fn first_picture_needs_parameter_sets_before_idr() {
         validate_picture(

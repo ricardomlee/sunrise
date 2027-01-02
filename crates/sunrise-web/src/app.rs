@@ -160,6 +160,7 @@ async fn offer(
         host.options.rtc_immediate && stream.stats.game,
         host.options.mode.paired_probe() && stream.stats.game,
         stream.stats.network.is_some(),
+        stream.codec,
     )
     .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
     // Bind the clock check to this lease before the companion can attach.
@@ -168,6 +169,7 @@ async fn offer(
         host.media_ip.is_loopback() || pinned == Some(host.media_ip),
         std::sync::atomic::Ordering::Relaxed,
     );
+    let codec = stream.codec.name();
     let id = host.start(
         bearer(&h),
         guard,
@@ -179,6 +181,7 @@ async fn offer(
             (header::CONTENT_TYPE.as_str(), "application/sdp"),
             ("x-sunrise-session", id.as_str()),
             ("x-sunrise-source", host.source_label()),
+            ("x-sunrise-codec", codec),
         ],
         answer,
     )
@@ -217,7 +220,13 @@ impl Host {
     }
 
     pub(crate) fn stream(&self, headers: &HeaderMap) -> Result<video::Stream, StatusCode> {
-        for name in ["x-sunrise-hz", "x-sunrise-resolution", "x-sunrise-quality"] {
+        for name in [
+            "x-sunrise-codec",
+            "x-sunrise-display",
+            "x-sunrise-hz",
+            "x-sunrise-resolution",
+            "x-sunrise-quality",
+        ] {
             if headers.get_all(name).iter().count() > 1 {
                 return Err(StatusCode::BAD_REQUEST);
             }
@@ -244,7 +253,25 @@ impl Host {
         }
         let desktop = network::Settings::from_headers(headers, self.options.mode.desktop())
             .map_err(|_| StatusCode::BAD_REQUEST)?;
-        let stream = video::Stream::configured(self.source, quality, desktop);
+        // The current driver produces H.264. Alternative formats use only
+        // the dedicated WGC texture, never a transcode or a different monitor.
+        use sunrise_types::VideoCodec;
+        let codec = match headers.get("x-sunrise-codec").map(|h| h.as_bytes()) {
+            None | Some(b"h264") => VideoCodec::H264,
+            Some(b"av1") if self.options.mode.desktop() && quality.detail_size().is_some() => {
+                VideoCodec::Av1
+            }
+            Some(b"hevc") if self.options.mode.desktop() && quality.detail_size().is_some() => {
+                VideoCodec::Hevc
+            }
+            _ => return Err(StatusCode::BAD_REQUEST),
+        };
+        let mut stream = video::Stream::configured(self.source, quality, desktop, codec);
+        stream.follow_display = match headers.get("x-sunrise-display").map(|h| h.as_bytes()) {
+            None => false,
+            Some(b"follow") if self.options.mode.desktop() => true,
+            _ => return Err(StatusCode::BAD_REQUEST),
+        };
         Ok(stream)
     }
 

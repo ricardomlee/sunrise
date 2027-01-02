@@ -13,6 +13,7 @@ use str0m::{
     net::{Protocol, Receive},
     rtp::Extension,
 };
+use sunrise_types::VideoCodec;
 use tokio::net::UdpSocket;
 #[cfg(feature = "bench")]
 mod trace;
@@ -77,6 +78,7 @@ pub fn accept(
     immediate: bool,
     paired: bool,
     desktop: bool,
+    codec: VideoCodec,
 ) -> Result<(Rtc, String)> {
     ensure!(
         viewer_offer(sdp, paired),
@@ -88,6 +90,11 @@ pub fn accept(
     #[cfg(not(feature = "bench"))]
     let routed_mtu = false;
     let mut config = transport_config(addr.ip(), immediate, routed_mtu);
+    config = match codec {
+        VideoCodec::H264 => config,
+        VideoCodec::Hevc => config.clear_codecs().enable_h265(true),
+        VideoCodec::Av1 => config.clear_codecs().enable_av1(true),
+    };
     if desktop {
         config = config.set_stats_interval(Some(crate::network::INTERVAL));
     }
@@ -97,9 +104,14 @@ pub fn accept(
     let answer = rtc.sdp_api().accept_offer(offer)?.to_sdp_string();
     ensure!(
         answer.lines().any(|l| l == "a=sendonly")
-            && answer.contains("H264/90000")
-            && answer.contains("packetization-mode=1"),
-        "no compatible H264 payload"
+            && match codec {
+                VideoCodec::H264 =>
+                    answer.contains("H264/90000") && answer.contains("packetization-mode=1"),
+                VideoCodec::Hevc => answer.contains("H265/90000"),
+                VideoCodec::Av1 => answer.contains("AV1/90000"),
+            },
+        "no compatible {} payload",
+        codec.name()
     );
     Ok((rtc, answer))
 }
@@ -240,8 +252,19 @@ pub async fn run(
                         let writer = rtc.writer(m.mid).context("missing outgoing track")?;
                         let payload = writer
                             .payload_params()
-                            .find(|p| p.spec().format.packetization_mode == Some(1))
-                            .context("H264 mode 1 not negotiated")?;
+                            .find(|p| {
+                                use str0m::format::Codec;
+                                let spec = p.spec();
+                                match source.codec {
+                                    VideoCodec::H264 => {
+                                        spec.codec == Codec::H264
+                                            && spec.format.packetization_mode == Some(1)
+                                    }
+                                    VideoCodec::Hevc => spec.codec == Codec::H265,
+                                    VideoCodec::Av1 => spec.codec == Codec::Av1,
+                                }
+                            })
+                            .context("selected video payload missing")?;
                         let pt = payload.pt();
                         if adaptive.is_some() {
                             rtx_pt = payload.resend().map(|pt| *pt);
@@ -478,7 +501,17 @@ mod tests {
             "m=video 9\na=recvonly\nm=audio 9",
             "m=video 9\na=sendonly",
         ] {
-            assert!(accept("127.0.0.1:1234".parse().unwrap(), sdp, false, false, false).is_err());
+            assert!(
+                accept(
+                    "127.0.0.1:1234".parse().unwrap(),
+                    sdp,
+                    false,
+                    false,
+                    false,
+                    VideoCodec::H264
+                )
+                .is_err()
+            );
         }
     }
 }
@@ -494,9 +527,9 @@ mod rtc_smoke {
     #[ignore = "set SUNRISE_H264_PATH to an inspected Annex B file"]
     async fn udp_round_trip() -> Result<()> {
         str0m::crypto::from_feature_flags().install_process_default();
-        round_trip(Source::File, false, true).await?;
-        round_trip(Source::File, true, false).await?;
-        round_trip(Source::File, true, true).await
+        round_trip(Source::File, false, true, VideoCodec::H264).await?;
+        round_trip(Source::File, true, false, VideoCodec::H264).await?;
+        round_trip(Source::File, true, true, VideoCodec::H264).await
     }
 
     // Check the actual console after an RDP handoff without pairing a test
@@ -510,10 +543,32 @@ mod rtc_smoke {
         crate::session::ready()?;
         let source = Source::configured(crate::Mode::LocalDev { native: true })?;
         str0m::crypto::from_feature_flags().install_process_default();
-        round_trip(source, true, true).await
+        round_trip(source, true, true, VideoCodec::H264).await
     }
 
-    async fn round_trip(source: Source, immediate: bool, supports_delay: bool) -> Result<()> {
+    // Run with the same isolated desktop worker as desktop_video_loopback.
+    // Decode the received stream in memory, never save desktop pixels.
+    #[cfg(all(windows, feature = "native-nvenc"))]
+    #[tokio::test]
+    #[ignore = "needs a dedicated Sunrise VDD, matching desktop test worker, NVENC and ffprobe"]
+    async fn desktop_web_codecs() -> Result<()> {
+        crate::controls::broker::require_standard_host()?;
+        crate::controls::initialize()?;
+        crate::session::ready()?;
+        let source = Source::configured(crate::Mode::Ipv6Desktop(None))?;
+        str0m::crypto::from_feature_flags().install_process_default();
+        for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
+            round_trip(source, true, true, codec).await?;
+        }
+        Ok(())
+    }
+
+    async fn round_trip(
+        source: Source,
+        immediate: bool,
+        supports_delay: bool,
+        codec: VideoCodec,
+    ) -> Result<()> {
         let occupied = UdpSocket::bind("127.0.0.1:0").await?;
         let host =
             crate::app::media_socket(std::net::Ipv4Addr::LOCALHOST, occupied.local_addr()?.port())
@@ -521,7 +576,12 @@ mod rtc_smoke {
         assert_ne!(host.local_addr()?, occupied.local_addr()?);
         let viewer = UdpSocket::bind("127.0.0.1:0").await?;
         let local = viewer.local_addr()?;
-        let mut config = RtcConfig::new().clear_codecs().enable_h264(true);
+        let config = RtcConfig::new().clear_codecs();
+        let mut config = match codec {
+            VideoCodec::H264 => config.enable_h264(true),
+            VideoCodec::Hevc => config.enable_h265(true),
+            VideoCodec::Av1 => config.enable_av1(true),
+        };
         if supports_delay {
             config = config.set_extension(7, Extension::PlayoutDelay);
         }
@@ -538,7 +598,7 @@ mod rtc_smoke {
             .filter(|l| !l.starts_with("a=candidate:") && *l != "a=end-of-candidates")
             .map(|s| format!("{s}\r\n"))
             .collect::<String>();
-        let (rtc, answer) = accept(host.local_addr()?, &sdp, immediate, false, false)?;
+        let (rtc, answer) = accept(host.local_addr()?, &sdp, immediate, false, false, codec)?;
         let negotiated = immediate && supports_delay;
         assert_eq!(
             answer
@@ -548,16 +608,68 @@ mod rtc_smoke {
         peer.sdp_api()
             .accept_answer(pending, SdpAnswer::from_sdp_string(&answer)?)?;
         // A static desktop only repeats a few frames per second.
-        let (quality, count) = if source.is_file() {
+        let (quality, count) = if codec != VideoCodec::H264 {
+            (
+                Quality::Native {
+                    mode: crate::modes::Mode::from_id(0).unwrap(),
+                    direct: false,
+                    fps: 60,
+                },
+                12,
+            )
+        } else if source.is_file() {
             (Quality::Local { fps: 60 }, 30)
         } else {
             (Quality::Local { fps: 120 }, 5)
         };
+        let network =
+            crate::network::Settings::from_headers(&Default::default(), codec != VideoCodec::H264)
+                .unwrap();
+        let mut stream = Stream::configured(source, quality, network, codec);
+        stream.follow_display = true;
         let bytes = tokio::select! {
-            result=run(rtc,host,Stream::new(source,quality),None)=>{result?;bail!("host exited before {count} frames");}
-            result=read_frames(peer,viewer,negotiated,count)=>result?,
+            result=run(rtc,host,stream,None)=>{result?;bail!("host exited before {count} frames");}
+            result=read_frames(peer,viewer,negotiated,count,codec)=>result?,
             _=tokio::time::sleep(Duration::from_secs(8))=>bail!("loopback timeout"),
         };
+        if codec != VideoCodec::H264 {
+            use std::{
+                io::Write,
+                process::{Command, Stdio},
+            };
+            let mut process = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    if codec == VideoCodec::Hevc {
+                        "hevc"
+                    } else {
+                        "obu"
+                    },
+                    "-count_frames",
+                    "-show_entries",
+                    "stream=nb_read_frames,width,height,codec_name",
+                    "pipe:0",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            process.stdin.take().unwrap().write_all(&bytes)?;
+            let output = process.wait_with_output()?;
+            let info = String::from_utf8(output.stdout)?;
+            println!("{info}");
+            ensure!(
+                output.status.success()
+                    && info.contains(&format!("codec_name={}", codec.name()))
+                    && info.lines().any(|l| l == format!("nb_read_frames={count}")),
+                "incomplete WebRTC decode"
+            );
+        } else {
+            let report = sunrise_types::annex_b::inspect_h264_annex_b(&bytes);
+            assert!(report.parameter_sets_available_by_first_idr && report.idr_frame_count >= 1);
+            assert_eq!(report.frame_count, count);
+        }
         if source.is_file()
             && let Ok(path) = std::env::var("SUNRISE_WEB_SMOKE_DUMP")
         {
@@ -571,6 +683,7 @@ mod rtc_smoke {
         viewer: UdpSocket,
         negotiated: bool,
         count: usize,
+        codec: VideoCodec,
     ) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         let mut frames = 0;
@@ -584,6 +697,11 @@ mod rtc_smoke {
                     let expected = negotiated.then(|| MediaTime::from_hundredths(0));
                     assert_eq!(d.ext_vals.play_delay_min, expected);
                     assert_eq!(d.ext_vals.play_delay_max, expected);
+                    if codec == VideoCodec::Av1 {
+                        // RTP omits temporal delimiters. Restore the boundary
+                        // between access units for the raw OBU file demuxer.
+                        bytes.extend_from_slice(&[0x12, 0]);
+                    }
                     bytes.extend_from_slice(&d.data);
                     frames += 1;
                 }
@@ -602,14 +720,6 @@ mod rtc_smoke {
                 }
             }
         }
-        let report = sunrise_types::annex_b::inspect_h264_annex_b(&bytes);
-        assert!(report.parameter_sets_available_by_first_idr && report.idr_frame_count >= 1);
-        assert_eq!(report.frame_count, count);
-        println!(
-            "received {} H.264 frames after WebRTC depacketization, {} bytes",
-            report.frame_count,
-            bytes.len()
-        );
         Ok(bytes)
     }
 }

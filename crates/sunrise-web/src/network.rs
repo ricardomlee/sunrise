@@ -9,6 +9,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use sunrise_types::VideoCodec;
 
 const FLOOR: u32 = 2_000_000;
 const FRESH: Duration = Duration::from_millis(1600);
@@ -157,6 +158,7 @@ enum Phase {
 }
 
 pub struct Network {
+    codec: VideoCodec,
     max: u32,
     limit: AtomicU32,
     preference: AtomicU8,
@@ -165,8 +167,9 @@ pub struct Network {
 }
 
 impl Network {
-    pub fn new(max: u32, settings: Settings) -> Self {
+    pub fn new(max: u32, settings: Settings, codec: VideoCodec) -> Self {
         Self {
+            codec,
             max,
             limit: AtomicU32::new(settings.limit),
             preference: AtomicU8::new(settings.preference as u8),
@@ -193,13 +196,34 @@ impl Network {
 
     fn ceiling(&self) -> u32 {
         match self.limit.load(Relaxed) {
-            0 => self.max,
+            0 => {
+                // CBR can keep filling a fast path even when AV1 has
+                // already preserved the menu detail. Scale automatic
+                // headroom with the mode; a manual cap remains explicit.
+                let tenths = match (self.codec, self.preference()) {
+                    (VideoCodec::H264, _) => return self.max,
+                    (VideoCodec::Av1, Preference::Stable) => 3,
+                    (VideoCodec::Av1, Preference::Balanced) => 4,
+                    (VideoCodec::Av1, Preference::Quality) => 6,
+                    (VideoCodec::Hevc, Preference::Stable) => 5,
+                    (VideoCodec::Hevc, Preference::Balanced) => 6,
+                    (VideoCodec::Hevc, Preference::Quality) => 8,
+                };
+                (self.max / 10 * tenths / 1_000_000 * 1_000_000).max(FLOOR)
+            }
             n => n.clamp(FLOOR, self.max),
         }
     }
 
     pub fn initial(&self) -> u32 {
-        self.ceiling().min(self.preference().policy().start)
+        // Start efficient encoders with smaller bursts. The user's limit
+        // and live congestion feedback still govern the full range.
+        let start = self.preference().policy().start;
+        self.ceiling().min(match self.codec {
+            VideoCodec::H264 => start,
+            VideoCodec::Av1 => start * 2 / 3,
+            VideoCodec::Hevc => start * 4 / 5,
+        })
     }
 
     pub fn status(&self) -> (u32, u8) {
@@ -507,7 +531,7 @@ impl Controller {
             return self.target;
         }
         if self.target >= ceiling {
-            self.phase = if ceiling < shared.max {
+            self.phase = if shared.limit.load(Relaxed) != 0 && ceiling < shared.max {
                 Phase::Limited
             } else {
                 Phase::Steady
@@ -576,6 +600,31 @@ mod tests {
     }
 
     #[test]
+    fn efficient_codec_limits_follow_preference_and_respect_manual_caps() {
+        for (codec, expected) in [
+            (VideoCodec::Av1, [12, 16, 24]),
+            (VideoCodec::Hevc, [20, 24, 32]),
+            (VideoCodec::H264, [40, 40, 40]),
+        ] {
+            let net = Network::new(40 * M, Settings::default(), codec);
+            for (preference, max) in [
+                Preference::Stable,
+                Preference::Balanced,
+                Preference::Quality,
+            ]
+            .into_iter()
+            .zip(expected)
+            {
+                net.set_preference(preference);
+                assert_eq!(net.ceiling(), max * M);
+                net.set_limit(30 * M);
+                assert_eq!(net.ceiling(), 30 * M);
+                net.set_limit(0);
+            }
+        }
+    }
+
+    #[test]
     fn preference_is_desktop_only_and_defaults_to_balanced() {
         let mut h = axum::http::HeaderMap::new();
         assert_eq!(Settings::from_headers(&h, false), Ok(None));
@@ -586,11 +635,17 @@ mod tests {
         for (name, start) in [("stable", 8), ("balanced", 12), ("quality", 16)] {
             h.insert("x-sunrise-preference", name.parse().unwrap());
             assert!(Settings::from_headers(&h, false).is_err());
-            let settings = Settings::from_headers(&h, true).unwrap().unwrap();
-            let net = Network::new(40 * M, settings);
-            assert_eq!(net.initial(), start * M);
-            net.set_limit(5 * M);
-            assert_eq!(net.initial(), 5 * M);
+            for (codec, initial) in [
+                (VideoCodec::H264, start * M),
+                (VideoCodec::Av1, start * M * 2 / 3),
+                (VideoCodec::Hevc, start * M * 4 / 5),
+            ] {
+                let settings = Settings::from_headers(&h, true).unwrap().unwrap();
+                let net = Network::new(40 * M, settings, codec);
+                assert_eq!(net.initial(), initial);
+                net.set_limit(5 * M);
+                assert_eq!(net.initial(), 5 * M);
+            }
         }
         h.append("x-sunrise-preference", "stable".parse().unwrap());
         assert!(Settings::from_headers(&h, true).is_err());
@@ -602,7 +657,7 @@ mod tests {
     #[test]
     fn changing_policy_in_place_cannot_override_a_limit_or_force_a_raise() {
         let start = Instant::now();
-        let net = Network::new(40 * M, Settings::default());
+        let net = Network::new(40 * M, Settings::default(), VideoCodec::H264);
         let mut c = Controller::new(40 * M, start);
         c.update(&net, report(start, 500));
         net.set_preference(Preference::Stable);
@@ -632,6 +687,7 @@ mod tests {
                     preference: mode,
                     ..Default::default()
                 },
+                VideoCodec::H264,
             );
             let mut c = Controller::new(40 * M, start);
             for i in 1..=26 {
@@ -663,7 +719,7 @@ mod tests {
     #[test]
     fn burst_supersedes_a_partial_report_without_repeated_emergency_cuts() {
         let start = Instant::now();
-        let net = Network::new(40 * M, Settings::default());
+        let net = Network::new(40 * M, Settings::default(), VideoCodec::H264);
         let mut c = Controller::new(40 * M, start);
         let mut mild = report(start, 500);
         mild.loss = Some(0.04);
@@ -707,6 +763,7 @@ mod tests {
                 limit: 45 * M,
                 ..Default::default()
             },
+            VideoCodec::H264,
         );
         assert_eq!(net.ceiling(), 18 * M);
         net.received("12345 0 13 750");
@@ -723,6 +780,7 @@ mod tests {
                 limit: 8 * M,
                 ..Default::default()
             },
+            VideoCodec::H264,
         );
         let mut c = Controller::new(net.initial(), start);
         assert_eq!(c.target, 8 * M);
@@ -740,7 +798,7 @@ mod tests {
     #[test]
     fn idle_or_incomplete_feedback_does_not_probe() {
         let start = Instant::now();
-        let net = Network::new(40 * M, Settings::default());
+        let net = Network::new(40 * M, Settings::default(), VideoCodec::H264);
         let mut c = Controller::new(net.initial(), start);
         for i in 1..=20 {
             let mut s = report(start, i * 500);
@@ -759,7 +817,7 @@ mod tests {
     #[test]
     fn burst_repairs_once_and_delayed_reports_do_not_repeat_a_cut() {
         let start = Instant::now();
-        let net = Network::new(40 * M, Settings::default());
+        let net = Network::new(40 * M, Settings::default(), VideoCodec::H264);
         let mut c = Controller::new(40 * M, start);
         let mut s = report(start, 100);
         s.nacks = 15;
@@ -786,7 +844,7 @@ mod tests {
     #[test]
     fn sustained_rtt_step_rebases_without_repeated_cuts() {
         let start = Instant::now();
-        let net = Network::new(40 * M, Settings::default());
+        let net = Network::new(40 * M, Settings::default(), VideoCodec::H264);
         let mut c = Controller::new(40 * M, start);
         c.update(&net, report(start, 500));
         for i in 2..=9 {
@@ -803,7 +861,7 @@ mod tests {
     #[test]
     fn hold_headroom_until_assembly_time_falls_and_ignore_stale_feedback() {
         let start = Instant::now();
-        let net = Network::new(40 * M, Settings::default());
+        let net = Network::new(40 * M, Settings::default(), VideoCodec::H264);
         let mut c = Controller::new(net.initial(), start);
         for i in 1..=18 {
             let s = report(start, i * 750);
@@ -820,7 +878,7 @@ mod tests {
     #[test]
     fn only_separate_saturated_samples_can_trigger_a_preemptive_cut() {
         let start = Instant::now();
-        let net = Network::new(40 * M, Settings::default());
+        let net = Network::new(40 * M, Settings::default(), VideoCodec::H264);
         let mut c = Controller::new(15 * M, start);
         for ms in [500, 600, 700, 800, 900] {
             let s = report(start, ms);

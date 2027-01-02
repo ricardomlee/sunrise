@@ -334,6 +334,7 @@ pub(super) fn desktop_wgc(
     size: (u32, u32),
     fps: u32,
     bitrate: u32,
+    codec: sunrise_types::VideoCodec,
 ) -> Result<Box<dyn VideoSource>> {
     wgc(
         WebQuality { fps, bitrate },
@@ -342,7 +343,7 @@ pub(super) fn desktop_wgc(
         #[cfg(feature = "bench")]
         None,
         CursorCaptureSettings::WithCursor,
-        Some(size),
+        Some((size, codec)),
     )
 }
 
@@ -352,7 +353,7 @@ fn wgc<T: TryInto<GraphicsCaptureItemType> + Send + 'static>(
     number: Option<usize>,
     #[cfg(feature = "bench")] presenter: Option<ReplayWindow>,
     cursor: CursorCaptureSettings,
-    size: Option<(u32, u32)>,
+    desktop: Option<((u32, u32), sunrise_types::VideoCodec)>,
 ) -> Result<Box<dyn VideoSource>> {
     let (tx, rx) = mpsc::sync_channel(1);
     let interval = if GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
@@ -375,15 +376,16 @@ fn wgc<T: TryInto<GraphicsCaptureItemType> + Send + 'static>(
     let capture = Capture(Some(control));
     rx.recv_timeout(Duration::from_millis(2500))
         .context("no initial WGC texture")?;
-    let encoder = BgraEncoder::web_sdr(
+    let encoder = BgraEncoder::web_codec(
         shared
             .lock()
             .texture
             .as_mut()
             .context("no WGC texture")?
-            .output(size)?,
+            .output(desktop.map(|(size, _)| size))?,
         profile.fps,
         profile.bitrate,
+        desktop.map(|(_, codec)| codec).unwrap_or_default(),
     )
     .context("game capture needs an NVENC-capable D3D11 device")?;
     Ok(Box::new(Game {

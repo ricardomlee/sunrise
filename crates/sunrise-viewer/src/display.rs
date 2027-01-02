@@ -1,6 +1,7 @@
 //! Desktop video preferences belong to the browser, not a paired identity.
 use super::*;
 
+const CODEC: &str = "sunrise.desktop.codec";
 const PROFILE: &str = "sunrise.desktop.profile";
 const HZ: &str = "sunrise.desktop.refresh";
 const SIZE: &str = "sunrise.desktop.resolution";
@@ -70,7 +71,11 @@ fn automatic() -> String {
 
 fn resolved() -> String {
     let size = selection().value();
-    if size == "auto" { automatic() } else { size }
+    if matches!(size.as_str(), "auto" | "follow") {
+        automatic()
+    } else {
+        size
+    }
 }
 
 fn detected() -> String {
@@ -162,9 +167,15 @@ pub(super) fn actual(size: &str, rate: &str) -> bool {
         &format!("{} · {rate} Hz", size.replace('x', " × ")),
     );
     show("native-row", true);
-    current() != size || current_hz() != rate
+    !following() && (current() != size || current_hz() != rate)
 }
 
+pub(super) fn following() -> bool {
+    element("resolution")
+        .get_attribute("data-choice")
+        .as_deref()
+        == Some("follow")
+}
 pub(super) fn current() -> String {
     element("resolution")
         .get_attribute("data-current")
@@ -175,7 +186,7 @@ pub(super) fn pending() -> bool {
     element("app").has_attribute("data-desktop")
         && (current() != resolved()
             || current_hz() != hz()
-            || ["resolution", "refresh"].iter().any(|id| {
+            || ["resolution", "refresh", "video-codec"].iter().any(|id| {
                 element(id).get_attribute("data-choice").as_deref()
                     != Some(select(id).value().as_str())
             }))
@@ -184,7 +195,7 @@ pub(super) fn pending() -> bool {
 pub(super) fn commit() {
     if element("app").has_attribute("data-desktop") {
         let _ = element("resolution").set_attribute("data-current", &resolved());
-        for id in ["resolution", "refresh"] {
+        for id in ["resolution", "refresh", "video-codec"] {
             let _ = element(id).set_attribute("data-choice", &select(id).value());
         }
         let rate = element("refresh");
@@ -255,6 +266,10 @@ pub(super) fn describe() {
     if !element("app").has_attribute("data-desktop") {
         return;
     }
+    let direct = quality().value().starts_with("game");
+    show("codec-row", !direct);
+    let follow = selection().value() == "follow";
+    show("refresh-row", !follow);
     if let Some((w, h)) = screen_pixels() {
         text("screen-size", &format!("{w} × {h}"));
         show("screen-row", true);
@@ -292,11 +307,20 @@ pub(super) fn describe() {
     text(
         "profile-info",
         &format!(
-            "最高 {effective} Mbps。{}",
-            if quality().value().starts_with("game") && mode.needs_sampling(fps) {
+            "{}{}",
+            if limit == 0 && !direct {
+                "自动上限随编码和偏好调整，连接后可在「信息」查看。".to_owned()
+            } else {
+                format!("最高 {effective} Mbps。")
+            },
+            if follow {
+                "保留游戏的实际分辨率和刷新率。串流帧率仍可单独选择。"
+            } else if quality().value().starts_with("game") && mode.needs_sampling(fps) {
                 "这组刷新率和帧率无法整除，将用 WGC 按指定帧率采集。"
             } else if mode.hz < fps {
                 "虚拟屏刷新率低于串流帧率，新画面数量受刷新率限制。"
+            } else if direct {
+                "直出使用 H.264。选择屏幕采集可切换到 AV1 或 HEVC。"
             } else {
                 "应用显示设置时会重新连接，主机画面可能短暂闪烁。"
             }
@@ -340,6 +364,7 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
         option("refresh", &rate.to_string(), &format!("{rate} Hz"))?;
     }
     show("quality-row", false);
+    show("codec-row", true);
     for id in [
         "capture-row",
         "stream-fps-row",
@@ -369,6 +394,9 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
         _ => DEFAULT,
     });
     sync_profile();
+    if let Some(value) = get(CODEC) {
+        set_valid("video-codec", &value);
+    }
     if let Some(rate) = get(HZ) {
         restore_refresh(&rate);
     }
@@ -414,6 +442,7 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
     })?;
     event(&element("stream-fps"), "change", sync_controls)?;
     event(&element("capture-path"), "change", sync_controls)?;
+    event(&element("video-codec"), "change", describe)?;
     event(&element("refresh"), "change", describe)?;
     event(&element("resolution"), "change", describe)?;
     event(&element("video"), "resize", describe)?;
@@ -440,6 +469,7 @@ pub(super) fn remember() {
         for (key, value, default) in [
             (HZ, rate.as_str(), "auto"),
             (PROFILE, profile.as_str(), DEFAULT),
+            (CODEC, codec_choice().as_str(), "auto"),
             (SIZE, choice.as_str(), "auto"),
         ] {
             if value == default {
@@ -449,4 +479,10 @@ pub(super) fn remember() {
             }
         }
     }
+}
+
+pub(super) fn codec_choice() -> String {
+    element("video-codec")
+        .get_attribute("data-choice")
+        .unwrap_or_else(|| "auto".into())
 }
