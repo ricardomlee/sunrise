@@ -830,16 +830,15 @@ impl App {
             self.check_clock(link, t);
         }
         let q = v.get_video_playback_quality();
-        link.native_frames = q
-            .total_video_frames()
-            .saturating_sub(q.dropped_video_frames());
+        let total = q.total_video_frames();
+        link.native_frames = total.saturating_sub(q.dropped_video_frames());
         // Closing a peer also ends its track reader. Keep the user's
         // renderer on a fresh peer when the track itself stopped.
         let peer_ended = matches!(state, State::Closed | State::Failed);
         let drawing = if peer_ended {
             None
         } else {
-            self.canvas_sample(t, link.native_frames > previous_native)
+            self.canvas_sample(t, link.native_frames > previous_native, total)
         };
         if link.drawing != drawing.is_some() {
             link.drawing = drawing.is_some();

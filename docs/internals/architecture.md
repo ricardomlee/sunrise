@@ -175,6 +175,19 @@ reference for up to 750 ms between assignments on the same render adapter.
 It releases that reference on replacement, timeout or teardown. Each new
 chain gets a fresh device, bridge and encoder.
 
+VDD 0.3.0.6 tracks copy-dependent NVENC completion time on the pump.
+If three of four new pictures take at least two frame periods each, the
+dedicated UMDF process requests the Windows Realtime GPU scheduling class.
+Refresh requests and heartbeats do not count. CPU priority, game processes,
+encoder depth and global GPU settings stay unchanged. Only one picture can
+be in flight. The driver samples node-zero running time twice per second
+while boosted. Two consecutive low or invalid samples, 250 ms without a new
+encoded picture, a failed rescue or teardown release the boost. Node zero
+is the 3D engine on the tested RTX adapter. Other mappings can shorten
+the boost. Repeated misses or a denied request impose a five-second cooldown.
+Use the isolated ignored scheduling test with the driver-allocator feature
+to exercise GPU class restoration. Never run it alongside unrelated tests.
+
 Both stream rates negotiate the timed read on START. A 60 fps frame can
 span two 12 ms device waits. Schedule the session check from the original
 acquisition time and join it before delivery. The short console pin remains
@@ -258,6 +271,13 @@ Retry with bounded backoff for up to seven seconds without progress.
 Keep codec, feedback and display ownership across retries. Never reuse the previous picture.
 The separate local monitor test uses the opt-in capture library. The desktop package
 excludes that dependency and has no monitor fallback.
+
+On the viewer, a canvas can stop drawing while the covered video element
+counts new frames as dropped. After 900 ms without a draw, four more video
+frames with the same last draw trigger a switch to the native element.
+Only actual presentation resets the stall timer. If both sinks stop, the
+existing recovery deadline still applies. Neither codec nor peer changes
+when this local renderer switch succeeds.
 
 ### NVENC
 

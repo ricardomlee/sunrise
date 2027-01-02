@@ -95,6 +95,7 @@ struct Progress {
     last: Cell<f64>,
     frames: Cell<u32>,
     lag: Cell<stall::RtpLag>,
+    covered: RefCell<stall::CoveredVideo>,
 }
 
 pub(super) struct Surface {
@@ -301,13 +302,18 @@ impl App {
         &self,
         t: f64,
         native_advanced: bool,
+        total: u32,
     ) -> Option<(u32, u32, u32, &'static str)> {
         let progress = self.surface.borrow().as_ref()?.progress.clone();
-        // When both sinks stop, let the VDD watchdog recover the source.
-        // Only switch renderers if native playback is still advancing.
-        if (progress.failed.get() || t - progress.last.get() > 1800.)
-            && (native_advanced || !element("app").has_attribute("data-vdd"))
-        {
+        // Edge can count every frame behind the canvas as dropped. Uncover
+        // the video before reconnecting, but only count actual presentation
+        // as resumed playback. Neither sink can extend the other's deadline.
+        let vdd = element("app").has_attribute("data-vdd");
+        let last = progress.last.get();
+        let covered = vdd
+            && progress.frames.get() > 0
+            && progress.covered.borrow_mut().observe(t, last, total);
+        if covered || ((progress.failed.get() || t - last > 1800.) && (native_advanced || !vdd)) {
             self.native_only();
             return None;
         }

@@ -144,3 +144,27 @@ impl CompanionLoss {
         }
     }
 }
+
+/// The video element under an opaque canvas may receive pictures without
+/// presenting any. Only use its total counter to try the other renderer.
+#[derive(Default)]
+pub struct CoveredVideo(Option<(f64, u32)>);
+
+impl CoveredVideo {
+    pub fn observe(&mut self, now: f64, last_draw: f64, total: u32) -> bool {
+        // The fast VDD watchdog wakes after 900 ms. Observe several new
+        // pictures while the same canvas frame is stuck, before the 1250 ms
+        // reconnect. A single stale picture or counter reset is insufficient.
+        if now - last_draw < 900. {
+            self.0 = None;
+        } else if let Some((draw, before)) = self.0
+            && draw == last_draw
+            && total >= before
+        {
+            return total - before >= 4;
+        } else {
+            self.0 = Some((last_draw, total));
+        }
+        false
+    }
+}

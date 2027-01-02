@@ -15,7 +15,7 @@ required-features=["bench"]
 [features]
 bench = []
 # Retain allocation diagnostics when built as a standalone WDK library.
-driver-allocator = []
+driver-allocator = ["windows/Wdk_Graphics_Direct3D"]
 desktop-capture = ["dep:windows-capture"]
 speakers = ["windows/Win32_Media_Audio","windows/Win32_Media_KernelStreaming","windows/Win32_Media_Multimedia","windows/Win32_System_Com","windows/Win32_System_Com_StructuredStorage","windows/Win32_System_Memory","windows/Win32_System_Variant"]
 

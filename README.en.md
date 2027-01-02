@@ -75,8 +75,8 @@ Screen matching and balanced quality are the defaults. Change the quality prefer
 
 | Scope | Evidence |
 | --- | --- |
-| Hardware tested | Desktop streaming on Windows 11 x64 with an RTX 4060 Ti and Sunrise VDD 0.3.0.1, 0.3.0.3, 0.3.0.4 and 0.3.0.5. On 0.3.0.3 we verified direct AV1 in Edge and decoded direct HEVC with a standalone WebRTC receiver. |
-| Current source | Host and VDD 0.3.0.5 target Windows 10 2004 x64 (19041) and later. Build and offline checks passed. Windows 10 hardware testing is pending. |
+| Hardware tested | Desktop streaming on Windows 11 x64 with an RTX 4060 Ti and Sunrise VDD 0.3.0.1, 0.3.0.3, 0.3.0.4, 0.3.0.5 and 0.3.0.6. On 0.3.0.3 we verified direct AV1 in Edge and decoded direct HEVC with a standalone WebRTC receiver. |
+| Current source | Host and VDD 0.3.0.6 target Windows 10 2004 x64 (19041) and later. Build and offline checks passed. Windows 10 hardware testing is pending. |
 | Public preview | v0.1.0-preview.1 includes VDD 0.3.0.1. Its installer requires Windows 11 22H2 or later. |
 | Client | Chrome or Edge with WebRTC H.264. Actual frame rate depends on host load, network, decoder and refresh rate. |
 

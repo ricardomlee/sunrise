@@ -153,3 +153,19 @@ fn pictures_from_either_sink_or_a_recovered_socket_cancel_early_retry() {
     loss.observe(2600., false, false);
     assert_eq!(loss.missing_limit_ms(2600.), 4500.);
 }
+
+#[test]
+fn uncover_video_only_for_continued_arrivals_during_the_same_canvas_stall() {
+    let mut covered = stall::CoveredVideo::default();
+    assert!(!covered.observe(750., 100., 80));
+    assert!(!covered.observe(1000., 100., 110));
+    assert!(!covered.observe(1025., 100., 110));
+    assert!(!covered.observe(1050., 100., 111));
+    assert!(covered.observe(1100., 100., 116));
+    assert!(!covered.observe(1200., 1170., 128));
+    assert!(!covered.observe(2100., 1170., 140));
+    assert!(!covered.observe(2150., 1170., 0));
+    assert!(!covered.observe(2200., 1170., 1));
+    assert!(!covered.observe(3400., 2300., 180));
+    assert!(!covered.observe(4000., 2300., 180));
+}

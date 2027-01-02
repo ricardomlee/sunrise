@@ -29,7 +29,12 @@ use anyhow::{Context, Result, ensure};
 use std::time::{Duration, Instant};
 use sunrise_types::VideoCodec;
 
+#[cfg(any(feature = "driver-allocator", test))]
+mod scheduling;
+
 pub(super) struct Producer {
+    #[cfg(feature = "driver-allocator")]
+    scheduling: scheduling::Schedule,
     encoder: BgraEncoder,
     private: Surface,
     generation: u32,
@@ -78,6 +83,8 @@ impl Producer {
         // semantics. No software readback or additional encoder.
         let encoder = BgraEncoder::web_codec(&private.texture, t.fps, t.bitrate, t.codec)?;
         Ok(Self {
+            #[cfg(feature = "driver-allocator")]
+            scheduling: scheduling::Schedule::default(),
             encoder,
             private,
             generation: t.generation,
@@ -117,6 +124,8 @@ impl Producer {
         }
         let s = slot.as_mut().unwrap();
         let now = clock.now();
+        #[cfg(feature = "driver-allocator")]
+        s.scheduling.poll(now);
         let mut copied = false;
         if let Some((src, number)) = surface
             && s.ids.observe(number)?
@@ -161,7 +170,10 @@ impl Producer {
         }
         let begin = clock.now();
         let data = s.encoder.encode()?;
-        let encode_us = ((clock.now() - begin) / 10) as u32;
+        let completed = clock.now();
+        let encode_us = ((completed - begin) / 10) as u32;
+        #[cfg(feature = "driver-allocator")]
+        let measure = s.pending.is_some() && !ticket.refresh;
         bridge.publish(
             t.generation,
             Picture {
@@ -172,6 +184,10 @@ impl Producer {
                 data,
             },
         )?;
+        #[cfg(feature = "driver-allocator")]
+        if measure {
+            s.scheduling.picture(gpu, completed, encode_us, t.fps);
+        }
         if t.sample_hz != 0 {
             s.cadence.admitted(now, t.fps, ticket.refresh);
         }
