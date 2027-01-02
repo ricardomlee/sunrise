@@ -623,7 +623,8 @@ def main():
                 source = "bench-iddcx-game"
             command.append("--" + source + ("-split" if args.split and not args.game else ""))
         elif args.replay:
-            env.update(SUNRISE_VIDEO_SOURCE="file", SUNRISE_H264_PATH=str(args.replay.resolve(strict=True)))
+            env["SUNRISE_H264_PATH"] = str(args.replay.resolve(strict=True))
+            command.append("--bench-replay")
             source = "replay"
         else:
             clip = (args.gpu or args.window).resolve(strict=True)

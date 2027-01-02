@@ -9,6 +9,9 @@ rust-version.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+bench = []
+
 [[test]]
 name = "control_state"
 path = "src/control_state.rs"

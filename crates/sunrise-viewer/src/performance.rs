@@ -342,7 +342,6 @@ impl Session {
                 "gpu" => "GPU 取帧",
                 "vdd-control" => "离屏交换链取帧",
                 "iddcx" => "虚拟屏取帧",
-                "ffmpeg" => "FFmpeg 取帧及编码",
                 "file" => "文件回放",
                 _ => "采集",
             },

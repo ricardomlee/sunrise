@@ -254,3 +254,63 @@ fn restrict_endpoints() {
         .is_ok()
     );
 }
+
+// Parse the launcher arguments without starting a listener, worker or dialog.
+#[cfg(all(windows, feature = "native-nvenc"))]
+#[test]
+fn windows_launcher_dispatch() -> Result<()> {
+    use std::path::Path;
+    let parse = |args: &[&str]| cli::parse(args.iter().map(|arg| arg.to_string()).collect());
+    assert!(
+        matches!(parse(&[])?, Command::Serve(o) if !o.mode.remote() && !o.mode.desktop() && !o.input && !o.audio)
+    );
+    assert!(matches!(parse(&["--tailscale"])?, Command::Serve(o) if o.mode.remote()));
+    let public = [
+        "--ipv6-desktop",
+        "2408:abcd::12",
+        "--allow-input",
+        "--admin-input",
+        "--gamepad",
+        "--audio",
+    ];
+    assert!(
+        matches!(parse(&public)?,Command::Serve(o) if o.mode.public_ip().is_some() && o.input && o.admin_input && o.audio && o.gamepad)
+    );
+    assert!(matches!(
+        parse(&["--desktop-worker", "42"])?,
+        Command::Worker(42)
+    ));
+    let file = r"C:\Program Files\Sunrise-DesktopInput\sample.phc";
+    assert!(
+        matches!(parse(&["--desktop-input-worker","42","--password-file",file])?, Command::InputWorker(42,Some(path)) if path==Path::new(file))
+    );
+    assert!(matches!(
+        parse(&["--desktop-input-worker", "42"])?,
+        Command::InputWorker(42, None)
+    ));
+    assert!(
+        matches!(parse(&["--set-admin-password",file])?,Command::SetPassword(path) if path==Path::new(file))
+    );
+    assert!(matches!(parse(&["--wake-vdd"])?, Command::Wake));
+    for args in [
+        &["--pair-device", "desk.example.com"][..],
+        &["--cancel-pairing", "desk.example.com"],
+        &["--trusted-devices", "desk.example.com"],
+        &["--revoke-device", "desk.example.com", "example-id"],
+    ] {
+        assert!(matches!(parse(args)?,Command::DeviceAdmin(actual) if actual==args));
+    }
+    for invalid in [
+        &["--desktop-worker", "42", "--game-pid", "12"][..],
+        &["--desktop-input-worker", "42", "--password-file"],
+        &["--set-admin-password"],
+        &["--wake-vdd", "--allow-input"],
+        &["--bench-iddcx-worker", "42"],
+        &["--bench-gpu"],
+        &["--bench-network"],
+        &["--ipv6-desktop", "2408:abcd::12", "--tailscale"],
+    ] {
+        assert!(parse(invalid).is_err());
+    }
+    Ok(())
+}

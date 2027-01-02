@@ -651,10 +651,16 @@ impl App {
             .set(game_mode() && matches!(source.as_deref(), Some("desktop" | "rdp")));
         let label = match source.as_deref() {
             Some("replay") => "测试视频",
+            #[cfg(feature = "bench")]
             Some("bench-gpu") => "GPU 离屏测试",
+            #[cfg(feature = "bench")]
             Some("bench-vdd") => "VDD 离屏测试",
+            #[cfg(feature = "bench")]
             Some("bench-iddcx") => "Sunrise 虚拟屏实测",
+            #[cfg(feature = "bench")]
+            Some("bench-iddcx-game") => "Sunrise 游戏实测",
             Some("native-vdd") => "Sunrise 虚拟屏",
+            #[cfg(feature = "bench")]
             Some("bench-window") => "WGC 窗口测试",
             Some("rdp") => "RDP 桌面",
             _ => "远程桌面",

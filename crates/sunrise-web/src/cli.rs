@@ -154,7 +154,7 @@ pub(crate) const DESKTOP_HELP: &str = "Sunrise for Windows
   sunrise-web --pair-device DOMAIN | --cancel-pairing DOMAIN
   sunrise-web --trusted-devices DOMAIN | --revoke-device DOMAIN ID
   sunrise-web --wake-vdd
-  sunrise-web --version
+  sunrise-web --version | --help
 
 Start from a standard console with Start-Sunrise.ps1. The desktop needs
 a dedicated Sunrise VDD. Set SUNRISE_DOMAIN for TLS and passkey sign-in.";

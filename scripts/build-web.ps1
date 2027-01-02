@@ -13,9 +13,11 @@ try {
     $metadata = & cargo metadata --no-deps --format-version 1 --locked
     if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed" }
     $targetDir = ($metadata | ConvertFrom-Json).target_directory
-    $viewerDir = Join-Path $targetDir "viewer"
+    $viewerDir = Join-Path $targetDir $(if ($Benchmark) { 'viewer-bench' } else { 'viewer' })
     $wasm = Join-Path $targetDir "wasm32-unknown-unknown/release/sunrise_viewer.wasm"
-    & cargo build --locked --release --target wasm32-unknown-unknown -p sunrise-viewer
+    $viewerArgs = @('build','--locked','--release','--target','wasm32-unknown-unknown','-p','sunrise-viewer')
+    if ($Benchmark) { $viewerArgs += @('--features','bench') }
+    & cargo @viewerArgs
     if ($LASTEXITCODE -ne 0) { throw "Viewer build failed" }
     & wasm-bindgen --target web --no-typescript --out-name viewer --out-dir $viewerDir $wasm
     if ($LASTEXITCODE -ne 0) { throw "WASM bindings failed" }
