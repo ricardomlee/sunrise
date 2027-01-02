@@ -14,6 +14,7 @@ use std::{
 use sunrise_media_engine::{CaptureClock, VddFrame, VddSource, VddTarget};
 use tokio::sync::mpsc;
 mod checks;
+mod sampling;
 pub mod split;
 use windows::Win32::System::Power::{
     ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
@@ -471,11 +472,6 @@ impl Source {
     }
 }
 
-pub enum CaptureEnd {
-    Closed,
-    EmptyDesktop(VddTarget),
-}
-
 pub fn produce(
     stats: &Stats,
     tx: &mpsc::Sender<Result<Frame>>,
@@ -484,14 +480,33 @@ pub fn produce(
     bitrate: u32,
     negotiated: Option<VddTarget>,
     codec: sunrise_types::VideoCodec,
-) -> Result<CaptureEnd> {
+) -> Result<()> {
     let offscreen = kind.offscreen();
     let _schedule = if offscreen {
         None
     } else {
         schedule_media_thread()
     };
-    let mut source = Source::start(kind, fps, bitrate, codec)?;
+    // Only a verified display determines the extraction rate. Preserve
+    // the requested rate across a game modeset and recompute on each OPEN.
+    let expected = if kind == Kind::Native {
+        Some(VddSource::checked_target()?)
+    } else {
+        negotiated
+    };
+    // 0.3.0.4 selects raw textures before NVENC. Only older devices
+    // need the single-slot compatibility timer and bitrate compensation.
+    let mut sampling = expected
+        .and_then(|out| sampling::Sampler::new(out.mode(), fps))
+        .filter(|_| match kind {
+            Kind::Desktop => !split::device_paces(),
+            Kind::Native => !VddSource::supports_pacing(),
+            #[cfg(feature = "bench")]
+            _ => false,
+        });
+    let device_fps = if sampling.is_some() { 120 } else { fps };
+    let encoder_bps = |bps| sampling::encoder_bps(bps, device_fps, fps);
+    let mut source = Source::start(kind, device_fps, encoder_bps(bitrate), codec)?;
     let clock = CaptureClock::new()?;
     let mut pacer = DevicePacer::default();
     let target = source.target();
@@ -502,10 +517,9 @@ pub fn produce(
     if let Some(output) = target {
         output.position()?;
         ensure!(
-            negotiated.is_none_or(|t| t == output),
+            expected.is_none_or(|t| t == output),
             "VDD changed after selection"
         );
-        stats.desktop_fallback.store(false, Ordering::Relaxed);
         stats.set_display(Some(Target::Vdd(output)))?;
     }
     let interval = Duration::from_secs_f64(1.0 / fps as f64);
@@ -564,21 +578,24 @@ pub fn produce(
             }
             continue;
         }
+        if let Some(sample) = &sampling
+            && !stats.request_idr.load(Ordering::Acquire)
+            && let Some(delay) = sample.wait(Instant::now())
+        {
+            thread::sleep(delay);
+            if tx.is_closed() {
+                break;
+            }
+        }
         let bps = stats.bitrate.load(Ordering::Relaxed);
         let refresh = stats.request_idr.swap(false, Ordering::Relaxed);
         let waiting = matches!(&source, Source::Device(d) if d.read_timing().is_some());
         pacer.before_read(refresh, waiting)?;
-        let Some(pic) = source.poll(bps, refresh)? else {
+        let Some(pic) = source.poll(encoder_bps(bps), refresh)? else {
             if kind == Kind::Desktop {
-                // Only a complete VS05 empty response permits the host
-                // to try another capture API. Drop this lease on return.
-                crate::session::ready()?;
-                let output = target.context("missing desktop display")?;
-                ensure!(
-                    output.is_only_output() && output.position()? == (0, 0),
-                    "desktop changed"
-                );
-                return Ok(CaptureEnd::EmptyDesktop(output));
+                // An empty desktop transaction ends this lease. Drop the
+                // reader before reopening, never queue another read behind it.
+                anyhow::bail!("IddCx lease lost its picture");
             }
             if awaiting_first && last.elapsed() >= Duration::from_millis(FIRST_FRAME_MS.into()) {
                 awaiting_first = false;
@@ -597,10 +614,13 @@ pub fn produce(
         };
         awaiting_first = false;
         last = Instant::now();
+        if let Some(sample) = &mut sampling {
+            sample.received(last, pic.sampled, refresh);
+        }
         // Split readers do their own per-frame checks on both sides
         // of the pipe. In-process capture performs them here.
         if !kind.worker() && !kind.offscreen() {
-            pacer.received(&pic, fps, waiting, &clock)?;
+            pacer.received(&pic, device_fps, waiting, &clock)?;
         }
         let ready = pic
             .sampled
@@ -626,7 +646,7 @@ pub fn produce(
         }
         stats.bytes.fetch_add(size, Ordering::Relaxed);
     }
-    Ok(CaptureEnd::Closed)
+    Ok(())
 }
 
 #[cfg(test)]

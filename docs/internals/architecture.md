@@ -18,7 +18,7 @@ Browser
                        │
          ┌─────────────┴────────────────┐
   desktop worker                 optional input worker
-  VDD lease / WGC                local grant and input checks
+  VDD lease                      local grant and input checks
          │
   Windows driver host
   IddCx → D3D11 → NVENC
@@ -158,7 +158,16 @@ Browser zoom, power saving and background throttling can affect estimates.
 Manual mode must still match an advertised tuple.
 A stream at 60 fps can sample a display running at 120 Hz.
 A 144 Hz display feeding 120 fps has no integer sampling ratio.
-The worker can use WGC for that combination.
+With VDD 0.3.0.4 or later the producer uses the nearest display arrival to each
+QPC deadline. Only the raw texture is replaceable. NVENC keeps the requested
+60 or 120 fps profile and the host can keep its device read posted. Publish the
+last change even if composition goes idle. Advance the deadline on admission
+only and rebase after a long gap or a requested keyframe.
+With earlier drivers the host paces consumption of the single encoded slot for
+these ratios. A 60 fps stream uses the 120 fps device profile to avoid the fixed
+60 fps admission gate. Scale the NVENC target for the same bits per delivered
+picture, subject to the 45 Mbps ceiling. Slower displays supply real arrivals.
+Matched modes and 120 Hz to 60 fps retain the native fast path.
 
 | Offer header | Meaning |
 | --- | --- |
@@ -168,7 +177,7 @@ The worker can use WGC for that combination.
 
 A desktop offer must include a complete valid display tuple.
 The direct profiles are `game60` and `game120`.
-The WGC profiles are `detail60` and `detail120`.
+Older clients can send detail60 and detail120 as aliases for the corresponding direct rate.
 Reject contradictory or duplicated headers before taking the lease.
 Return the actual display mode to the viewer.
 Store preferences after successful playback.
@@ -212,32 +221,40 @@ Protected content and invalid targets fail closed.
 A versioned device interface returns bounded results.
 No caller-provided texture pointer crosses the device interface.
 
-### Windows capture path
+### Capture recovery
 
-WGC uses the pinned monitor for the dedicated desktop.
-A lost direct feed can reopen through WGC on that monitor.
-Verify the target again before allowing input.
-Local monitor capture has its own selection and DXGI fallback policy.
-A disconnected session cannot be made usable by changing capture APIs.
+An empty picture response closes the lease. A missing reply invalidates the pipe.
+A watchdog in the dedicated capture worker checks active commands every 250 ms.
+It exits that worker if a read remains blocked for 1.5 seconds, allowing the launcher
+to replace it. Idle time has no deadline. OPEN and display selection allow 8 and
+13 seconds respectively.
+Clear the input mapping before recovery and require a fresh peer handshake after worker exit.
+Retry with bounded backoff for up to seven seconds without progress.
+Keep codec, feedback and display ownership across retries. Never reuse the previous picture.
+The separate local monitor test uses the opt-in capture library. The desktop package
+excludes that dependency and has no monitor fallback.
 
 ### NVENC
 
 The browser path uses D3D11 BGRA input and NVIDIA's encode API.
 Web SDR uses H.264, AV1 or HEVC without B-frames or lookahead.
-Desktop WGC and direct capture negotiate the same WebRTC formats.
 A read-only device query advertises tagged stream support to the local worker.
-The VS05 handshake carries that capability. VH05 signals H.264 only.
+VS06 advertises direct codecs plus pre-encode sampling, VS05 advertises direct
+codecs only, and VH05 signals H.264 only. The device answers the read-only
+pacing query with the same bounded status record. On supported fractional
+ratios the client places the validated display Hz in bits 8–31 of the request
+flags. Zero keeps the legacy layout. Bind the rate to the lease at START.
 The desktop OPEN word carries fps, kilobits per second and codec in
 bits 0–7, 8–23 and 24–31 respectively. Live IOCTL flags retain refresh
-in bit zero and store the codec ID above it. H.264 uses ID 0, AV1 uses 1
+in bit zero and store the codec ID in bits 1–7. H.264 uses ID 0, AV1 uses 1
 and HEVC uses 2. READ and STOP must match the original codec.
 The reply's first DWORD is 2 with the codec ID in the high word, including
 empty replies. This preserves legacy H.264 clients. Validate the tag and
-complete access unit before delivery. A WGC fallback preserves the codec.
+complete access unit before delivery. Reopening preserves the codec.
 Follow mode pins the current sole display even on the first open.
 It never requests a mode switch. Reopen always respects the current mode.
-Web SDR uses P3 at 60 fps and P2 at 120 fps.
-The direct producer uses the same Web SDR preset and color metadata as WGC.
+Web SDR uses P3 on a 60 fps device profile and P2 on a 120 fps device profile.
+The direct producer tags the output with Web SDR color metadata.
 VBV capacity is the bitrate divided by the target frame rate.
 Reuse the session, surface registration and event across frames.
 An explicit refresh requests an IDR with parameter sets.

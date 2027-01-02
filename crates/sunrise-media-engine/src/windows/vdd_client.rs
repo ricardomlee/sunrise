@@ -36,6 +36,18 @@ const INTERFACE: GUID = GUID::from_u128(0x7478a052_35f7_4d35_85f4_7d4c7b706351);
 const MODES: u32 = 0x00226010;
 const CODECS: u32 = 0x00226014;
 
+const PACING: u32 = 0x00226018;
+
+pub(super) fn supports_pacing() -> bool {
+    open().is_ok_and(|file| pacing(&file))
+}
+
+fn pacing(file: &OwnedHandle) -> bool {
+    request_bytes(file, PACING, &mut [0; SIZE])
+        .and_then(Reply::for_wake)
+        .is_ok()
+}
+
 pub(super) fn supports_direct_codecs() -> bool {
     let Ok(file) = open() else { return false };
     let mut buf = [0; SIZE];
@@ -136,6 +148,15 @@ pub(super) struct Device {
 }
 
 impl Device {
+    pub(super) fn sampling_rate(&self, fps: u32) -> u32 {
+        let mode = self.target.mode();
+        if mode.needs_sampling(fps) && pacing(&self.file) {
+            mode.hz
+        } else {
+            0
+        }
+    }
+
     pub(super) fn open() -> Result<Self> {
         let file = open()?;
         let mut buf = [0; SIZE];

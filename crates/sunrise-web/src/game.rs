@@ -287,7 +287,6 @@ pub fn benchmark(q: WebQuality, window: bool) -> Result<Box<dyn VideoSource>> {
             None,
             Some(owner),
             CursorCaptureSettings::WithoutCursor,
-            None,
         );
     }
     let clip = GpuReplay::open(file)?;
@@ -323,27 +322,6 @@ pub fn open(profile: WebQuality, pinned: Option<Monitor>) -> Result<Box<dyn Vide
         #[cfg(feature = "bench")]
         None,
         cursor,
-        None,
-    )
-}
-
-/// Dedicated desktop capture. Never consult a monitor override
-/// or the primary display. The caller owns the worker's dedicated VDD lease.
-pub(super) fn desktop_wgc(
-    target: Monitor,
-    size: (u32, u32),
-    fps: u32,
-    bitrate: u32,
-    codec: sunrise_types::VideoCodec,
-) -> Result<Box<dyn VideoSource>> {
-    wgc(
-        WebQuality { fps, bitrate },
-        target,
-        Some(target.index()?),
-        #[cfg(feature = "bench")]
-        None,
-        CursorCaptureSettings::WithCursor,
-        Some((size, codec)),
     )
 }
 
@@ -353,7 +331,6 @@ fn wgc<T: TryInto<GraphicsCaptureItemType> + Send + 'static>(
     number: Option<usize>,
     #[cfg(feature = "bench")] presenter: Option<ReplayWindow>,
     cursor: CursorCaptureSettings,
-    desktop: Option<((u32, u32), sunrise_types::VideoCodec)>,
 ) -> Result<Box<dyn VideoSource>> {
     let (tx, rx) = mpsc::sync_channel(1);
     let interval = if GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
@@ -376,16 +353,15 @@ fn wgc<T: TryInto<GraphicsCaptureItemType> + Send + 'static>(
     let capture = Capture(Some(control));
     rx.recv_timeout(Duration::from_millis(2500))
         .context("no initial WGC texture")?;
-    let encoder = BgraEncoder::web_codec(
+    let encoder = BgraEncoder::web_sdr(
         shared
             .lock()
             .texture
             .as_mut()
             .context("no WGC texture")?
-            .output(desktop.map(|(size, _)| size))?,
+            .output(None)?,
         profile.fps,
         profile.bitrate,
-        desktop.map(|(_, codec)| codec).unwrap_or_default(),
     )
     .context("game capture needs an NVENC-capable D3D11 device")?;
     Ok(Box::new(Game {

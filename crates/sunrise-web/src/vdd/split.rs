@@ -6,7 +6,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    sync::{Mutex, MutexGuard, OnceLock},
+    sync::{Condvar, Mutex, MutexGuard, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -34,19 +34,41 @@ const CLOSE: u32 = 4;
 const PIN_DISPLAY: u32 = 5;
 const SELECT_MODE: u32 = 6;
 mod mode;
+mod watchdog;
 pub(crate) use mode::select_mode;
 const MAGIC: [u8; 4] = *b"VD04";
 // Game handshakes also identify the process selected by the local operator.
 const GAME_MAGIC: [u8; 4] = *b"VG05";
+const PACED_MAGIC: [u8; 4] = *b"VS06";
 const DESKTOP_MAGIC: [u8; 4] = *b"VS05";
 const H264_ONLY_MAGIC: [u8; 4] = *b"VH05";
 // A replacement worker probes again. This hint only avoids negotiating
 // an unsupported codec. Each encoder OPEN still requires a tagged reply.
-static DIRECT_CODECS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+type Capability = tokio::sync::watch::Sender<Option<[u8; 4]>>;
+static DIRECT_CODECS: std::sync::LazyLock<Capability> =
+    std::sync::LazyLock::new(|| Capability::new(None));
 
-pub(crate) fn direct_codecs() -> bool {
-    DIRECT_CODECS.load(std::sync::atomic::Ordering::Acquire)
+async fn wait_for_codecs(state: &Capability) -> bool {
+    // Unknown while the worker is starting. A slow handshake must not be
+    // mistaken for a legacy driver. Already-known capabilities never wait.
+    let mut receiver = state.subscribe();
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(1200),
+            receiver.wait_for(Option::is_some)
+        ).await,
+        Ok(Ok(ready)) if matches!(*ready, Some(DESKTOP_MAGIC | PACED_MAGIC))
+    )
 }
+
+pub(super) fn device_paces() -> bool {
+    *DIRECT_CODECS.borrow() == Some(PACED_MAGIC)
+}
+
+pub(crate) async fn direct_codecs() -> bool {
+    wait_for_codecs(&DIRECT_CODECS).await
+}
+
 // The original 36 bytes followed by thirteen u32 timing fields. Both
 // endpoints verify the same executable and agree on this version first.
 const HEADER: usize = 36 + 13 * 4;
@@ -63,6 +85,7 @@ fn micros(begin: u64, end: u64) -> u32 {
     (end.saturating_sub(begin) / 10).min(u64::from(u32::MAX)) as u32
 }
 struct Link {
+    available: Condvar,
     pipe: Mutex<Channel>,
     picture: OwnedHandle,
     _game: Option<Game>,
@@ -93,6 +116,16 @@ impl Link {
             .pipe
             .lock()
             .map_err(|_| anyhow::anyhow!("capture pipe failed"))?;
+        // The supervisor can replace a dead owner while capture is waiting.
+        // Wake as soon as its handshake succeeds, not on the next backoff tick.
+        let file = if !file.ready || file.pending {
+            self.available
+                .wait_timeout_while(file, Duration::from_millis(750), |c| !c.ready || c.pending)
+                .map_err(|_| anyhow::anyhow!("capture pipe failed"))?
+                .0
+        } else {
+            file
+        };
         ensure!(
             file.ready && !file.pending,
             "waiting for desktop capture worker"
@@ -102,12 +135,14 @@ impl Link {
 
     fn listen(&self) {
         loop {
+            let mut idle_ms = 50;
             if let Ok(mut channel) = self.pipe.try_lock() {
                 let h = HANDLE(channel.as_raw_handle());
                 let connected = channel.ready && !channel.pending && pipe_alive(h);
                 if !connected {
                     if channel.ready {
                         tracing::warn!("capture worker disconnected, awaiting replacement");
+                        DIRECT_CODECS.send_replace(None);
                         channel.ready = false;
                         channel.pending = false;
                         unsafe {
@@ -115,9 +150,10 @@ impl Link {
                         }
                     }
                     match accept_desktop(&mut channel.file, HANDLE(self.picture.as_raw_handle())) {
-                        Ok(false) => (),
+                        Ok(false) => idle_ms = 15,
                         Ok(true) => {
                             channel.ready = true;
+                            self.available.notify_all();
                             tracing::info!("desktop capture worker ready");
                         }
                         Err(err) => {
@@ -129,7 +165,7 @@ impl Link {
                     }
                 }
             }
-            thread::sleep(Duration::from_millis(75));
+            thread::sleep(Duration::from_millis(idle_ms));
         }
     }
 }
@@ -154,13 +190,13 @@ fn accept_desktop(file: &mut File, signal: HANDLE) -> Result<bool> {
     let mut magic = [0; 4];
     ensure!(
         read(file, &mut magic, Instant::now() + Duration::from_secs(2))?
-            && matches!(magic, DESKTOP_MAGIC | H264_ONLY_MAGIC),
+            && matches!(magic, PACED_MAGIC | DESKTOP_MAGIC | H264_ONLY_MAGIC),
         "invalid desktop worker"
     );
     unsafe {
         ResetEvent(signal)?;
     }
-    DIRECT_CODECS.store(magic == DESKTOP_MAGIC, std::sync::atomic::Ordering::Release);
+    DIRECT_CODECS.send_replace(Some(magic));
     Ok(true)
 }
 
@@ -315,6 +351,7 @@ pub fn prepare(game: bool, desktop: bool) -> Result<()> {
         // input broker and authenticated web service have their own lifetimes.
         ensure!(
             LINK.set(Link {
+                available: Condvar::new(),
                 pipe: Mutex::new(Channel {
                     file,
                     ready: false,
@@ -363,6 +400,7 @@ pub fn prepare(game: bool, desktop: bool) -> Result<()> {
     };
     ensure!(
         LINK.set(Link {
+            available: Condvar::new(),
             pipe: Mutex::new(Channel {
                 file,
                 ready: true,
@@ -458,18 +496,6 @@ impl Reader {
         }
         Ok(reader)
     }
-    pub fn check_pin(&self) -> Result<()> {
-        ensure!(
-            pipe_alive(HANDLE(self.file.as_raw_handle())),
-            "display pin worker exited"
-        );
-        ensure!(
-            self.output.is_some_and(VddTarget::is_only_output),
-            "pinned display changed"
-        );
-        Ok(())
-    }
-
     pub fn read_frame(&mut self, bps: u32, idr: bool) -> Result<Option<VddFrame>> {
         #[cfg(feature = "bench")]
         let checking = self.clock.now();
@@ -493,7 +519,10 @@ impl Reader {
         self.preflight.before_read(idr, true)?;
         self.file.pending = true;
         request(&mut self.file, if idr { REFRESH } else { NEXT }, bps)?;
-        let until = Instant::now() + Duration::from_secs(4);
+        // A stalled worker cannot send NO_PICTURE. Abandon its pipe only
+        // after giving it time to finish an ordinary idle-frame request.
+        let until =
+            Instant::now() + Duration::from_millis(if self.output.is_some() { 1100 } else { 4000 });
         use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
         let signal = HANDLE(self.picture.as_raw_handle());
         let first = std::mem::take(&mut self.first_desktop_frame);
@@ -511,6 +540,10 @@ impl Reader {
             );
             if repaint {
                 crate::session::still_ready(session)?;
+                ensure!(
+                    self.output.is_some_and(VddTarget::is_only_output),
+                    "VDD changed during startup"
+                );
                 super::request_initial_repaint();
                 repaint = false;
             }
@@ -710,7 +743,9 @@ pub fn worker(pid: u32, game_pid: Option<u32>, desktop: bool) -> Result<()> {
     let mut _schedule = None;
     let mut display_request = None;
     file.write_all(if desktop {
-        if VddSource::supports_direct_codecs() {
+        if VddSource::supports_pacing() {
+            &PACED_MAGIC
+        } else if VddSource::supports_direct_codecs() {
             &DESKTOP_MAGIC
         } else {
             &H264_ONLY_MAGIC
@@ -723,6 +758,11 @@ pub fn worker(pid: u32, game_pid: Option<u32>, desktop: bool) -> Result<()> {
     if let Some(game) = &game {
         file.write_all(&game.pid.to_le_bytes())?;
     }
+    let watchdog = desktop.then(watchdog::Watchdog::start).transpose()?;
+    #[cfg(test)]
+    let mut stall_at = desktop && std::env::var_os("SUNRISE_TEST_STALL").is_some();
+    #[cfg(test)]
+    let mut requests = 0u32;
     let mut modes = mode::Lease::default();
     let mut source = None;
     let mut fps = 0;
@@ -735,6 +775,9 @@ pub fn worker(pid: u32, game_pid: Option<u32>, desktop: bool) -> Result<()> {
     let mut simulate_timeout = desktop && std::env::var_os("SUNRISE_TEST_EMPTY_LEASE").is_some();
     let clock = CaptureClock::new()?;
     'commands: loop {
+        if let Some(watchdog) = &watchdog {
+            watchdog.idle();
+        }
         let mut args = [0u8; 8];
         let idle = if source.is_some() { 2 } else { 25 };
         let deadline = Instant::now() + Duration::from_secs(idle);
@@ -752,6 +795,9 @@ pub fn worker(pid: u32, game_pid: Option<u32>, desktop: bool) -> Result<()> {
         }
         let op = u32::from_le_bytes(args[..4].try_into()?);
         let value = u32::from_le_bytes(args[4..].try_into()?);
+        if let Some(watchdog) = &watchdog {
+            watchdog.begin(op);
+        }
         match op {
             SELECT_MODE if desktop && source.is_none() && display_request.is_none() => {
                 // A display transition may be refused. Keep the worker and
@@ -855,9 +901,17 @@ pub fn worker(pid: u32, game_pid: Option<u32>, desktop: bool) -> Result<()> {
             }
             NEXT | REFRESH => {
                 let src = source.as_mut().context("no active capture")?;
+                #[cfg(test)]
+                if stall_at {
+                    requests += 1;
+                    if requests == 205 {
+                        stall_at = false;
+                        thread::sleep(Duration::from_secs(10));
+                    }
+                }
                 let mut refresh = op == REFRESH;
                 let deadline =
-                    Instant::now() + Duration::from_millis(if desktop { 650 } else { 3000 });
+                    Instant::now() + Duration::from_millis(if desktop { 420 } else { 3000 });
                 #[cfg(test)]
                 let deadline = if std::mem::take(&mut simulate_timeout) {
                     Instant::now()
@@ -985,12 +1039,28 @@ pub fn worker(pid: u32, game_pid: Option<u32>, desktop: bool) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn codec_offer_waits_for_handshake_and_observes_replacement() {
+        let state = Capability::new(None);
+        let connect = async {
+            tokio::task::yield_now().await;
+            state.send_replace(Some(PACED_MAGIC));
+        };
+        let (supported, ()) = tokio::join!(wait_for_codecs(&state), connect);
+        assert!(supported);
+        state.send_replace(Some(DESKTOP_MAGIC));
+        assert!(wait_for_codecs(&state).await);
+        state.send_replace(Some(H264_ONLY_MAGIC));
+        assert!(!wait_for_codecs(&state).await);
+    }
+
     #[test]
     fn game_capture_requires_a_different_process_and_its_own_handshake() {
         assert!(Game::pin(0).is_err());
         assert!(Game::pin(std::process::id()).is_err());
         assert_ne!(MAGIC, GAME_MAGIC);
         for other in [MAGIC, GAME_MAGIC] {
+            assert_ne!(PACED_MAGIC, other);
             assert_ne!(DESKTOP_MAGIC, other);
             assert_ne!(H264_ONLY_MAGIC, other);
         }

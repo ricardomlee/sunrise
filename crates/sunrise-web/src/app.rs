@@ -134,9 +134,8 @@ async fn offer(
     let stream = host.stream(&h)?;
     #[cfg(all(windows, feature = "native-nvenc"))]
     if host.options.mode.desktop()
-        && !stream.detail()
         && stream.codec != sunrise_types::VideoCodec::H264
-        && !crate::vdd::split::direct_codecs()
+        && !crate::vdd::split::direct_codecs().await
     {
         // Let the browser retry H.264 before starting ICE or touching
         // the display on a host with a legacy driver.
@@ -264,7 +263,7 @@ impl Host {
         let desktop = network::Settings::from_headers(headers, self.options.mode.desktop())
             .map_err(|_| StatusCode::BAD_REQUEST)?;
         // Only dedicated desktops negotiate codecs. The selected format
-        // survives a change of capture API for the same pinned target.
+        // survives reopening capture on the same pinned target.
         use sunrise_types::VideoCodec;
         let codec = match headers.get("x-sunrise-codec").map(|h| h.as_bytes()) {
             None | Some(b"h264") => VideoCodec::H264,

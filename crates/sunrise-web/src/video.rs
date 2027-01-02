@@ -1,6 +1,6 @@
 //! A single owner per capture session. Never block the RTC worker on DXGI or NVENC.
 use crate::media::{self, VideoSource};
-#[cfg(all(windows, feature = "capture-windows"))]
+#[cfg(all(windows, feature = "native-nvenc"))]
 use crate::session;
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -24,7 +24,7 @@ pub enum Source {
     File,
     #[cfg(feature = "bench")]
     BenchReplay,
-    #[cfg(all(windows, feature = "native-nvenc"))]
+    #[cfg(all(windows, feature = "monitor-test"))]
     Desktop,
     #[cfg(all(windows, feature = "native-nvenc"))]
     Vdd(crate::vdd::Kind),
@@ -45,7 +45,6 @@ pub enum Quality {
     },
     Native {
         mode: crate::modes::Mode,
-        direct: bool,
         fps: u32,
     },
 }
@@ -74,25 +73,13 @@ impl Quality {
             std::str::from_utf8(resolution?).ok()?,
             std::str::from_utf8(hz).ok()?,
         )?;
-        let (direct, fps) = match profile {
-            b"detail60" => (false, 60),
-            b"detail120" => (false, 120),
-            b"game60" => (true, 60),
-            b"game120" => (true, 120),
+        // Accept older clients' profile names as rate aliases only.
+        let fps = match profile {
+            b"game60" | b"detail60" => 60,
+            b"game120" | b"detail120" => 120,
             _ => return None,
         };
-        Some(Self::Native { mode, direct, fps })
-    }
-
-    fn detail_size(self) -> Option<(u32, u32)> {
-        match self {
-            Self::Native {
-                mode,
-                direct: false,
-                ..
-            } => Some(mode.size),
-            _ => None,
-        }
+        Some(Self::Native { mode, fps })
     }
 
     pub fn game(self) -> bool {
@@ -102,7 +89,7 @@ impl Quality {
         Some(match self {
             Self::Host => return None,
             Self::Local { fps } => (fps, if fps == 120 { 45_000_000 } else { 24_000_000 }),
-            Self::Native { mode, direct, fps } => (fps, mode.budget(direct, fps) * 1_000_000),
+            Self::Native { mode, fps } => (fps, mode.budget(true, fps) * 1_000_000),
         })
     }
 }
@@ -115,22 +102,21 @@ pub struct Stats {
     pub game: bool,
     pub bitrate: AtomicU32,
     pub network: Option<crate::network::Network>,
-    pub desktop_fallback: AtomicBool,
     pub request_idr: AtomicBool,
     pub local_viewer: AtomicBool,
     pub clock_hold: AtomicBool,
     pub(crate) vdd_refresh: Option<std::sync::Mutex<Option<Instant>>>,
-    #[cfg(all(windows, feature = "capture-windows"))]
+    #[cfg(all(windows, feature = "native-nvenc"))]
     pub display: std::sync::RwLock<Option<crate::controls::Target>>,
     pub finish: AtomicBool,
 }
 
 impl Stats {
-    #[cfg(all(windows, feature = "capture-windows"))]
+    #[cfg(all(windows, feature = "native-nvenc"))]
     pub(crate) fn display(&self) -> Option<crate::controls::Target> {
         *self.display.read().ok()?
     }
-    #[cfg(all(windows, feature = "capture-windows"))]
+    #[cfg(all(windows, feature = "native-nvenc"))]
     pub(crate) fn set_display(&self, value: Option<crate::controls::Target>) -> Result<()> {
         *self
             .display
@@ -165,10 +151,6 @@ pub struct Stream {
     pub stats: Arc<Stats>,
 }
 impl Stream {
-    pub fn detail(&self) -> bool {
-        self.quality.detail_size().is_some()
-    }
-
     pub fn game120(&self) -> bool {
         matches!(
             self.quality,
@@ -194,11 +176,9 @@ impl Stream {
         let network = desktop.filter(|_| max > 0).map(|settings| {
             let net = crate::network::Network::new(max, settings, codec);
             match quality {
-                Quality::Native {
-                    mode,
-                    direct: true,
-                    fps,
-                } => net.with_mode_budget(mode.budget(false, fps) * 1_000_000),
+                Quality::Native { mode, fps } => {
+                    net.with_mode_budget(mode.budget(false, fps) * 1_000_000)
+                }
                 _ => net,
             }
         });
@@ -230,7 +210,7 @@ fn check_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(windows, feature = "capture-windows"))]
+#[cfg(all(windows, feature = "monitor-test"))]
 fn desktop_label() -> &'static str {
     if session::rdp() { "rdp" } else { "desktop" }
 }
@@ -256,7 +236,7 @@ impl Source {
     }
 
     pub fn disconnected(self) -> bool {
-        #[cfg(all(windows, feature = "capture-windows"))]
+        #[cfg(all(windows, feature = "native-nvenc"))]
         if !self.is_file() {
             #[cfg(feature = "bench")]
             #[cfg(feature = "native-nvenc")]
@@ -272,7 +252,7 @@ impl Source {
     }
 
     pub fn verify_display(self) -> Result<()> {
-        #[cfg(all(windows, feature = "capture-windows"))]
+        #[cfg(all(windows, feature = "native-nvenc"))]
         #[cfg(feature = "native-nvenc")]
         if let Self::Vdd(kind) = self
             && !kind.offscreen()
@@ -364,7 +344,7 @@ impl Source {
                 check_file(Path::new(&path))?;
                 Ok(Self::File)
             }
-            #[cfg(all(windows, feature = "native-nvenc"))]
+            #[cfg(all(windows, feature = "monitor-test"))]
             "native-nvenc" => Ok(Self::Desktop),
             _ => anyhow::bail!(
                 "unsupported video source {name}. Build on Windows with native-nvenc or set SUNRISE_VIDEO_SOURCE=file"
@@ -377,7 +357,7 @@ impl Source {
             Self::File => "replay",
             #[cfg(feature = "bench")]
             Self::BenchReplay => "replay",
-            #[cfg(all(windows, feature = "native-nvenc"))]
+            #[cfg(all(windows, feature = "monitor-test"))]
             Self::Desktop => desktop_label(),
             #[cfg(feature = "bench")]
             #[cfg(all(windows, feature = "native-nvenc"))]
@@ -400,7 +380,7 @@ impl Source {
     }
 
     fn open(self, _quality: Quality) -> Result<Box<dyn VideoSource>> {
-        #[cfg(all(windows, feature = "native-nvenc"))]
+        #[cfg(all(windows, feature = "monitor-test"))]
         let q = {
             let (fps, bitrate) = _quality.settings().unwrap_or((30, 12_000_000));
             crate::game::WebQuality { fps, bitrate }
@@ -409,9 +389,9 @@ impl Source {
             Self::File => Ok(Box::new(media::Replay::open()?)),
             #[cfg(feature = "bench")]
             Self::BenchReplay => Ok(Box::new(media::Replay::open()?)),
-            #[cfg(all(windows, feature = "native-nvenc"))]
+            #[cfg(all(windows, feature = "monitor-test"))]
             Self::Desktop if session::rdp() => crate::game::open(q, None),
-            #[cfg(all(windows, feature = "native-nvenc"))]
+            #[cfg(all(windows, feature = "monitor-test"))]
             Self::Desktop => crate::game::desktop(q),
             #[cfg(feature = "bench")]
             #[cfg(all(windows, feature = "native-nvenc"))]
@@ -450,6 +430,31 @@ impl Feed {
     }
 }
 
+// Keep the peer and bitrate controller alive through a modeset or a
+// worker replacement. Only a delivered picture renews the retry budget.
+#[cfg(any(test, all(windows, feature = "native-nvenc")))]
+#[derive(Default)]
+struct Recovery {
+    since: Option<Instant>,
+    failures: u32,
+}
+#[cfg(any(test, all(windows, feature = "native-nvenc")))]
+impl Recovery {
+    fn retry(&mut self, now: Instant, progress: bool) -> Option<(u32, Duration)> {
+        if progress {
+            *self = Self::default();
+        }
+        let since = *self.since.get_or_insert(now);
+        let remaining = Duration::from_secs(7).checked_sub(now.saturating_duration_since(since))?;
+        if remaining.is_zero() {
+            return None;
+        }
+        let delay = Duration::from_millis(16 << self.failures.min(4));
+        self.failures += 1;
+        Some((self.failures, delay.min(remaining)))
+    }
+}
+
 fn produce(stream: Stream, tx: &mpsc::Sender<Result<Frame>>) -> Result<()> {
     if tx.is_closed() {
         return Ok(());
@@ -457,13 +462,16 @@ fn produce(stream: Stream, tx: &mpsc::Sender<Result<Frame>>) -> Result<()> {
     #[cfg(all(windows, feature = "native-nvenc"))]
     if let Source::Vdd(kind) = stream.source {
         let mut pin = None;
-        let mut failures = 0u32;
-        let mut retry_since = Instant::now();
+        let mut recovery = Recovery::default();
         while !tx.is_closed() {
             let bytes = stream.stats.bytes.load(Ordering::Relaxed);
             let err = match produce_vdd(&stream, tx, kind, &mut pin) {
                 Ok(()) => return Ok(()),
-                Err(err) if kind == crate::vdd::Kind::Desktop => err,
+                Err(err)
+                    if matches!(kind, crate::vdd::Kind::Desktop | crate::vdd::Kind::Native) =>
+                {
+                    err
+                }
                 Err(err) => return Err(err),
             };
             stream.stats.set_display(None)?;
@@ -471,21 +479,14 @@ fn produce(stream: Stream, tx: &mpsc::Sender<Result<Frame>>) -> Result<()> {
                 break;
             }
             crate::session::ready()?;
-            if failures == 0 || stream.stats.bytes.load(Ordering::Relaxed) != bytes {
-                failures = 0;
-                retry_since = Instant::now();
-            }
-            if retry_since.elapsed() >= Duration::from_secs(7) {
+            let progress = stream.stats.bytes.load(Ordering::Relaxed) != bytes;
+            let Some((attempt, delay)) = recovery.retry(Instant::now(), progress) else {
                 return Err(err.context("desktop recovery timed out"));
+            };
+            if attempt.is_power_of_two() {
+                tracing::warn!("reopening IddCx (attempt {attempt}): {err:#}");
             }
-            if failures == 0 || failures.is_power_of_two() {
-                tracing::warn!(
-                    "reopening desktop capture (attempt {}): {err:#}",
-                    failures + 1
-                );
-            }
-            thread::sleep(Duration::from_millis(40 << failures.min(3)));
-            failures += 1;
+            thread::sleep(delay);
             stream.stats.request_idr.store(true, Ordering::Release);
         }
         return Ok(());
@@ -527,63 +528,15 @@ fn produce_vdd(
     } else {
         None
     };
-    // A 165 Hz IddCx producer otherwise pushes 165 pictures into a
-    // 120 fps stream. Pace the latest raw texture on the verified output
-    // instead of dropping already encoded references or queueing frames.
-    let sampled = negotiated.filter(|out| out.mode().needs_sampling(fps));
-    let (size, original) = if let Some(size) = stream
-        .quality
-        .detail_size()
-        .or_else(|| sampled.map(|out| out.mode().size))
-    {
-        let size = negotiated.map_or(size, |out| out.mode().size);
-        (size, None)
-    } else {
-        match crate::vdd::produce(
-            &stream.stats,
-            tx,
-            kind,
-            fps,
-            bitrate,
-            negotiated,
-            stream.codec,
-        )? {
-            crate::vdd::CaptureEnd::Closed => return Ok(()),
-            crate::vdd::CaptureEnd::EmptyDesktop(output) => (output.mode().size, Some(output)),
-        }
-    };
-    if tx.is_closed() {
-        return Ok(());
-    }
-    ensure!(
-        kind == crate::vdd::Kind::Desktop,
-        "dedicated desktop required"
-    );
-    crate::session::ready()?;
-    let _schedule = crate::vdd::schedule_media_thread();
-    let lease = crate::vdd::split::Reader::pin_desktop()?;
-    let out = lease.output.context("missing desktop identity")?;
-    if let Some(expected) = negotiated {
-        ensure!(out == expected, "desktop changed after negotiation");
-    }
-    if let Some(original) = original {
-        ensure!(original == out && original.is_only_output(), "VDD changed");
-        tracing::warn!("no IddCx picture, using WGC on the same dedicated VDD");
-    }
-    let monitor = crate::controls::vdd_monitor(out, None)?;
-    let bps = stream.stats.bitrate.load(Ordering::Relaxed);
-    let camera = crate::game::desktop_wgc(monitor, size, fps, bps, stream.codec)?;
-    ensure!(out.is_only_output(), "virtual desktop changed");
-    stream
-        .stats
-        .desktop_fallback
-        .store(original.is_some(), Ordering::Relaxed);
-    stream.stats.request_idr.store(true, Ordering::Relaxed);
-    stream
-        .stats
-        .set_display(Some(crate::controls::Target::Vdd(out)))?;
-    // Keep the verified identity pinned until WGC and NVENC close.
-    pump(stream, stream.source, tx, camera, || lease.check_pin())
+    crate::vdd::produce(
+        &stream.stats,
+        tx,
+        kind,
+        fps,
+        bitrate,
+        negotiated,
+        stream.codec,
+    )
 }
 
 fn capture(stream: &Stream, source: Source, tx: &mpsc::Sender<Result<Frame>>) -> Result<()> {
@@ -606,7 +559,7 @@ fn capture(stream: &Stream, source: Source, tx: &mpsc::Sender<Result<Frame>>) ->
         }
         Err(e) => return Err(e),
     };
-    #[cfg(all(windows, feature = "capture-windows"))]
+    #[cfg(all(windows, feature = "monitor-test"))]
     {
         use crate::controls::Target;
         // Record the verified WGC binding before making the first frame
@@ -614,7 +567,7 @@ fn capture(stream: &Stream, source: Source, tx: &mpsc::Sender<Result<Frame>>) ->
         let target = Target::Desktop(camera.display_number().unwrap_or_default());
         stream.stats.set_display(Some(target))?;
     }
-    pump(stream, source, tx, camera, || Ok(()))
+    pump(stream, source, tx, camera)
 }
 
 fn pump(
@@ -622,7 +575,6 @@ fn pump(
     source: Source,
     tx: &mpsc::Sender<Result<Frame>>,
     mut camera: Box<dyn VideoSource>,
-    check_pin: impl Fn() -> Result<()>,
 ) -> Result<()> {
     tracing::info!(source = camera.description(), quality=?stream.quality, "capture opened");
     let interval = if source.is_file() {
@@ -632,13 +584,8 @@ fn pump(
     };
     let mut next = Instant::now();
     let mut bitrate = 0;
-    let interval_check = if stream.detail() {
-        Duration::from_millis(200)
-    } else {
-        Duration::from_secs(1)
-    };
+    let interval_check = Duration::from_secs(1);
     let mut session_check = next + interval_check;
-    let mut last = next;
     loop {
         thread::sleep(next.saturating_duration_since(Instant::now()));
         if tx.is_closed() {
@@ -647,16 +594,7 @@ fn pump(
         if Instant::now() >= session_check {
             ensure!(!source.disconnected(), "Windows session disconnected");
             source.verify_display()?;
-            check_pin()?;
             session_check = Instant::now() + interval_check;
-        }
-        if stream.detail()
-            && stream.stats.clock_hold.load(Ordering::Relaxed)
-            && !stream.stats.request_idr.load(Ordering::Relaxed)
-            && last.elapsed() < Duration::from_millis(400)
-        {
-            next = Instant::now() + Duration::from_millis(2);
-            continue;
         }
         // A single producer owns this channel. If the previous frame is
         // still queued, skip this capture tick before consuming any IDR
@@ -683,21 +621,10 @@ fn pump(
             continue;
         };
         let ready = Instant::now();
-        last = ready;
         let mut timing = camera.timing();
         if source.is_file() {
             timing.backend = "file";
             timing.sampled = Some(begin);
-        }
-        #[cfg(all(windows, feature = "native-nvenc"))]
-        if let Source::Vdd(_) = source {
-            // Validate after acquisition and before releasing each picture.
-            crate::session::ready()?;
-            ensure!(
-                matches!(stream.stats.display(), Some(crate::controls::Target::Vdd(v))
-                if v.is_only_output()),
-                "dedicated virtual desktop changed"
-            );
         }
         ensure!(!frame.data.is_empty(), "empty H.264 access unit");
         let size = frame.data.len() as u64;
@@ -722,12 +649,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reopening_is_bounded_and_resets_only_after_a_picture() {
+        let now = Instant::now();
+        let mut recovery = Recovery::default();
+        for ms in [16, 32, 64, 128, 256, 256] {
+            assert_eq!(
+                recovery.retry(now, false).unwrap().1,
+                Duration::from_millis(ms)
+            );
+        }
+        assert_eq!(
+            recovery
+                .retry(now + Duration::from_millis(6997), false)
+                .unwrap()
+                .1,
+            Duration::from_millis(3)
+        );
+        let later = now + Duration::from_secs(7);
+        assert!(recovery.retry(later, false).is_none());
+        assert_eq!(
+            recovery.retry(later, true),
+            Some((1, Duration::from_millis(16)))
+        );
+    }
+
+    #[test]
     fn native_display_and_frame_rate_are_independent_and_desktop_only() {
-        for (p, fps, direct) in [
-            ("detail60", 60, false),
-            ("detail120", 120, false),
-            ("game60", 60, true),
-            ("game120", 120, true),
+        for (p, fps) in [
+            ("detail60", 60),
+            ("detail120", 120),
+            ("game60", 60),
+            ("game120", 120),
         ] {
             for (size, hz) in [
                 ("3840x2160", "60"),
@@ -743,7 +695,14 @@ mod tests {
                     )
                 };
                 let q = make(true).unwrap();
-                assert!(q.game() && q.detail_size().is_none() == direct);
+                assert!(q.game());
+                assert_eq!(
+                    q,
+                    Quality::Native {
+                        mode: crate::modes::Mode::parse(size, hz).unwrap(),
+                        fps
+                    }
+                );
                 assert_eq!(q.settings().unwrap().0, fps);
                 assert!(make(false).is_none());
             }

@@ -190,7 +190,7 @@ fn desktop_codec_and_display_requests_are_constrained() {
             h.insert("x-sunrise-codec", codec.name().parse().unwrap());
             let stream = host.stream(&h).unwrap();
             assert_eq!(stream.codec, codec);
-            assert!(!stream.detail());
+            assert!(stream.stats.game);
         }
     }
     h.insert("x-sunrise-quality", "detail60".parse().unwrap());

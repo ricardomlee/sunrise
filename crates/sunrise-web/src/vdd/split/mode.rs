@@ -87,7 +87,7 @@ impl Lease {
         Ok(())
     }
     pub(super) fn closed(&mut self) {
-        // Give in-place reconnects and the IddCx -> WGC handoff time to
+        // Give in-place reconnects and capture recovery time to
         // reclaim the same output. No monitor changes in the frame loop.
         self.restore_at = Some(Instant::now() + Duration::from_secs(10));
     }

@@ -22,7 +22,7 @@ try {
     & wasm-bindgen --target web --no-typescript --out-name viewer --out-dir $viewerDir $wasm
     if ($LASTEXITCODE -ne 0) { throw "WASM bindings failed" }
     $env:SUNRISE_VIEWER_DIR = $viewerDir
-    $features = if ($DesktopRelease) { 'desktop-release' } else { 'native-nvenc' }
+    $features = if ($DesktopRelease) { 'desktop-release' } else { 'monitor-test' }
     if($DesktopRelease){
         $res=& "$PSScriptRoot\build-version.ps1" -FileName sunrise-web.exe -OutputDirectory $targetDir
         & cargo rustc --locked --release -p sunrise-web --bin sunrise-web --features $features -- -C "link-arg=$res"

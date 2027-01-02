@@ -1,10 +1,10 @@
 //! Browser host. Input and speaker loopback require separate, explicit host grants.
-#[cfg(any(test, all(windows, feature = "native-nvenc")))]
+#[cfg(any(test, all(windows, feature = "monitor-test")))]
 mod arrival;
 mod auth;
 mod companion;
 mod controls;
-#[cfg(all(windows, feature = "native-nvenc"))]
+#[cfg(all(windows, feature = "monitor-test"))]
 mod game;
 mod gamepad;
 mod identity;
@@ -15,7 +15,7 @@ mod performance;
 mod public_v6;
 mod route;
 mod serve;
-#[cfg(all(windows, feature = "capture-windows"))]
+#[cfg(all(windows, feature = "native-nvenc"))]
 mod session;
 mod sound;
 mod stream;

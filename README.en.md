@@ -13,14 +13,14 @@ The browser needs no client installation, and the virtual display lets your PC r
 **Match the screen you play on.**
 The Sunrise IddCx virtual display offers 16 resolutions and six refresh rates from 60 to 165 Hz.
 Choose automatic matching or set the display mode yourself, including 16:10 sizes.
-Select 60 or 120 fps independently of the display.
+Select 60 or 120 fps independently of the display. Starting with VDD 0.3.0.4, fractional ratios such as 144 Hz to 120 fps use frame selection before encoding.
 For example, try 3840 × 2160 at 60 fps on a TV or 2560 × 1440 at 120 fps on a high-refresh laptop.
-If direct capture stalls, the host can fall back to Windows Graphics Capture on the same display.
+The packaged host uses direct Sunrise VDD output only. After a display change or a capture failure, it reopens the same virtual display and requests a keyframe on the current connection.
 About ten seconds after disconnect, the worker attempts to restore the previous mode if the display still matches.
 
 **Keep the video queue short.**
 The host and player use Rust 2024 with a small C++ interface for the Windows display driver.
-The host uses NVIDIA’s `nvEncodeAPI64.dll` with a one-frame VBV and no B-frames. Screen capture and direct profiles support H.264, AV1 and HEVC. Direct AV1 and HEVC require VDD 0.3.0.3 or later, a compatible GPU and a browser that offers the format over WebRTC. Select **跟随游戏 · 不切屏** to keep an exclusive fullscreen game’s current display mode.
+The host uses NVIDIA’s `nvEncodeAPI64.dll` with a one-frame VBV and no B-frames. Direct output supports H.264, AV1 and HEVC. Direct AV1 and HEVC require VDD 0.3.0.3 or later, a compatible GPU and a browser that offers the format over WebRTC. Select **跟随游戏 · 不切屏** to keep an exclusive fullscreen game’s current display mode.
 `str0m` sends video over WebRTC to the Rust/WebAssembly player bundled with the page.
 Playback needs neither FFmpeg nor the CUDA SDK.
 
@@ -38,7 +38,7 @@ The network segment is an estimate. Software timestamps cannot measure light fro
 
 ## Quick start
 
-### A · Try the player on your current monitor
+### A · Build the local monitor test from source
 
 Use an NVIDIA GPU with H.264 NVENC, stable Rust, Visual Studio C++ Build Tools and the Windows SDK.
 Download and extract the [main source tree](https://github.com/ricardomlee/sunrise/archive/refs/heads/main.zip).
@@ -53,7 +53,7 @@ cargo install wasm-bindgen-cli --version 0.2.121 --locked
 ```
 
 Keep the desktop unlocked and open the private console link in Chrome or Edge on the host.
-This runs view-only without a virtual display. Press Ctrl+C to stop.
+The local test runs view-only without a virtual display. The desktop package uses VDD only. Press Ctrl+C to stop.
 
 ### B · Use a headless desktop over public IPv6
 
@@ -75,8 +75,8 @@ Start with the default 60 fps balanced profile. Change the quality preference du
 
 | Scope | Evidence |
 | --- | --- |
-| Hardware tested | Desktop streaming on Windows 11 x64 with an RTX 4060 Ti and Sunrise VDD 0.3.0.1 and 0.3.0.3. On 0.3.0.3 we verified direct AV1 in Edge and decoded direct HEVC with a standalone WebRTC receiver. |
-| Current source | Host and VDD 0.3.0.3 target Windows 10 2004 x64 (19041) and later. Build and offline checks passed. Windows 10 hardware testing is pending. |
+| Hardware tested | Desktop streaming on Windows 11 x64 with an RTX 4060 Ti and Sunrise VDD 0.3.0.1, 0.3.0.3 and 0.3.0.4. On 0.3.0.3 we verified direct AV1 in Edge and decoded direct HEVC with a standalone WebRTC receiver. |
+| Current source | Host and VDD 0.3.0.4 target Windows 10 2004 x64 (19041) and later. Build and offline checks passed. Windows 10 hardware testing is pending. |
 | Public preview | v0.1.0-preview.1 includes VDD 0.3.0.1. Its installer requires Windows 11 22H2 or later. |
 | Client | Chrome or Edge with WebRTC H.264. Actual frame rate depends on host load, network, decoder and refresh rate. |
 

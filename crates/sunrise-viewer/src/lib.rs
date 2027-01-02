@@ -126,10 +126,7 @@ fn selected_quality() -> String {
         .unwrap_or_else(|| "host".into())
 }
 fn game_mode() -> bool {
-    matches!(
-        selected_quality().as_str(),
-        "game60" | "game120" | "detail60" | "detail120"
-    )
+    matches!(selected_quality().as_str(), "game60" | "game120")
 }
 fn recover() -> bool {
     element("recover")
@@ -711,6 +708,7 @@ impl App {
             #[cfg(feature = "bench")]
             Some("bench-iddcx-game") => "Sunrise 游戏实测",
             Some("native-vdd") => "Sunrise 虚拟屏",
+            #[cfg(feature = "bench")]
             #[cfg(feature = "bench")]
             Some("bench-window") => "WGC 窗口测试",
             Some("rdp") => "RDP 桌面",

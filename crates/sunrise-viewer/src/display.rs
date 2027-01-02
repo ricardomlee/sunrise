@@ -8,7 +8,7 @@ const SIZE: &str = "sunrise.desktop.resolution";
 const LIMIT: &str = "sunrise.desktop.mbps";
 const PREFERENCE: &str = "sunrise.desktop.preference";
 const CHOICES: [&str; 3] = ["stable", "balanced", "quality"];
-const DEFAULT: &str = "detail60";
+const DEFAULT: &str = "game60";
 const FULL: &str = "1920x1080";
 
 fn selection() -> web_sys::HtmlSelectElement {
@@ -37,19 +37,10 @@ pub(super) fn restore_refresh(value: &str) {
 pub(super) fn sync_profile() {
     let q = quality().value();
     select("stream-fps").set_value(if q.ends_with("120") { "120" } else { "60" });
-    select("capture-path").set_value(if q.starts_with("game") {
-        "game"
-    } else {
-        "detail"
-    });
 }
 
 fn sync_controls() {
-    quality().set_value(&format!(
-        "{}{}",
-        select("capture-path").value(),
-        select("stream-fps").value()
-    ));
+    quality().set_value(&format!("game{}", select("stream-fps").value()));
     describe();
 }
 
@@ -151,17 +142,10 @@ pub(super) fn current_hz() -> String {
 }
 
 pub(super) fn actual(size: &str, rate: &str) -> bool {
-    let Some(mode) = modes::Mode::parse(size, rate) else {
+    let Some(_) = modes::Mode::parse(size, rate) else {
         return false;
     };
-    let q = selected_quality();
-    let fps = if q.ends_with("120") { 120 } else { 60 };
-    let path = if q.starts_with("game") && !mode.needs_sampling(fps) {
-        "IddCx"
-    } else {
-        "WGC"
-    };
-    text("source", &format!("Sunrise 桌面 · {path}"));
+    text("source", "Sunrise 桌面 · IddCx");
     text(
         "native-size",
         &format!("{} · {rate} Hz", size.replace('x', " × ")),
@@ -266,7 +250,6 @@ pub(super) fn describe() {
     if !element("app").has_attribute("data-desktop") {
         return;
     }
-    let direct = quality().value().starts_with("game");
     let follow = selection().value() == "follow";
     show("refresh-row", !follow);
     if let Some((w, h)) = screen_pixels() {
@@ -288,7 +271,7 @@ pub(super) fn describe() {
     let Some(mode) = modes::Mode::parse(&resolved(), &hz()) else {
         return;
     };
-    let budget = mode.budget(quality().value().starts_with("game"), fps);
+    let budget = mode.budget(true, fps);
     let limit = cap().parse::<u32>().unwrap_or_default();
     let effective = if limit == 0 {
         budget
@@ -314,14 +297,10 @@ pub(super) fn describe() {
             },
             if follow {
                 "保留游戏的实际分辨率和刷新率。串流帧率仍可单独选择。"
-            } else if quality().value().starts_with("game") && mode.needs_sampling(fps) {
-                "这组刷新率和帧率无法整除，将用 WGC 按指定帧率采集。"
             } else if mode.hz < fps {
                 "虚拟屏刷新率低于串流帧率，新画面数量受刷新率限制。"
-            } else if direct {
-                "AV1 和 HEVC 直出需要 VDD 0.3.0.3 或更新版。实际路径见「信息」。"
             } else {
-                "应用显示设置时会重新连接，主机画面可能短暂闪烁。"
+                "虚拟屏直出，串流帧率可独立设置。更改显示模式时画面可能短暂闪烁。"
             }
         ),
     );
@@ -340,13 +319,6 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
         element(id).append_child(&opt)?;
         Ok(())
     };
-    for rate in [60, 120] {
-        option(
-            "quality",
-            &format!("detail{rate}"),
-            &format!("屏幕采集 · {rate} fps"),
-        )?;
-    }
     let mut sizes = modes::SIZES.to_vec();
     sizes.sort_unstable();
     for (w, h) in sizes {
@@ -364,12 +336,7 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
     }
     show("quality-row", false);
     show("codec-row", true);
-    for id in [
-        "capture-row",
-        "stream-fps-row",
-        "refresh-row",
-        "resolution-row",
-    ] {
+    for id in ["stream-fps-row", "refresh-row", "resolution-row"] {
         show(id, true);
     }
     show("profile-info", true);
@@ -387,9 +354,8 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
             .and_then(|s| s.get_item(name).ok().flatten())
     };
     quality().set_value(match get(PROFILE).as_deref() {
-        Some("detail120") => "detail120",
-        Some("game60") => "game60",
-        Some("game120") => "game120",
+        // Older viewers saved the capture path in the frame-rate preference.
+        Some("detail120" | "game120") => "game120",
         _ => DEFAULT,
     });
     sync_profile();
@@ -440,7 +406,6 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
         describe();
     })?;
     event(&element("stream-fps"), "change", sync_controls)?;
-    event(&element("capture-path"), "change", sync_controls)?;
     event(&element("video-codec"), "change", describe)?;
     event(&element("refresh"), "change", describe)?;
     event(&element("resolution"), "change", describe)?;

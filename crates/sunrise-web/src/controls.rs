@@ -1,6 +1,6 @@
 //! A session owns only the keys and buttons it pressed. Browser key names are
 //! mapped here, never accepted as arbitrary Windows messages or flag values.
-#[cfg(any(test, all(windows, feature = "capture-windows")))]
+#[cfg(any(test, all(windows, feature = "native-nvenc")))]
 use anyhow::ensure;
 use anyhow::{Result, bail};
 
@@ -268,7 +268,7 @@ impl<F: FnMut(Action) -> Result<()>> Drop for Held<F> {
 
 // Map both endpoints to pixels on the selected display, including displays
 // that start at negative coordinates, before normalizing to the virtual desktop.
-#[cfg(any(test, all(windows, feature = "capture-windows")))]
+#[cfg(any(test, all(windows, feature = "native-nvenc")))]
 fn axis(n: u16, start: i32, end: i32, origin: i32, size: i32) -> Result<i32> {
     ensure!(
         (2..=65536).contains(&size)
@@ -291,11 +291,11 @@ fn axis(n: u16, start: i32, end: i32, origin: i32, size: i32) -> Result<i32> {
     })
 }
 
-#[cfg(any(test, all(windows, feature = "capture-windows")))]
+#[cfg(any(test, all(windows, feature = "native-nvenc")))]
 #[derive(Default)]
 struct Pointer(Option<(u16, u16)>);
 
-#[cfg(any(test, all(windows, feature = "capture-windows")))]
+#[cfg(any(test, all(windows, feature = "native-nvenc")))]
 impl Pointer {
     fn position(&mut self, action: Action, pinned: bool) -> Result<Option<(u16, u16)>> {
         match action {
@@ -325,7 +325,7 @@ impl Pointer {
     }
 }
 
-#[cfg(all(windows, feature = "capture-windows"))]
+#[cfg(all(windows, feature = "native-nvenc"))]
 pub fn initialize() -> Result<()> {
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -344,19 +344,20 @@ pub(crate) fn initialize_input_tests() {
     DPI.call_once(|| initialize().expect("initialize test process DPI awareness"));
 }
 
-#[cfg(all(windows, feature = "capture-windows"))]
+#[cfg(all(windows, feature = "native-nvenc"))]
 #[derive(Clone, Copy)]
 pub enum Target {
+    #[cfg(feature = "monitor-test")]
     Desktop(usize),
     #[cfg(feature = "native-nvenc")]
     Vdd(sunrise_media_engine::VddTarget),
 }
 
 #[cfg(all(windows, feature = "native-nvenc"))]
-pub(crate) fn vdd_monitor(
+fn vdd_monitor(
     output: sunrise_media_engine::VddTarget,
     checks: Option<&mut crate::vdd::InputChecks>,
-) -> Result<windows_capture::monitor::Monitor> {
+) -> Result<usize> {
     use windows::Win32::{
         Foundation::POINT,
         Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint},
@@ -381,12 +382,10 @@ pub(crate) fn vdd_monitor(
         (r.left, r.top, r.right - r.left, r.bottom - r.top) == (x, y, width as i32, height as i32),
         "VDD bounds changed"
     );
-    Ok(windows_capture::monitor::Monitor::from_raw_hmonitor(
-        handle.0,
-    ))
+    Ok(handle.0 as usize)
 }
 
-#[cfg(all(windows, feature = "capture-windows"))]
+#[cfg(all(windows, feature = "native-nvenc"))]
 pub fn device(
     stats: &crate::video::Stats,
     host: &crate::Host,
@@ -399,7 +398,7 @@ pub fn device(
     )
 }
 
-#[cfg(all(windows, feature = "capture-windows"))]
+#[cfg(all(windows, feature = "native-nvenc"))]
 fn mapped_device(
     target: Option<Target>,
     dedicated: bool,
@@ -409,6 +408,7 @@ fn mapped_device(
         Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO},
         UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     };
+    #[cfg(feature = "monitor-test")]
     use windows_capture::monitor::Monitor;
     #[cfg(feature = "native-nvenc")]
     let mut pad = host
@@ -423,10 +423,10 @@ fn mapped_device(
         );
     }
     #[cfg(feature = "native-nvenc")]
-    let mut checks = None;
+    let mut checks;
     #[cfg(feature = "native-nvenc")]
     let privileged = host.is_none();
-    let (monitor, pinned) = match target {
+    let (handle, pinned) = match target {
         #[cfg(feature = "native-nvenc")]
         Some(Target::Vdd(output)) => {
             let monitor = vdd_monitor(output, None)?;
@@ -435,16 +435,17 @@ fn mapped_device(
             (monitor, true)
         }
         // Monitor::index returns a DISPLAY number, not enumeration order.
+        #[cfg(feature = "monitor-test")]
         Some(Target::Desktop(number)) if number > 0 => {
             let monitor = Monitor::enumerate()?
                 .into_iter()
                 .find(|m| m.index().ok() == Some(number))
                 .ok_or_else(|| anyhow::anyhow!("display gone"))?;
-            (monitor, false)
+            checks = None;
+            (monitor.as_raw_hmonitor() as usize, false)
         }
         _ => bail!("no display selected"),
     };
-    let handle = monitor.as_raw_hmonitor() as usize;
     #[cfg(feature = "native-nvenc")]
     let (mut target, mut handle) = (target, handle);
     let mut pointer = Pointer::default();
@@ -457,7 +458,7 @@ fn mapped_device(
         {
             let current = previous.current_sole()?;
             if current != previous {
-                handle = vdd_monitor(current, None)?.as_raw_hmonitor() as usize;
+                handle = vdd_monitor(current, None)?;
                 target = Some(Target::Vdd(current));
                 pointer = Pointer::default();
             }
@@ -481,7 +482,7 @@ fn mapped_device(
             match target {
                 #[cfg(feature = "native-nvenc")]
                 Some(Target::Vdd(output)) => ensure!(
-                    vdd_monitor(output, checks.as_mut())?.as_raw_hmonitor() as usize == handle,
+                    vdd_monitor(output, checks.as_mut())? == handle,
                     "VDD changed during control"
                 ),
                 _ => {}
@@ -575,11 +576,11 @@ fn mapped_device(
     })
 }
 
-#[cfg(not(all(windows, feature = "capture-windows")))]
+#[cfg(not(all(windows, feature = "native-nvenc")))]
 pub fn initialize() -> Result<()> {
     bail!("input needs Windows capture")
 }
-#[cfg(not(all(windows, feature = "capture-windows")))]
+#[cfg(not(all(windows, feature = "native-nvenc")))]
 pub fn device(_: &crate::video::Stats, _: &crate::Host) -> Result<fn(Action) -> Result<()>> {
     bail!("input needs Windows capture")
 }
@@ -595,7 +596,7 @@ mod tests {
         initialize()?;
         crate::session::ready()?;
         let output = sunrise_media_engine::VddSource::checked_target()?;
-        let handle = vdd_monitor(output, None)?.as_raw_hmonitor();
+        let handle = vdd_monitor(output, None)?;
         let mut checks = crate::vdd::InputChecks::start()?;
         let mut times = [Vec::new(), Vec::new()];
         for pair in 0..528 {
@@ -604,7 +605,7 @@ mod tests {
                 let start = std::time::Instant::now();
                 let monitor = vdd_monitor(output, (mode == 1).then_some(&mut checks))?;
                 let us = start.elapsed().as_micros();
-                assert_eq!(monitor.as_raw_hmonitor(), handle);
+                assert_eq!(monitor, handle);
                 if pair >= 16 {
                     times[mode].push(us);
                 }

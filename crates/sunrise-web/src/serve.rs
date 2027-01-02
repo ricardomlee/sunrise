@@ -23,7 +23,7 @@ pub(super) const NORMAL: Ports = Ports {
 
 struct Foreground {
     child: Child,
-    #[cfg(all(windows, feature = "capture-windows"))]
+    #[cfg(all(windows, feature = "native-nvenc"))]
     _job: Option<std::os::windows::io::OwnedHandle>,
 }
 
@@ -46,17 +46,17 @@ impl Foreground {
             .context("cannot start foreground Tailscale Serve")?;
         let process = Self {
             child,
-            #[cfg(all(windows, feature = "capture-windows"))]
+            #[cfg(all(windows, feature = "native-nvenc"))]
             _job: None,
         };
-        #[cfg(all(windows, feature = "capture-windows"))]
+        #[cfg(all(windows, feature = "native-nvenc"))]
         let process = process.bind_lifetime()?;
         Ok(process)
     }
 
     // The package launcher can stop the host without running destructors.
     // Never leave a foreground HTTPS proxy pointing at a reusable local port.
-    #[cfg(all(windows, feature = "capture-windows"))]
+    #[cfg(all(windows, feature = "native-nvenc"))]
     fn bind_lifetime(mut self) -> Result<Self> {
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         use windows::Win32::{Foundation::HANDLE, System::JobObjects::*};

@@ -240,6 +240,21 @@ pub(crate) fn parse(args: Vec<String>) -> Result<Command> {
         ["--set-admin-password", path] => Command::SetPassword(path.into()),
         #[cfg(all(windows, feature = "native-nvenc"))]
         ["--wake-vdd"] => Command::Wake,
-        _ => Command::Serve(Options::parse(args.into_iter())?),
+        _ => {
+            let options = Options::parse(args.into_iter())?;
+            #[cfg(all(feature = "native-nvenc", not(feature = "monitor-test")))]
+            let options = {
+                let mut opts = options;
+                if !opts.mode.desktop() && std::env::var_os("SUNRISE_VIDEO_SOURCE").is_none() {
+                    opts.mode = match opts.mode {
+                        Mode::Tailscale { .. } => Mode::Tailscale { native: true },
+                        _ => Mode::LocalDev { native: true },
+                    };
+                    opts.rtc_immediate = true;
+                }
+                opts
+            };
+            Command::Serve(options)
+        }
     })
 }

@@ -16,6 +16,8 @@ pub struct Ticket {
     pub codec: VideoCodec,
     pub generation: u32,
     pub fps: u32,
+    // Zero preserves the original 60/120 device gate and wire format.
+    pub sample_hz: u32,
     pub bitrate: u32,
     pub refresh: bool,
 }
@@ -24,12 +26,13 @@ impl Ticket {
     // Bit 0 is the original refresh request. Legacy drivers reject
     // any other bits before opening a lease. Never reinterpret them as IDR.
     pub fn flags(self) -> u32 {
-        (self.codec.wire_id() << 1) | u32::from(self.refresh)
+        (self.sample_hz << 8) | (self.codec.wire_id() << 1) | u32::from(self.refresh)
     }
 
     pub fn from_request([_, generation, fps, bitrate, flags]: [u32; 5]) -> Option<Self> {
         Some(Self {
-            codec: VideoCodec::from_wire_id(flags >> 1)?,
+            codec: VideoCodec::from_wire_id((flags & 255) >> 1)?,
+            sample_hz: flags >> 8,
             generation,
             fps,
             bitrate,
@@ -43,6 +46,13 @@ impl Ticket {
             120 => 45_000_000,
             _ => anyhow::bail!("unsupported VDD rate"),
         };
+        ensure!(
+            self.sample_hz == 0
+                || (crate::modes::RATES.contains(&self.sample_hz)
+                    && self.sample_hz > self.fps
+                    && self.sample_hz % self.fps != 0),
+            "invalid VDD sampling ratio"
+        );
         ensure!(
             (2_000_000..=max).contains(&self.bitrate),
             "invalid VDD bitrate"
@@ -90,6 +100,7 @@ impl Bridge {
                 ensure!(
                     lease.desired.generation == ticket.generation
                         && lease.desired.fps == ticket.fps
+                        && lease.desired.sample_hz == ticket.sample_hz
                         && lease.desired.codec == ticket.codec,
                     "stale stream"
                 );
@@ -213,6 +224,7 @@ pub fn decode_reply(
 mod tests {
     use super::*;
     const T: Ticket = Ticket {
+        sample_hz: 0,
         codec: VideoCodec::H264,
         generation: 7,
         fps: 120,
@@ -226,6 +238,33 @@ mod tests {
             encode_us: 2300,
             capture_us: 20,
             data: vec![0, 0, 1, 7, 0, 0, 1, 8, 0, 0, 1, 5, 0x88, 1],
+        }
+    }
+
+    #[test]
+    fn sampling_rate_is_validated_and_bound_to_the_lease() {
+        let mut buf = vec![0; LIMIT];
+        let bridge = Bridge::default();
+        for hz in [60, 75, 120, 143, 166, 255, 256, 0xff_ffff] {
+            let t = Ticket::from_request([START, 7, 120, T.bitrate, hz << 8]).unwrap();
+            assert!(bridge.exchange(START, t, &mut buf).is_err());
+        }
+        for codec in [VideoCodec::H264, VideoCodec::Av1, VideoCodec::Hevc] {
+            let t = Ticket {
+                sample_hz: 165,
+                codec,
+                ..T
+            };
+            let req = Ticket::from_request([START, 7, 120, T.bitrate, t.flags()]).unwrap();
+            assert_eq!((req.sample_hz, req.codec), (165, codec));
+            bridge.exchange(START, req, &mut buf).unwrap();
+            let other = Ticket {
+                sample_hz: 144,
+                ..t
+            };
+            assert!(bridge.exchange(READ, other, &mut buf).is_err());
+            assert!(bridge.exchange(STOP, other, &mut buf).is_err());
+            bridge.exchange(STOP, t, &mut buf).unwrap();
         }
     }
 

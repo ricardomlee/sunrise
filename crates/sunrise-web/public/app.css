@@ -156,7 +156,7 @@ button[aria-pressed=true],#settings[aria-expanded=true]{color:#ffab7c;border-col
 #preference input:checked+span{background:#ffab7c;color:#251710;font-weight:600}
 #preference input:focus-visible+span{outline:2px solid #fff;outline-offset:1px}
 #profile-info,#pref-hint{display:block;color:#bdbfce;font-size:12px;line-height:1.6;margin:4px 0 7px}
-#quality,#resolution,#net-cap,#refresh,#stream-fps,#capture-path{width:min(207px,64%);font-variant-numeric:tabular-nums}
+#quality,#resolution,#net-cap,#refresh,#stream-fps{width:min(207px,64%);font-variant-numeric:tabular-nums}
 #adjust-row #net-state{color:#a7e6d4}
 select{font:inherit;background:#101118;color:#fff;border:1px solid #ffffff25;border-radius:8px;padding:7px;max-width:80%}
 .row input{height:18px;padding:0;accent-color:#ffa072;cursor:pointer}

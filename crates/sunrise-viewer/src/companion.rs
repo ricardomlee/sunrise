@@ -509,10 +509,6 @@ impl Remote {
                     &format!("主机当前为 {} · {hz} Hz。全屏游戏可能覆盖虚拟屏设置，可在游戏内选择相同分辨率或无边框窗口。",size.replace('x', " × ")),
                 );
             }
-            ["capture", "wgc"] if element("app").has_attribute("data-desktop") => {
-                text("source", "Sunrise 桌面 · WGC");
-                self.notify("直出暂时没有画面，已改用同一虚拟屏的 Windows 采集。");
-            }
             ["adapt", max, phase] if element("app").has_attribute("data-desktop") => {
                 display::status(max, phase)
             }

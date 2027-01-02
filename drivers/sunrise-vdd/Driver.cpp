@@ -31,6 +31,8 @@ constexpr ULONG Modes = CTL_CODE(FILE_DEVICE_UNKNOWN,0x804,METHOD_BUFFERED,FILE_
 // Capability probe only. The returned identity is the ordinary status
 // record. Success indicates support for codec-tagged live requests.
 constexpr ULONG Codecs = CTL_CODE(FILE_DEVICE_UNKNOWN,0x805,METHOD_BUFFERED,FILE_READ_ACCESS);
+// Same fixed-size status reply. Only this revision accepts a sampling rate.
+constexpr ULONG Pacing = CTL_CODE(FILE_DEVICE_UNKNOWN,0x806,METHOD_BUFFERED,FILE_READ_ACCESS);
 #ifdef SUNRISE_BENCH
 constexpr ULONG Arm = CTL_CODE(FILE_DEVICE_UNKNOWN,0x801,METHOD_BUFFERED,FILE_READ_ACCESS|FILE_WRITE_ACCESS);
 #endif
@@ -235,7 +237,7 @@ void liveIo(Device* d,WDFREQUEST request,size_t outSize,size_t inSize,bool timed
     Timing timing{};
     if (timed) QueryPerformanceCounter(&timing.entered);
     const size_t prefix=timed?sizeof(Timing):0;
-    UINT args[5]{}; // action, generation, fps, bitrate, codec + refresh
+    UINT args[5]{}; // action, generation, fps, bitrate, sampling Hz + codec + refresh
     WDFFILEOBJECT file=WdfRequestGetFileObject(request);
     if (!file || inSize!=sizeof(args) || outSize!=MaxReply+prefix) {
         WdfRequestComplete(request,STATUS_INVALID_PARAMETER);
@@ -308,7 +310,7 @@ void liveIo(Device* d,WDFREQUEST request,size_t outSize,size_t inSize,bool timed
 // or arbitrary output paths are accepted. Return only header and used bytes.
 void ioctl(WDFDEVICE device,WDFREQUEST request,size_t outSize,size_t inSize,ULONG op) {
     if (op==Live || op==LiveWait) { liveIo(context(device),request,outSize,inSize,op==LiveWait); return; }
-    if ((op!=Query && op!=Modes && op!=Codecs
+    if ((op!=Query && op!=Modes && op!=Codecs && op!=Pacing
 #ifdef SUNRISE_BENCH
          && op!=Arm
 #endif

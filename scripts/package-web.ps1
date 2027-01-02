@@ -123,6 +123,7 @@ try {
     $tree=@('tree','--locked','--edges','normal','--prefix','none','--format','{p}  {l}')
     $native=& cargo @tree --target x86_64-pc-windows-msvc -p sunrise-web --features desktop-release
     if($LASTEXITCODE){throw 'Failed to list host dependencies'}
+    if($native -match '^windows-capture '){throw 'Monitor test dependencies in desktop package'}
     $viewer=& cargo @tree --target wasm32-unknown-unknown -p sunrise-viewer
     if($LASTEXITCODE){throw 'Failed to list viewer dependencies'}
     $vdd=& cargo @tree --target x86_64-pc-windows-msvc -p sunrise-media-engine --features driver-allocator

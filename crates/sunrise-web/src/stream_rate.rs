@@ -53,7 +53,6 @@ impl Recovery {
 
 pub struct Rate {
     desktop_pacing: Option<bool>,
-    detail: bool,
     ceiling: u32,
     target: u32,
     nacks: u64,
@@ -65,15 +64,9 @@ pub struct Rate {
 }
 
 impl Rate {
-    #[cfg(test)]
-    fn new(bps: u32) -> Self {
-        Self::for_stream(bps, false)
-    }
-
-    pub fn for_stream(bps: u32, detail: bool) -> Self {
+    pub fn new(bps: u32) -> Self {
         Self {
             desktop_pacing: None,
-            detail,
             ceiling: bps,
             target: bps,
             nacks: 0,
@@ -129,7 +122,7 @@ impl Rate {
             if now.saturating_duration_since(start) >= Duration::from_secs(1) {
                 self.settled_until = Some(now + Duration::from_millis(1250));
             }
-            let fast = (self.detail || self.ceiling == 45_000_000) && self.recovery.ready(now, rtt);
+            let fast = self.ceiling == 45_000_000 && self.recovery.ready(now, rtt);
             if !fast && now.saturating_duration_since(start) < Duration::from_secs(5) {
                 return None;
             }
@@ -163,14 +156,14 @@ impl Rate {
         }
         // Keep the encoder budget unchanged. Spread normal packets at
         // 1.5x target during congestion and 2.25x after clean reports.
-        let settled = (game120 || self.detail) && self.settled_until.is_some_and(|end| now < end);
+        let settled = game120 && self.settled_until.is_some_and(|end| now < end);
         let bps = u64::from(self.target) * if settled { 9 } else { 6 } / 4;
         // A picture already encoded at the previous rate can be twice as
-        // large. Limit pacing to 3/4 of a frame for Detail and Game 120,
+        // large. Limit pacing to 3/4 of a frame for the desktop,
         // reserving the rest for writes and feedback. Allow 8% for RTP overhead.
         let limit_us = if game120 {
             6250
-        } else if self.detail || self.desktop_pacing.is_some() {
+        } else if self.desktop_pacing.is_some() {
             12_500
         } else {
             24_000
@@ -211,19 +204,17 @@ impl Burst {
 mod tests {
     use super::*;
     #[test]
-    fn detail_profiles_bound_large_frames_and_recover_after_isolated_loss() {
+    fn desktop_profiles_bound_large_frames_while_recovering() {
         let t = Instant::now();
         let rtt = Some(Duration::from_millis(20));
         for budget in [18_000_000, 28_000_000, 40_000_000] {
-            let mut rate = Rate::for_stream(budget, true);
+            let mut rate = Rate::new(budget);
+            rate.set_desktop_pacing(budget, true);
             assert_eq!(rate.update(t, 0, 0, Some(0.12), rtt), Some(budget / 2));
             let mut first = rate.burst(t, 120_000, false).unwrap();
             assert!(first.deadline(130_000) <= t + Duration::from_micros(12_500));
-            for i in 1..=30 {
-                rate.update(t + Duration::from_millis(i * 500), 0, 0, Some(0.), rtt);
-                assert!(rate.target <= budget);
-            }
-            assert_eq!(rate.target, budget);
+            rate.set_desktop_pacing(budget, false);
+            assert!(rate.burst(t, 120_000, false).is_none());
         }
     }
     #[test]

@@ -39,8 +39,11 @@ windows = { version = "0.62", optional = true, features = ["Win32_Foundation", "
 windows-capture = { version = "2.0", optional = true }
 
 [features]
-bench = ["native-nvenc", "sunrise-media-engine/bench"]
+bench = ["monitor-test", "sunrise-media-engine/bench"]
+# Local monitor and window fixtures are never linked into the desktop package.
+monitor-test = ["native-nvenc", "dep:windows-capture", "sunrise-media-engine/desktop-capture"]
 desktop-release = ["native-nvenc"]
 wasapi = ["dep:windows", "sunrise-media-engine/speakers"]
-capture-windows = ["dep:windows-capture", "wasapi"]
-native-nvenc = ["capture-windows", "sunrise-media-engine/desktop-capture", "dep:vigem-client", "dep:argon2", "dep:zeroize", "windows/Win32_System_Registry"]
+# Keep the old monitor smoke-test entry point out of desktop-release.
+capture-windows = ["monitor-test"]
+native-nvenc = ["wasapi", "dep:vigem-client", "dep:argon2", "dep:zeroize", "windows/Win32_System_Registry"]

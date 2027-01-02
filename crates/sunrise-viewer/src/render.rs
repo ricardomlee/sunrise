@@ -325,16 +325,10 @@ impl App {
 }
 
 pub(super) fn profile_changed() {
-    // A desktop capture API change should not add a browser display
-    // interval. The viewer can still opt out or shed a slow canvas.
     let app = element("app");
     toggle().set_checked(
         app.has_attribute("data-vdd")
-            && (app.has_attribute("data-desktop")
-                || matches!(
-                    quality().value().as_str(),
-                    "detail60" | "detail120" | "game120"
-                )),
+            && (app.has_attribute("data-desktop") || quality().value() == "game120"),
     );
 }
 

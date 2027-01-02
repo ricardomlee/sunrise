@@ -72,12 +72,15 @@ if($PSCmdlet.ParameterSetName -eq 'Workers'){
     if($AdminInput){$inputWorker=Start-SunriseWorker '--desktop-input-worker' 'Input'}
     # Keep one elevated supervisor for the lifetime of the exact host.
     # Only capture is restartable. Never replay input grants or request UAC again.
-    $backoff=150
+    $backoff=65
     $uptime=[Diagnostics.Stopwatch]::StartNew()
-    while(!$owner.WaitForExit(150)){
+    while(!$owner.HasExited){
+        # Wake on capture exit. The timeout bounds checks of the two other owners.
+        [void]$capture.WaitForExit(150)
+        if($owner.HasExited){break}
         if($AdminInput -and $inputWorker.HasExited){throw 'Local input worker exited.'}
         if(!$capture.HasExited){continue}
-        if($uptime.Elapsed.TotalSeconds -ge 10){$backoff=150}
+        if($uptime.Elapsed.TotalSeconds -ge 10){$backoff=65}
         $capture.Dispose()
         if($owner.WaitForExit($backoff)){break}
         $capture=Start-SunriseWorker '--desktop-worker' 'Capture'

@@ -185,7 +185,7 @@ def test_desktop_quality(browser, link):
         page.goto(ORIGIN)
         page.locator("#connect").wait_for()
         page.locator("#settings").click()
-        assert page.locator("#quality").input_value() == "detail60"
+        assert page.locator("#quality").input_value() == "game60"
         assert page.locator("#resolution").input_value() == "auto"
         assert page.locator("#net-cap").input_value() == "0"
         assert page.locator("#pref-balanced").is_checked()
@@ -220,7 +220,7 @@ def test_desktop_quality(browser, link):
             assert headers["x-sunrise-preference"] == preference
             page.locator("#hint", has_text="Windows 会话已断开").wait_for()
 
-        negotiate("detail60", expected)
+        negotiate("game60", expected)
         if dpr == 1.5:
             page.locator("#settings").click()
             page.locator("#resolution").select_option("1280x720")
@@ -229,8 +229,13 @@ def test_desktop_quality(browser, link):
             assert "缓慢提速" in page.locator("#pref-hint").inner_text()
             assert "12 Mbps" in page.locator("#profile-info").inner_text()
             page.locator("#dismiss").click()
-            negotiate("detail60", "1280x720", "12", "stable")
+            negotiate("game60", "1280x720", "12", "stable")
             page.reload()
+            page.evaluate("localStorage.setItem('sunrise.desktop.profile', 'detail120')")
+            page.reload()
+            assert page.locator("#stream-fps").input_value() == "120"
+            assert page.locator("#quality").input_value() == "game120"
+            page.evaluate("localStorage.removeItem('sunrise.desktop.profile')")
             page.locator("#key").fill(link)
             page.locator("#settings").click()
             assert page.locator("#net-cap").input_value() == "12"
@@ -239,7 +244,7 @@ def test_desktop_quality(browser, link):
             assert "恢复画面细节" in page.locator("#pref-hint").inner_text()
             page.locator("#pref-balanced").check()
             page.locator("#net-cap").select_option("0")
-            page.locator("#capture-path").select_option("game")
+            assert page.locator("#capture-path").count() == 0
             page.locator("#stream-fps").select_option("120")
             page.locator("#refresh").select_option("60")
             page.locator("#resolution").select_option("2560x1600")
@@ -249,7 +254,7 @@ def test_desktop_quality(browser, link):
             page.locator("#settings").click()
             page.locator("#refresh").select_option("144")
             page.locator("#stream-fps").select_option("60")
-            assert "WGC" in page.locator("#profile-info").inner_text()
+            assert "虚拟屏直出" in page.locator("#profile-info").inner_text()
             assert page.locator("#codec-row").is_visible()
             assert page.locator("#resolution option").count() == 18
             assert page.locator("#refresh option").count() == 7
@@ -257,16 +262,15 @@ def test_desktop_quality(browser, link):
             negotiate("game60", "2560x1600", hz="144")
             assert page.locator("#rtc-fast").is_checked()
             page.locator("#settings").click()
-            page.locator("#capture-path").select_option("detail")
             page.locator("#video-codec").select_option("h264")
             page.locator("#resolution").select_option("follow")
             assert page.locator("#refresh-row").is_hidden()
             page.locator("#dismiss").click()
-            negotiate("detail60", expected, follow=True)
+            negotiate("game60", expected, follow=True)
             assert page.evaluate("!localStorage.length")
         assert not errors, errors
         page.close()
-    print("PASS desktop defaults, physical screen fit, manual size, video cap and direct profile")
+    print("PASS VDD-only desktop defaults, physical screen fit, manual size and video cap")
 
 
 def test_session_errors(browser, link):
@@ -823,7 +827,7 @@ def test_devices(browser, link, control_only=False, xbox=False, desktop=False):
             elif msg.startswith("ping "):
                 route.send("stats " + msg.split()[1] + " 16000")
             elif msg == "meter":
-                route.send("meter direct wgc 60.0 48.0 12500 4700 9100 1300 1")
+                route.send("meter direct iddcx 60.0 48.0 12500 4700 9100 1300 1")
             else:
                 events.append(msg)
                 if msg == "input on":
@@ -978,6 +982,7 @@ def test_devices(browser, link, control_only=False, xbox=False, desktop=False):
         events.clear()
         page.locator("#performance").click()
         page.locator("#perf-path", has_text="直连").wait_for(timeout=4000)
+        assert page.locator("#perf-capture-label").inner_text() == "虚拟屏取帧"
         assert page.locator("#perf-encode").inner_text() == "4.7 / 9.1 ms"
         assert page.locator("#perf-capture").inner_text() == "12.5 ms"
         assert page.locator("#perf-fresh").inner_text() == "48.0"

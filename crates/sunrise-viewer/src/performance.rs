@@ -329,13 +329,14 @@ impl Session {
                 _ => "路径未知",
             },
         );
-        self.supported.set(matches!(
-            *backend,
-            "wgc" | "dxgi" | "file" | "gpu" | "iddcx" | "vdd-control"
-        ));
+        self.supported.set(
+            matches!(*backend, "dxgi" | "file" | "gpu" | "iddcx" | "vdd-control")
+                || (cfg!(feature = "bench") && *backend == "wgc"),
+        );
         text(
             "perf-capture-label",
             match *backend {
+                #[cfg(feature = "bench")]
                 "wgc" => "WGC 新帧等待",
                 "dxgi" if game_mode() => "DXGI 新帧等待",
                 "dxgi" => "DXGI 取帧",

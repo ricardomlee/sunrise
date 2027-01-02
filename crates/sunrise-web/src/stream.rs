@@ -139,10 +139,7 @@ pub async fn run(
     let mut retransmits = 0u32;
     let mut identified = local.ip().is_loopback();
     let mut feed: Option<Feed> = None;
-    let mut rate = crate::stream_rate::Rate::for_stream(
-        source.stats.bitrate.load(Ordering::Relaxed),
-        source.detail(),
-    );
+    let mut rate = crate::stream_rate::Rate::new(source.stats.bitrate.load(Ordering::Relaxed));
     let mut adaptive = source.stats.network.as_ref().map(|net| {
         (
             net,
@@ -547,9 +544,9 @@ mod rtc_smoke {
     #[ignore = "set SUNRISE_H264_PATH to an inspected Annex B file"]
     async fn udp_round_trip() -> Result<()> {
         str0m::crypto::from_feature_flags().install_process_default();
-        round_trip(Source::File, false, true, VideoCodec::H264, false).await?;
-        round_trip(Source::File, true, false, VideoCodec::H264, false).await?;
-        round_trip(Source::File, true, true, VideoCodec::H264, false).await
+        round_trip(Source::File, false, true, VideoCodec::H264, 60).await?;
+        round_trip(Source::File, true, false, VideoCodec::H264, 60).await?;
+        round_trip(Source::File, true, true, VideoCodec::H264, 60).await
     }
 
     // Check the actual console after an RDP handoff without pairing a test
@@ -563,7 +560,7 @@ mod rtc_smoke {
         crate::session::ready()?;
         let source = Source::configured(crate::Mode::LocalDev { native: true })?;
         str0m::crypto::from_feature_flags().install_process_default();
-        round_trip(source, true, true, VideoCodec::H264, false).await
+        round_trip(source, true, true, VideoCodec::H264, 60).await
     }
 
     // Run with the same isolated desktop worker as desktop_video_loopback.
@@ -577,10 +574,10 @@ mod rtc_smoke {
         crate::session::ready()?;
         let source = Source::configured(crate::Mode::Ipv6Desktop(None))?;
         str0m::crypto::from_feature_flags().install_process_default();
-        for direct in [false, true] {
+        for fps in [60, 120] {
             for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
-                println!("WebRTC {codec:?}, direct={direct}");
-                round_trip(source, true, true, codec, direct).await?;
+                println!("WebRTC {codec:?}, fps={fps}");
+                round_trip(source, true, true, codec, fps).await?;
             }
         }
         Ok(())
@@ -591,7 +588,7 @@ mod rtc_smoke {
         immediate: bool,
         supports_delay: bool,
         codec: VideoCodec,
-        direct: bool,
+        fps: u32,
     ) -> Result<()> {
         let occupied = UdpSocket::bind("127.0.0.1:0").await?;
         let host =
@@ -636,8 +633,7 @@ mod rtc_smoke {
             (
                 Quality::Native {
                     mode: crate::modes::Mode::from_id(0).unwrap(),
-                    direct,
-                    fps: if direct { 120 } else { 60 },
+                    fps,
                 },
                 12,
             )
@@ -651,21 +647,18 @@ mod rtc_smoke {
                 .unwrap();
         let mut stream = Stream::configured(source, quality, network, codec);
         stream.follow_display = true;
+        #[cfg(all(windows, feature = "native-nvenc"))]
         let stats = stream.stats.clone();
         let bytes = tokio::select! {
             result=run(rtc,host,stream,None)=>{result?;bail!("host exited before {count} frames");}
             result=read_frames(peer,viewer,negotiated,count,codec)=>result?,
             _=tokio::time::sleep(Duration::from_secs(8))=>bail!("loopback timeout"),
         };
-        if direct {
-            #[cfg(all(windows, feature = "native-nvenc"))]
+        #[cfg(all(windows, feature = "native-nvenc"))]
+        if codec != VideoCodec::H264 {
             ensure!(
-                matches!(stats.display(),Some(crate::controls::Target::Vdd(out)) if !out.mode().needs_sampling(120)),
-                "direct test needs a compatible refresh rate"
-            );
-            ensure!(
-                !stats.desktop_fallback.load(Ordering::Relaxed),
-                "unexpected WGC fallback"
+                matches!(stats.display(), Some(crate::controls::Target::Vdd(_))),
+                "missing VDD"
             );
         }
         if codec != VideoCodec::H264 {

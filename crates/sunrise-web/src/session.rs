@@ -37,6 +37,7 @@ pub fn disconnected() -> bool {
     get(WTSConnectState) == Some(WTSDisconnected.0 as u32)
 }
 
+#[cfg(feature = "monitor-test")]
 pub fn rdp() -> bool {
     get(WTSClientProtocolType) == Some(WTS_PROTOCOL_TYPE_RDP)
 }

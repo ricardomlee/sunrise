@@ -152,7 +152,6 @@ async fn run(host: Arc<Host>, mut ws: WebSocket, browser: Option<crate::auth::Br
     let mut budget_sent = 0;
     #[cfg(all(windows, feature = "native-nvenc"))]
     let mut mode_sent = None;
-    let mut fallback_sent = false;
     let mut sent_status = None;
     let mut foreground: controls::Foreground = Default::default();
     let mut audio: Option<tokio::sync::mpsc::Receiver<axum::body::Bytes>> = None;
@@ -416,10 +415,6 @@ async fn run(host: Arc<Host>, mut ws: WebSocket, browser: Option<crate::auth::Br
                                             if !send(&mut ws,Message::Text(format!("budget {target}").into())).await{break;}
                                         }
                                         if let Some(net)=&stats.network {
-                                            if !fallback_sent && stats.desktop_fallback.load(Ordering::Relaxed) {
-                                                fallback_sent=true;
-                                                if !send(&mut ws,Message::Text("capture wgc".into())).await{break;}
-                                            }
                                             let (max,phase)=net.status();
                                             if sent_status!=Some((max,phase)){
                                                 sent_status=Some((max,phase));

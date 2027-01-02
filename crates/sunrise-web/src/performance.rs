@@ -62,7 +62,8 @@ impl Window {
         if previous.since.is_none() || elapsed > Duration::from_secs(3) || previous.frames == 0 {
             return Some(format!("meter {route} {backend} - - - - - - -"));
         }
-        let native = matches!(backend, "wgc" | "dxgi" | "gpu" | "vdd-control" | "iddcx");
+        let native = matches!(backend, "dxgi" | "gpu" | "vdd-control" | "iddcx")
+            || (cfg!(any(test, feature = "monitor-test")) && backend == "wgc");
         let n = previous.frames;
         let rate = |count: u64| format!("{:.1}", count as f64 / elapsed.as_secs_f64());
         Some(format!(

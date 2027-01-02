@@ -37,6 +37,7 @@ pub(super) struct Producer {
     sequence: u32,
     pending: Option<u64>,
     last: Option<u64>,
+    cadence: crate::cadence::Sampling,
     _schedule: Option<Schedule>,
 }
 
@@ -73,7 +74,7 @@ impl Producer {
             "unlisted swap chain size"
         );
         let private = gpu.surface(desc.Width, desc.Height)?;
-        // Match WGC's single-frame VBV, SDR metadata and rate-change
+        // Use the Web single-frame VBV, SDR metadata and rate-change
         // semantics. No software readback or additional encoder.
         let encoder = BgraEncoder::web_codec(&private.texture, t.fps, t.bitrate, t.codec)?;
         Ok(Self {
@@ -84,6 +85,7 @@ impl Producer {
             sequence: 0,
             pending: None,
             last: None,
+            cadence: crate::cadence::Sampling::default(),
             _schedule: cfg!(feature = "driver-allocator")
                 .then(Schedule::start)
                 .flatten(),
@@ -136,7 +138,11 @@ impl Producer {
         // A full slot holds the next encoded reference. Coalesce only raw
         // changes, including a final update followed by an idle compositor.
         let elapsed = s.last.map_or(u64::MAX, |last| now.saturating_sub(last));
-        let due = if s.pending.is_some() {
+        let due = if let Some(at) = s.pending
+            && t.sample_hz != 0
+        {
+            s.cadence.due(now, at, t.sample_hz)
+        } else if s.pending.is_some() {
             t.fps == 120 || elapsed >= SECOND / 60 - SECOND / 500
         } else {
             elapsed >= SECOND / 4
@@ -166,6 +172,9 @@ impl Producer {
                 data,
             },
         )?;
+        if t.sample_hz != 0 {
+            s.cadence.admitted(now, t.fps, ticket.refresh);
+        }
         s.last = Some(now);
         s.sequence = s.sequence.wrapping_add(1);
         Ok(true)
@@ -236,6 +245,9 @@ impl VddSource {
     pub fn supports_direct_codecs() -> bool {
         super::vdd_client::supports_direct_codecs()
     }
+    pub fn supports_pacing() -> bool {
+        super::vdd_client::supports_pacing()
+    }
     pub fn check_device() -> Result<()> {
         Self::checked_target().map(|_| ())
     }
@@ -291,12 +303,13 @@ impl VddSource {
         Self::new(Input::Control(Box::new(control)), fps, bitrate, codec)
     }
     fn new(input: Input, fps: u32, bitrate: u32, codec: VideoCodec) -> Result<Self> {
-        let generation = match &input {
-            Input::Device(d) => d.generation,
+        let (generation, sample_hz) = match &input {
+            Input::Device(d) => (d.generation, d.sampling_rate(fps)),
             #[cfg(feature = "bench")]
-            Input::Control(_) => 1,
+            Input::Control(_) => (1, 0),
         };
         let ticket = Ticket {
+            sample_hz,
             codec,
             generation,
             fps,
