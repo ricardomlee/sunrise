@@ -260,18 +260,14 @@ pub(crate) fn peer(pid: u32) -> Result<OwnedHandle> {
 }
 
 pub(crate) fn read(file: &mut File, data: &mut [u8], until: Instant) -> Result<bool> {
-    receive(file, data, Some(until))
-}
-
-fn receive(file: &mut File, data: &mut [u8], until: Option<Instant>) -> Result<bool> {
-    receive_idle(file, data, until, || {})
+    receive_idle(file, data, Some(until), || Duration::from_millis(25))
 }
 
 fn receive_idle(
     file: &mut File,
     mut data: &mut [u8],
     mut until: Option<Instant>,
-    mut on_idle: impl FnMut(),
+    mut on_idle: impl FnMut() -> Duration,
 ) -> Result<bool> {
     while !data.is_empty() {
         ensure!(
@@ -295,11 +291,8 @@ fn receive_idle(
             return Err(e).context("inspect local pipe");
         }
         if available == 0 {
-            if until.is_none() {
-                on_idle();
-            }
             thread::sleep(if until.is_none() {
-                Duration::from_millis(25)
+                on_idle()
             } else {
                 Duration::from_micros(250)
             });
@@ -767,6 +760,7 @@ pub fn worker(pid: u32, game_pid: Option<u32>, desktop: bool) -> Result<()> {
     #[cfg(test)]
     let mut requests = 0u32;
     let mut modes = mode::Lease::default();
+    let mut handoff_until = Instant::now();
     let mut source = None;
     let mut fps = 0;
     let mut pacer = super::DevicePacer::default();
@@ -793,6 +787,13 @@ pub fn worker(pid: u32, game_pid: Option<u32>, desktop: bool) -> Result<()> {
             if display_request.is_none() {
                 modes.on_idle()
             }
+            // SELECT and CLOSE are often followed immediately by OPEN.
+            // Keep the normal idle cadence outside this short handoff.
+            if Instant::now() < handoff_until {
+                Duration::from_millis(1)
+            } else {
+                Duration::from_millis(25)
+            }
         })? {
             return Ok(());
         }
@@ -815,6 +816,7 @@ pub fn worker(pid: u32, game_pid: Option<u32>, desktop: bool) -> Result<()> {
                         [u32::MAX; 4]
                     }
                 };
+                handoff_until = Instant::now() + Duration::from_millis(100);
                 for field in reply {
                     file.write_all(&field.to_le_bytes())?;
                 }
@@ -899,6 +901,7 @@ pub fn worker(pid: u32, game_pid: Option<u32>, desktop: bool) -> Result<()> {
                 if desktop {
                     display_request = None;
                     modes.closed();
+                    handoff_until = Instant::now() + Duration::from_millis(100);
                 }
                 pacer = super::DevicePacer::default();
             }

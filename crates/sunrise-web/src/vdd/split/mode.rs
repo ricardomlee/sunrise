@@ -71,7 +71,10 @@ impl Lease {
             }
             Err(e) => return Err(e),
         };
-        if output != before {
+        if output.mode() != desired && output != before {
+            // A game picked a third mode. Do not undo its choice on disconnect.
+            self.prior = None;
+        } else if output != before {
             self.prior.get_or_insert(before.mode());
         }
         self.applied = Some(output);

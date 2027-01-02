@@ -161,6 +161,13 @@ Store automatic choices separately from the resolved offer. Resolve the fps
 before codec selection. The requested display Hz always equals stream fps.
 If the game replaces the swap chain, follow the actual mode on that same
 output and keep the encoder target. A display switch may pause delivery.
+For an explicit selection, use a temporary fullscreen display change. Verify
+the same source, target, mode and swap chain generation twice. If an exclusive
+game immediately selects a different mode, follow that verified output after
+a second assignment, or after a grace period for coalesced changes. Do not
+restore over a third mode selected by the game. After SELECT or CLOSE, poll
+the idle worker pipe at 1 ms for up to 100 ms, then resume its 25 ms idle
+interval. Frame delivery keeps its own deadline and pacing.
 During DXGI_ERROR_ACCESS_LOST, poll status on the same device handle for
 up to 320 ms. Only a complete response for the original target can resume
 normal topology and session validation. VDD 0.3.0.5 keeps one DXGI device
