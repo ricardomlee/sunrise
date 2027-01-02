@@ -267,7 +267,6 @@ pub(super) fn describe() {
         return;
     }
     let direct = quality().value().starts_with("game");
-    show("codec-row", !direct);
     let follow = selection().value() == "follow";
     show("refresh-row", !follow);
     if let Some((w, h)) = screen_pixels() {
@@ -308,7 +307,7 @@ pub(super) fn describe() {
         "profile-info",
         &format!(
             "{}{}",
-            if limit == 0 && !direct {
+            if limit == 0 {
                 "自动上限随编码和偏好调整，连接后可在「信息」查看。".to_owned()
             } else {
                 format!("最高 {effective} Mbps。")
@@ -320,7 +319,7 @@ pub(super) fn describe() {
             } else if mode.hz < fps {
                 "虚拟屏刷新率低于串流帧率，新画面数量受刷新率限制。"
             } else if direct {
-                "直出使用 H.264。选择屏幕采集可切换到 AV1 或 HEVC。"
+                "AV1 和 HEVC 直出需要 VDD 0.3.0.3 或更新版。实际路径见「信息」。"
             } else {
                 "应用显示设置时会重新连接，主机画面可能短暂闪烁。"
             }

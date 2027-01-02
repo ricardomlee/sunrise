@@ -132,6 +132,16 @@ async fn offer(
 ) -> Result<Response, StatusCode> {
     let guard = host.reserve(&h)?;
     let stream = host.stream(&h)?;
+    #[cfg(all(windows, feature = "native-nvenc"))]
+    if host.options.mode.desktop()
+        && !stream.detail()
+        && stream.codec != sunrise_types::VideoCodec::H264
+        && !crate::vdd::split::direct_codecs()
+    {
+        // Let the browser retry H.264 before starting ICE or touching
+        // the display on a host with a legacy driver.
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
     let port = if host.options.mode.benchmark() {
         0
     } else {
@@ -253,17 +263,13 @@ impl Host {
         }
         let desktop = network::Settings::from_headers(headers, self.options.mode.desktop())
             .map_err(|_| StatusCode::BAD_REQUEST)?;
-        // The current driver produces H.264. Alternative formats use only
-        // the dedicated WGC texture, never a transcode or a different monitor.
+        // Only dedicated desktops negotiate codecs. The selected format
+        // survives a change of capture API for the same pinned target.
         use sunrise_types::VideoCodec;
         let codec = match headers.get("x-sunrise-codec").map(|h| h.as_bytes()) {
             None | Some(b"h264") => VideoCodec::H264,
-            Some(b"av1") if self.options.mode.desktop() && quality.detail_size().is_some() => {
-                VideoCodec::Av1
-            }
-            Some(b"hevc") if self.options.mode.desktop() && quality.detail_size().is_some() => {
-                VideoCodec::Hevc
-            }
+            Some(b"av1") if self.options.mode.desktop() => VideoCodec::Av1,
+            Some(b"hevc") if self.options.mode.desktop() => VideoCodec::Hevc,
             _ => return Err(StatusCode::BAD_REQUEST),
         };
         let mut stream = video::Stream::configured(self.source, quality, desktop, codec);

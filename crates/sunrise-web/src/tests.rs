@@ -184,8 +184,15 @@ fn desktop_codec_and_display_requests_are_constrained() {
         h.insert("x-sunrise-codec", codec.name().parse().unwrap());
         assert_eq!(host.stream(&h).unwrap().codec, codec);
     }
-    h.insert("x-sunrise-quality", "game60".parse().unwrap());
-    assert!(host.stream(&h).is_err());
+    for profile in ["game60", "game120"] {
+        h.insert("x-sunrise-quality", profile.parse().unwrap());
+        for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
+            h.insert("x-sunrise-codec", codec.name().parse().unwrap());
+            let stream = host.stream(&h).unwrap();
+            assert_eq!(stream.codec, codec);
+            assert!(!stream.detail());
+        }
+    }
     h.insert("x-sunrise-quality", "detail60".parse().unwrap());
     h.insert("x-sunrise-codec", "vp9".parse().unwrap());
     assert!(host.stream(&h).is_err());

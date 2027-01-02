@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 use sunrise_media_engine::{CaptureClock, VddFrame, VddSource, VddTarget};
+use sunrise_types::VideoCodec;
 use windows::{
     Win32::{
         Foundation::{
@@ -29,7 +30,7 @@ const NEXT: u32 = 2;
 const REFRESH: u32 = 3;
 const CLOSE: u32 = 4;
 // Authenticated desktop only. Hold the display request and return its
-// identity without opening the driver's fixed-rate H.264 producer.
+// identity without opening the driver's direct producer.
 const PIN_DISPLAY: u32 = 5;
 const SELECT_MODE: u32 = 6;
 mod mode;
@@ -37,11 +38,19 @@ pub(crate) use mode::select_mode;
 const MAGIC: [u8; 4] = *b"VD04";
 // Game handshakes also identify the process selected by the local operator.
 const GAME_MAGIC: [u8; 4] = *b"VG05";
-const DESKTOP_MAGIC: [u8; 4] = *b"VS04";
+const DESKTOP_MAGIC: [u8; 4] = *b"VS05";
+const H264_ONLY_MAGIC: [u8; 4] = *b"VH05";
+// A replacement worker probes again. This hint only avoids negotiating
+// an unsupported codec. Each encoder OPEN still requires a tagged reply.
+static DIRECT_CODECS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn direct_codecs() -> bool {
+    DIRECT_CODECS.load(std::sync::atomic::Ordering::Acquire)
+}
 // The original 36 bytes followed by thirteen u32 timing fields. Both
 // endpoints verify the same executable and agree on this version first.
 const HEADER: usize = 36 + 13 * 4;
-// VS03 reserves one all-zero header for a missed desktop picture.
+// An all-zero header marks a missed desktop picture.
 // Normal static repeats still arrive every 250 ms.
 const NO_PICTURE: [u8; HEADER] = [0; HEADER];
 
@@ -144,12 +153,14 @@ fn accept_desktop(file: &mut File, signal: HANDLE) -> Result<bool> {
     let _owner = peer(pid)?;
     let mut magic = [0; 4];
     ensure!(
-        read(file, &mut magic, Instant::now() + Duration::from_secs(2))? && magic == DESKTOP_MAGIC,
+        read(file, &mut magic, Instant::now() + Duration::from_secs(2))?
+            && matches!(magic, DESKTOP_MAGIC | H264_ONLY_MAGIC),
         "invalid desktop worker"
     );
     unsafe {
         ResetEvent(signal)?;
     }
+    DIRECT_CODECS.store(magic == DESKTOP_MAGIC, std::sync::atomic::Ordering::Release);
     Ok(true)
 }
 
@@ -167,20 +178,21 @@ fn profile_rate(fps: u32) -> Result<u32> {
     }
 }
 
-// Only the desktop OPEN includes a budget. Low byte is fps, upper
-// 24 bits are kbit/s. NEXT and REFRESH still carry full bit/s.
-fn open_profile(value: u32, desktop: bool) -> Result<(u32, u32)> {
+// Only the desktop OPEN includes a budget. Low byte is fps, middle
+// 16 bits are kbit/s, high byte is the immutable codec. NEXT and REFRESH still carry full bit/s.
+fn open_profile(value: u32, desktop: bool) -> Result<(u32, u32, VideoCodec)> {
     if !desktop {
-        return Ok((value, profile_rate(value)?));
+        return Ok((value, profile_rate(value)?, VideoCodec::H264));
     }
     let fps = value & 255;
     let max = profile_rate(fps)?;
-    let kbps = value >> 8;
+    let codec = VideoCodec::from_wire_id(value >> 24).context("invalid desktop codec")?;
+    let kbps = (value >> 8) & 0xffff;
     ensure!(
         (2000..=max / 1000).contains(&kbps),
         "invalid desktop budget"
     );
-    Ok((fps, kbps * 1000))
+    Ok((fps, kbps * 1000, codec))
 }
 
 fn name(pid: u32) -> HSTRING {
@@ -397,11 +409,11 @@ fn trace_handoff() -> Option<std::io::BufWriter<File>> {
     Some(out)
 }
 impl Reader {
-    pub fn open(fps: u32, bps: u32, desktop: bool) -> Result<Self> {
+    pub fn open(fps: u32, bps: u32, desktop: bool, codec: VideoCodec) -> Result<Self> {
         // Only desktop OPEN includes the initial budget. Apply it to the
-        // first IDR too, without changing the driver's protocol.
+        // first keyframe as well. A new codec requires a new OPEN.
         let value = if desktop {
-            fps | ((bps / 1000) << 8)
+            fps | ((bps / 1000) << 8) | (codec.wire_id() << 24)
         } else {
             fps
         };
@@ -698,7 +710,11 @@ pub fn worker(pid: u32, game_pid: Option<u32>, desktop: bool) -> Result<()> {
     let mut _schedule = None;
     let mut display_request = None;
     file.write_all(if desktop {
-        &DESKTOP_MAGIC
+        if VddSource::supports_direct_codecs() {
+            &DESKTOP_MAGIC
+        } else {
+            &H264_ONLY_MAGIC
+        }
     } else if game.is_some() {
         &GAME_MAGIC
     } else {
@@ -767,7 +783,7 @@ pub fn worker(pid: u32, game_pid: Option<u32>, desktop: bool) -> Result<()> {
                     VddSource::wake_sole_output()?;
                     crate::session::ready()?;
                     let src = profile
-                        .map(|(rate, bps)| VddSource::open(rate, bps))
+                        .map(|(rate, bps, codec)| VddSource::open_codec(rate, bps, codec))
                         .transpose()?;
                     let target = match &src {
                         Some(s) => s.target().context("missing desktop display")?,
@@ -785,7 +801,7 @@ pub fn worker(pid: u32, game_pid: Option<u32>, desktop: bool) -> Result<()> {
                 // Reader::drop sends CLOSE even if validation failed.
                 let fields = match opened {
                     Ok((target, src, power)) => {
-                        if let Some((rate, _)) = profile {
+                        if let Some((rate, _, _)) = profile {
                             fps = rate;
                             _schedule = super::schedule_media_thread();
                             pacer = super::DevicePacer::default();
@@ -807,7 +823,7 @@ pub fn worker(pid: u32, game_pid: Option<u32>, desktop: bool) -> Result<()> {
             #[cfg(feature = "bench")]
             OPEN if !desktop && source.is_none() => {
                 crate::session::ready()?;
-                let (value_fps, bps) = open_profile(value, false)?;
+                let (value_fps, bps, _) = open_profile(value, false)?;
                 _schedule = super::schedule_media_thread();
                 fps = value_fps;
                 pacer = super::DevicePacer::default();
@@ -976,6 +992,7 @@ mod tests {
         assert_ne!(MAGIC, GAME_MAGIC);
         for other in [MAGIC, GAME_MAGIC] {
             assert_ne!(DESKTOP_MAGIC, other);
+            assert_ne!(H264_ONLY_MAGIC, other);
         }
         assert!(worker(1, Some(2), true).is_err());
     }
@@ -984,13 +1001,22 @@ mod tests {
     fn desktop_open_limits_first_frame_and_is_distinct_from_game_open() {
         assert_eq!(
             open_profile(60 | (5000 << 8), true).unwrap(),
-            (60, 5_000_000)
+            (60, 5_000_000, VideoCodec::H264)
         );
         assert_eq!(
             open_profile(120 | (12000 << 8), true).unwrap(),
-            (120, 12_000_000)
+            (120, 12_000_000, VideoCodec::H264)
         );
-        assert_eq!(open_profile(60, false).unwrap(), (60, 24_000_000));
+        assert_eq!(
+            open_profile(60, false).unwrap(),
+            (60, 24_000_000, VideoCodec::H264)
+        );
+        for codec in [VideoCodec::Av1, VideoCodec::Hevc] {
+            let bits = (codec.wire_id() << 24) | (45000 << 8) | 120;
+            assert_eq!(open_profile(bits, true).unwrap(), (120, 45_000_000, codec));
+            assert!(open_profile(bits, false).is_err());
+        }
+        assert!(open_profile(60 | (12000 << 8) | (3 << 24), true).is_err());
         for value in [
             60,
             60 | (1999 << 8),

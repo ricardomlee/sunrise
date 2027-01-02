@@ -20,7 +20,7 @@ About ten seconds after disconnect, the worker attempts to restore the previous 
 
 **Keep the video queue short.**
 The host and player use Rust 2024 with a small C++ interface for the Windows display driver.
-The host uses NVIDIA’s `nvEncodeAPI64.dll` with a one-frame VBV and no B-frames. Screen capture supports H.264, AV1 and HEVC. Direct profiles use H.264. Select **跟随游戏 · 不切屏** to keep an exclusive fullscreen game’s current display mode.
+The host uses NVIDIA’s `nvEncodeAPI64.dll` with a one-frame VBV and no B-frames. Screen capture and direct profiles support H.264, AV1 and HEVC. Direct AV1 and HEVC require VDD 0.3.0.3 or later, a compatible GPU and a browser that offers the format over WebRTC. Select **跟随游戏 · 不切屏** to keep an exclusive fullscreen game’s current display mode.
 `str0m` sends video over WebRTC to the Rust/WebAssembly player bundled with the page.
 Playback needs neither FFmpeg nor the CUDA SDK.
 
@@ -75,8 +75,8 @@ Start with the default 60 fps balanced profile. Change the quality preference du
 
 | Scope | Evidence |
 | --- | --- |
-| Hardware tested | Desktop streaming on Windows 11 x64 with an RTX 4060 Ti and Sunrise VDD 0.3.0.1 |
-| Current source | Host and VDD 0.3.0.2 target Windows 10 2004 x64 (19041) and later. Build and offline checks passed. Windows 10 hardware testing is pending. |
+| Hardware tested | Desktop streaming on Windows 11 x64 with an RTX 4060 Ti and Sunrise VDD 0.3.0.1 and 0.3.0.3. On 0.3.0.3 we verified direct AV1 in Edge and decoded direct HEVC with a standalone WebRTC receiver. |
+| Current source | Host and VDD 0.3.0.3 target Windows 10 2004 x64 (19041) and later. Build and offline checks passed. Windows 10 hardware testing is pending. |
 | Public preview | v0.1.0-preview.1 includes VDD 0.3.0.1. Its installer requires Windows 11 22H2 or later. |
 | Client | Chrome or Edge with WebRTC H.264. Actual frame rate depends on host load, network, decoder and refresh rate. |
 

@@ -724,8 +724,7 @@ impl BgraEncoder {
         Self::from_bgra(texture, fps, bitrate, false, VideoCodec::H264)
     }
 
-    /// SDR desktop and synthetic Web fixtures. The driver and the offline
-    /// encoders retain their own stream contracts.
+    /// SDR desktop and synthetic Web fixtures, including direct VDD output.
     pub fn web_sdr(texture: &ID3D11Texture2D, fps: u32, bitrate: u32) -> Result<Self> {
         Self::web_codec(texture, fps, bitrate, VideoCodec::H264)
     }

@@ -163,16 +163,10 @@ unsafe extern "C" fn sunrise_live_io(
     }
     catch_unwind(|| {
         // C++ copied the five DWORDs off the shared METHOD_BUFFERED buffer.
-        let [action, generation, fps, bitrate, refresh] =
-            unsafe { input.cast::<[u32; 5]>().read_unaligned() };
-        if refresh > 1 {
+        let words = unsafe { input.cast::<[u32; 5]>().read_unaligned() };
+        let action = words[0];
+        let Some(ticket) = Ticket::from_request(words) else {
             return 0;
-        }
-        let ticket = Ticket {
-            generation,
-            fps,
-            bitrate,
-            refresh: refresh != 0,
         };
         let bridge = unsafe { &*pipe.cast::<Bridge>() };
         let buf = unsafe { std::slice::from_raw_parts_mut(out, LIMIT) };

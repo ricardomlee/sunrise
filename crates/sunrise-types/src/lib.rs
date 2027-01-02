@@ -2,7 +2,7 @@
 pub mod annex_b;
 pub mod modes;
 
-/// Coded picture format. The VDD device protocol remains H.264-only.
+/// Coded picture format. Zero keeps legacy desktop and VDD requests compatible.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VideoCodec {
     #[default]
@@ -12,6 +12,23 @@ pub enum VideoCodec {
 }
 
 impl VideoCodec {
+    pub const fn wire_id(self) -> u32 {
+        match self {
+            Self::H264 => 0,
+            Self::Av1 => 1,
+            Self::Hevc => 2,
+        }
+    }
+
+    pub const fn from_wire_id(id: u32) -> Option<Self> {
+        match id {
+            0 => Some(Self::H264),
+            1 => Some(Self::Av1),
+            2 => Some(Self::Hevc),
+            _ => None,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::H264 => "h264",

@@ -209,7 +209,7 @@ def test_desktop_quality(browser, link):
             assert headers["x-sunrise-quality"] == profile
             codec = headers["x-sunrise-codec"]
             assert codec in ("h264", "av1", "hevc")
-            if profile.startswith("game") or follow:
+            if profile == "game120" or follow:
                 assert codec == "h264"
             assert headers.get("x-sunrise-display") == ("follow" if follow else None)
             assert headers.get("x-sunrise-resolution") == size
@@ -250,11 +250,12 @@ def test_desktop_quality(browser, link):
             page.locator("#refresh").select_option("144")
             page.locator("#stream-fps").select_option("60")
             assert "WGC" in page.locator("#profile-info").inner_text()
-            assert page.locator("#codec-row").is_hidden()
+            assert page.locator("#codec-row").is_visible()
             assert page.locator("#resolution option").count() == 18
             assert page.locator("#refresh option").count() == 7
             page.locator("#dismiss").click()
             negotiate("game60", "2560x1600", hz="144")
+            assert page.locator("#rtc-fast").is_checked()
             page.locator("#settings").click()
             page.locator("#capture-path").select_option("detail")
             page.locator("#video-codec").select_option("h264")

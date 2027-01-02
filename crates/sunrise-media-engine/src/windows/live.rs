@@ -27,6 +27,7 @@ use ::windows::{
 };
 use anyhow::{Context, Result, ensure};
 use std::time::{Duration, Instant};
+use sunrise_types::VideoCodec;
 
 pub(super) struct Producer {
     encoder: BgraEncoder,
@@ -72,7 +73,9 @@ impl Producer {
             "unlisted swap chain size"
         );
         let private = gpu.surface(desc.Width, desc.Height)?;
-        let encoder = BgraEncoder::game(&private.texture, t.fps, t.bitrate)?;
+        // Match WGC's single-frame VBV, SDR metadata and rate-change
+        // semantics. No software readback or additional encoder.
+        let encoder = BgraEncoder::web_codec(&private.texture, t.fps, t.bitrate, t.codec)?;
         Ok(Self {
             encoder,
             private,
@@ -229,6 +232,10 @@ impl VddSource {
     pub fn wake_sole_output() -> Result<bool> {
         super::vdd_client::wake()
     }
+    /// Protocol capability only. A GPU may still reject a format at OPEN.
+    pub fn supports_direct_codecs() -> bool {
+        super::vdd_client::supports_direct_codecs()
+    }
     pub fn check_device() -> Result<()> {
         Self::checked_target().map(|_| ())
     }
@@ -237,7 +244,10 @@ impl VddSource {
         Ok(Device::open()?.target)
     }
     pub fn open(fps: u32, bitrate: u32) -> Result<Self> {
-        Self::new(Input::Device(Device::open()?), fps, bitrate)
+        Self::open_codec(fps, bitrate, VideoCodec::H264)
+    }
+    pub fn open_codec(fps: u32, bitrate: u32, codec: VideoCodec) -> Result<Self> {
+        Self::new(Input::Device(Device::open()?), fps, bitrate, codec)
     }
     #[cfg(feature = "bench")]
     /// Local hardware validation only. Pin our non-activating test window
@@ -260,12 +270,16 @@ impl VddSource {
                 && presenter.counts().presents > 0,
             "VDD pattern unavailable"
         );
-        let mut source = Self::new(Input::Device(device), fps, bitrate)?;
+        let mut source = Self::new(Input::Device(device), fps, bitrate, VideoCodec::H264)?;
         source.pattern = Some(presenter);
         Ok(source)
     }
     #[cfg(feature = "bench")]
     pub fn offscreen(fps: u32, bitrate: u32) -> Result<Self> {
+        Self::offscreen_codec(fps, bitrate, VideoCodec::H264)
+    }
+    #[cfg(feature = "bench")]
+    fn offscreen_codec(fps: u32, bitrate: u32, codec: VideoCodec) -> Result<Self> {
         let gpu = Gpu::new(true)?;
         let control = Control {
             chain: chain(&gpu)?,
@@ -274,15 +288,16 @@ impl VddSource {
             bridge: Bridge::default(),
             id: 0,
         };
-        Self::new(Input::Control(Box::new(control)), fps, bitrate)
+        Self::new(Input::Control(Box::new(control)), fps, bitrate, codec)
     }
-    fn new(input: Input, fps: u32, bitrate: u32) -> Result<Self> {
+    fn new(input: Input, fps: u32, bitrate: u32, codec: VideoCodec) -> Result<Self> {
         let generation = match &input {
             Input::Device(d) => d.generation,
             #[cfg(feature = "bench")]
             Input::Control(_) => 1,
         };
         let ticket = Ticket {
+            codec,
             generation,
             fps,
             bitrate,
@@ -335,7 +350,12 @@ impl VddSource {
             }
             Input::Device(d) => d.exchange(action, self.ticket, &mut self.buf, &self.clock)?,
         };
-        decode_reply(reply, self.ticket.generation, self.expected)
+        decode_reply(
+            reply,
+            self.ticket.generation,
+            self.expected,
+            self.ticket.codec,
+        )
     }
     pub fn poll(&mut self, bitrate: u32, refresh: bool) -> Result<Option<VddFrame>> {
         #[cfg(feature = "bench")]
@@ -383,4 +403,60 @@ impl Drop for VddSource {
     fn drop(&mut self) {
         let _ = self.exchange(STOP);
     }
+}
+
+#[cfg(all(test, feature = "bench"))]
+#[test]
+#[ignore = "requires NVIDIA hardware capable of all three formats"]
+fn offscreen_direct_codecs() -> Result<()> {
+    for codec in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1] {
+        for fps in [60, 120] {
+            let mut src = VddSource::offscreen_codec(fps, 12_000_000, codec)?;
+            // Feed the same synthetic BGRA frames directly to the Web
+            // encoder as a control. Compare before RTP packetization.
+            let Input::Control(c) = &src.input else {
+                unreachable!()
+            };
+            let texture: ID3D11Texture2D = unsafe { c.chain.GetBuffer(0)? };
+            let copy = c.gpu.surface(WIDTH, HEIGHT)?;
+            let mut reference = BgraEncoder::web_codec(&copy.texture, fps, 12_000_000, codec)?;
+            let mut identical = 0;
+            let mut frames = 0;
+            let mut times = Vec::new();
+            for i in 0..48 {
+                let refresh = i == 24;
+                let bps = match i {
+                    0..16 => 12_000_000,
+                    16..32 => 5_000_000,
+                    _ => 20_000_000,
+                };
+                if let Some(frame) = src.poll(bps, refresh)? {
+                    crate::bitstream::validate_web(&frame.data, i == 0 || refresh, codec)?;
+                    let Input::Control(c) = &src.input else {
+                        unreachable!()
+                    };
+                    c.gpu.copy_surface(&copy, &texture)?;
+                    reference.set_bitrate(bps)?;
+                    if refresh {
+                        reference.request_idr();
+                    }
+                    identical += usize::from(frame.data == reference.encode()?);
+                    frames += 1;
+                    times.push(frame.encode.as_micros());
+                } else {
+                    ensure!(i != 0 && !refresh, "keyframe not delivered");
+                }
+                if fps == 60 {
+                    std::thread::sleep(Duration::from_millis(16));
+                }
+            }
+            ensure!(frames == 48, "missing offscreen frames");
+            times.sort_unstable();
+            println!(
+                "{codec:?} {fps} fps, {frames} frames, {identical} byte-identical, median {} us",
+                times[24]
+            );
+        }
+    }
+    Ok(())
 }

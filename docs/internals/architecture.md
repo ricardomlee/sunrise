@@ -224,11 +224,20 @@ A disconnected session cannot be made usable by changing capture APIs.
 
 The browser path uses D3D11 BGRA input and NVIDIA's encode API.
 Web SDR uses H.264, AV1 or HEVC without B-frames or lookahead.
-Only desktop WGC may negotiate AV1 or HEVC. The driver contract remains H.264.
+Desktop WGC and direct capture negotiate the same WebRTC formats.
+A read-only device query advertises tagged stream support to the local worker.
+The VS05 handshake carries that capability. VH05 signals H.264 only.
+The desktop OPEN word carries fps, kilobits per second and codec in
+bits 0–7, 8–23 and 24–31 respectively. Live IOCTL flags retain refresh
+in bit zero and store the codec ID above it. H.264 uses ID 0, AV1 uses 1
+and HEVC uses 2. READ and STOP must match the original codec.
+The reply's first DWORD is 2 with the codec ID in the high word, including
+empty replies. This preserves legacy H.264 clients. Validate the tag and
+complete access unit before delivery. A WGC fallback preserves the codec.
 Follow mode pins the current sole display even on the first open.
 It never requests a mode switch. Reopen always respects the current mode.
 Web SDR uses P3 at 60 fps and P2 at 120 fps.
-The direct driver producer uses the game preset P2 at both rates.
+The direct producer uses the same Web SDR preset and color metadata as WGC.
 VBV capacity is the bitrate divided by the target frame rate.
 Reuse the session, surface registration and event across frames.
 An explicit refresh requests an IDR with parameter sets.

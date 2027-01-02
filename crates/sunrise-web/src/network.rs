@@ -159,6 +159,7 @@ enum Phase {
 
 pub struct Network {
     codec: VideoCodec,
+    mode_budget: u32,
     max: u32,
     limit: AtomicU32,
     preference: AtomicU8,
@@ -170,12 +171,20 @@ impl Network {
     pub fn new(max: u32, settings: Settings, codec: VideoCodec) -> Self {
         Self {
             codec,
+            mode_budget: max,
             max,
             limit: AtomicU32::new(settings.limit),
             preference: AtomicU8::new(settings.preference as u8),
             phase: AtomicU8::new(Phase::Starting as u8),
             sample: Mutex::default(),
         }
+    }
+
+    // Both capture APIs get the same resolution-based quality budget.
+    // The VDD's independent hard limit still applies to every update.
+    pub fn with_mode_budget(mut self, bps: u32) -> Self {
+        self.mode_budget = bps;
+        self
     }
 
     pub fn set_limit(&self, limit: u32) {
@@ -209,7 +218,7 @@ impl Network {
                     (VideoCodec::Hevc, Preference::Balanced) => 6,
                     (VideoCodec::Hevc, Preference::Quality) => 8,
                 };
-                (self.max / 10 * tenths / 1_000_000 * 1_000_000).max(FLOOR)
+                (self.mode_budget / 10 * tenths / 1_000_000 * 1_000_000).clamp(FLOOR, self.max)
             }
             n => n.clamp(FLOOR, self.max),
         }
@@ -597,6 +606,20 @@ mod tests {
 
     fn receive(net: &Network, at: Instant, stats: &str) {
         *net.sample.lock().unwrap() = Some((at, Delivery::parse(stats).unwrap()));
+    }
+
+    #[test]
+    fn direct_uses_the_same_quality_budget_with_a_hard_driver_cap() {
+        for (codec, expected) in [(VideoCodec::Av1, 16), (VideoCodec::Hevc, 24)] {
+            let direct = Network::new(24 * M, Settings::default(), codec).with_mode_budget(40 * M);
+            assert_eq!(direct.ceiling(), expected * M);
+            direct.set_preference(Preference::Quality);
+            assert_eq!(direct.ceiling(), 24 * M);
+            direct.set_limit(40 * M);
+            assert_eq!(direct.ceiling(), 24 * M);
+            direct.set_limit(5 * M);
+            assert_eq!(direct.ceiling(), 5 * M);
+        }
     }
 
     #[test]

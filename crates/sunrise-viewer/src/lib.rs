@@ -585,12 +585,11 @@ impl App {
             JsFuture::from(peer.create_offer()).await?.unchecked_into();
         let sdp = offer.get_sdp().ok_or("浏览器没有返回 SDP。")?;
         let desktop = element("app").has_attribute("data-desktop");
-        let format =
-            if desktop && !self.compatibility.get() && selected_quality().starts_with("detail") {
-                codec::choose(&sdp).await
-            } else {
-                "h264"
-            };
+        let format = if desktop && !self.compatibility.get() {
+            codec::choose(&sdp).await
+        } else {
+            "h264"
+        };
         if self.generation.get() != epoch {
             return Ok(None);
         }
@@ -630,8 +629,7 @@ impl App {
                 .get("x-sunrise-codec")?
                 .unwrap_or_else(|| "h264".into());
             let fallback = self.compatibility.get()
-                || (selected_quality().starts_with("detail")
-                    && matches!(display::codec_choice().as_str(), "av1" | "hevc")
+                || (matches!(display::codec_choice().as_str(), "av1" | "hevc")
                     && accepted == "h264");
             text(
                 "codec-used",

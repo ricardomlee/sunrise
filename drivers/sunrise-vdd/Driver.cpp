@@ -1,5 +1,5 @@
 // WDK glue for one private output. Live IOCTLs are exclusive to a file
-// object. Only complete, bounded H.264 access units leave the worker.
+// object. Only complete, bounded compressed pictures leave the worker.
 #define NOMINMAX
 // Use the WDK's NTSTATUS definitions exactly once.
 #define WIN32_NO_STATUS
@@ -28,6 +28,9 @@ constexpr GUID InterfaceId = {0x7478a052,0x35f7,0x4d35,{0x85,0xf4,0x7d,0x4c,0x7b
 constexpr ULONG Query = CTL_CODE(FILE_DEVICE_UNKNOWN,0x800,METHOD_BUFFERED,FILE_READ_ACCESS);
 // A separate read-only query confirms support before a temporary modeset.
 constexpr ULONG Modes = CTL_CODE(FILE_DEVICE_UNKNOWN,0x804,METHOD_BUFFERED,FILE_READ_ACCESS);
+// Capability probe only. The returned identity is the ordinary status
+// record. Success indicates support for codec-tagged live requests.
+constexpr ULONG Codecs = CTL_CODE(FILE_DEVICE_UNKNOWN,0x805,METHOD_BUFFERED,FILE_READ_ACCESS);
 #ifdef SUNRISE_BENCH
 constexpr ULONG Arm = CTL_CODE(FILE_DEVICE_UNKNOWN,0x801,METHOD_BUFFERED,FILE_READ_ACCESS|FILE_WRITE_ACCESS);
 #endif
@@ -232,7 +235,7 @@ void liveIo(Device* d,WDFREQUEST request,size_t outSize,size_t inSize,bool timed
     Timing timing{};
     if (timed) QueryPerformanceCounter(&timing.entered);
     const size_t prefix=timed?sizeof(Timing):0;
-    UINT args[5]{}; // action, generation, fps, bitrate, refresh
+    UINT args[5]{}; // action, generation, fps, bitrate, codec + refresh
     WDFFILEOBJECT file=WdfRequestGetFileObject(request);
     if (!file || inSize!=sizeof(args) || outSize!=MaxReply+prefix) {
         WdfRequestComplete(request,STATUS_INVALID_PARAMETER);
@@ -278,7 +281,7 @@ void liveIo(Device* d,WDFREQUEST request,size_t outSize,size_t inSize,bool timed
                 WdfRequestComplete(request,STATUS_DEVICE_NOT_READY);
                 return;
             }
-            args[4]=0; // The first exchange has already requested refresh.
+            args[4]&=~1u; // Consume refresh once, preserve codec across the wait.
             n=sunrise_live_io(d->bridge,args,out,MaxReply);
         }
         if (n<32 || n>MaxReply) { s=STATUS_INVALID_PARAMETER; n=0; }
@@ -305,7 +308,7 @@ void liveIo(Device* d,WDFREQUEST request,size_t outSize,size_t inSize,bool timed
 // or arbitrary output paths are accepted. Return only header and used bytes.
 void ioctl(WDFDEVICE device,WDFREQUEST request,size_t outSize,size_t inSize,ULONG op) {
     if (op==Live || op==LiveWait) { liveIo(context(device),request,outSize,inSize,op==LiveWait); return; }
-    if ((op!=Query && op!=Modes
+    if ((op!=Query && op!=Modes && op!=Codecs
 #ifdef SUNRISE_BENCH
          && op!=Arm
 #endif

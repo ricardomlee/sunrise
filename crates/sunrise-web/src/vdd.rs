@@ -436,7 +436,7 @@ struct CheckTiming {
 }
 
 impl Source {
-    fn start(kind: Kind, fps: u32, bps: u32) -> Result<Self> {
+    fn start(kind: Kind, fps: u32, bps: u32, codec: sunrise_types::VideoCodec) -> Result<Self> {
         if !kind.offscreen() {
             crate::session::ready()?;
         }
@@ -451,6 +451,7 @@ impl Source {
                     fps,
                     bps,
                     kind == Kind::Desktop,
+                    codec,
                 )?)));
             }
         };
@@ -482,6 +483,7 @@ pub fn produce(
     fps: u32,
     bitrate: u32,
     negotiated: Option<VddTarget>,
+    codec: sunrise_types::VideoCodec,
 ) -> Result<CaptureEnd> {
     let offscreen = kind.offscreen();
     let _schedule = if offscreen {
@@ -489,7 +491,7 @@ pub fn produce(
     } else {
         schedule_media_thread()
     };
-    let mut source = Source::start(kind, fps, bitrate)?;
+    let mut source = Source::start(kind, fps, bitrate, codec)?;
     let clock = CaptureClock::new()?;
     let mut pacer = DevicePacer::default();
     let target = source.target();
@@ -568,7 +570,7 @@ pub fn produce(
         pacer.before_read(refresh, waiting)?;
         let Some(pic) = source.poll(bps, refresh)? else {
             if kind == Kind::Desktop {
-                // Only a complete VS03 empty response permits the host
+                // Only a complete VS05 empty response permits the host
                 // to try another capture API. Drop this lease on return.
                 crate::session::ready()?;
                 let output = target.context("missing desktop display")?;

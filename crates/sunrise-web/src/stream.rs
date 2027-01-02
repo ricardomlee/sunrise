@@ -30,18 +30,29 @@ fn allowed(local: IpAddr, peer: IpAddr, pinned: Option<IpAddr>) -> bool {
     matches!((local,peer),(IpAddr::V4(addr), IpAddr::V4(ip)) if super::tailnet(addr) && super::tailnet(ip))
 }
 
-fn transport_config(local: IpAddr, immediate: bool, routed_mtu: bool) -> RtcConfig {
+fn transport_config(
+    local: IpAddr,
+    immediate: bool,
+    routed_mtu: bool,
+    codec: VideoCodec,
+) -> RtcConfig {
     let config = RtcConfig::new()
         .set_stats_interval(Some(Duration::from_millis(250)))
         .set_ice_lite(true)
-        .clear_codecs()
-        .enable_h264(true);
+        .clear_codecs();
+    let config = match codec {
+        VideoCodec::H264 => config.enable_h264(true),
+        VideoCodec::Hevc => config.enable_h265(true),
+        VideoCodec::Av1 => config.enable_av1(true),
+    };
     if !immediate {
         return config;
     }
     // Local preference only. The SDP API negotiates the peer's actual ID.
     let config = config.set_extension(5, Extension::PlayoutDelay);
-    if local.is_loopback() && !routed_mtu {
+    // str0m's HEVC packetizer caps payloads at 1200 bytes. Advertising
+    // larger loopback packets makes it clamp and log on every frame.
+    if local.is_loopback() && !routed_mtu && codec != VideoCodec::Hevc {
         // Both the bound socket and every permitted destination are
         // loopback. Reduce fragment/receiver wakeups on high-rate games.
         // Keep the library's conservative MTU for every routed path.
@@ -89,12 +100,7 @@ pub fn accept(
     let routed_mtu = paired && addr.ip().is_loopback() && crate::benchmark::config().routed_mtu;
     #[cfg(not(feature = "bench"))]
     let routed_mtu = false;
-    let mut config = transport_config(addr.ip(), immediate, routed_mtu);
-    config = match codec {
-        VideoCodec::H264 => config,
-        VideoCodec::Hevc => config.clear_codecs().enable_h265(true),
-        VideoCodec::Av1 => config.clear_codecs().enable_av1(true),
-    };
+    let mut config = transport_config(addr.ip(), immediate, routed_mtu, codec);
     if desktop {
         config = config.set_stats_interval(Some(crate::network::INTERVAL));
     }
@@ -430,13 +436,27 @@ mod tests {
         let default = RtcConfig::new().mtu();
         for local in ["127.0.0.1", "::1"] {
             let ip = local.parse().unwrap();
-            assert_eq!(transport_config(ip, true, false).mtu(), 1440);
-            assert_eq!(transport_config(ip, false, false).mtu(), default);
-            assert_eq!(transport_config(ip, true, true).mtu(), default);
+            assert_eq!(
+                transport_config(ip, true, false, VideoCodec::H264).mtu(),
+                1440
+            );
+            assert_eq!(
+                transport_config(ip, true, false, VideoCodec::Av1).mtu(),
+                1440
+            );
+            assert!(transport_config(ip, true, false, VideoCodec::Hevc).mtu() <= 1200);
+            assert_eq!(
+                transport_config(ip, false, false, VideoCodec::H264).mtu(),
+                default
+            );
+            assert_eq!(
+                transport_config(ip, true, true, VideoCodec::H264).mtu(),
+                default
+            );
         }
         for routed in ["100.66.0.1", "192.168.1.1", "fd7a:115c:a1e0::1", "::"] {
             assert_eq!(
-                transport_config(routed.parse().unwrap(), true, false).mtu(),
+                transport_config(routed.parse().unwrap(), true, false, VideoCodec::H264).mtu(),
                 default
             );
         }
@@ -527,9 +547,9 @@ mod rtc_smoke {
     #[ignore = "set SUNRISE_H264_PATH to an inspected Annex B file"]
     async fn udp_round_trip() -> Result<()> {
         str0m::crypto::from_feature_flags().install_process_default();
-        round_trip(Source::File, false, true, VideoCodec::H264).await?;
-        round_trip(Source::File, true, false, VideoCodec::H264).await?;
-        round_trip(Source::File, true, true, VideoCodec::H264).await
+        round_trip(Source::File, false, true, VideoCodec::H264, false).await?;
+        round_trip(Source::File, true, false, VideoCodec::H264, false).await?;
+        round_trip(Source::File, true, true, VideoCodec::H264, false).await
     }
 
     // Check the actual console after an RDP handoff without pairing a test
@@ -543,7 +563,7 @@ mod rtc_smoke {
         crate::session::ready()?;
         let source = Source::configured(crate::Mode::LocalDev { native: true })?;
         str0m::crypto::from_feature_flags().install_process_default();
-        round_trip(source, true, true, VideoCodec::H264).await
+        round_trip(source, true, true, VideoCodec::H264, false).await
     }
 
     // Run with the same isolated desktop worker as desktop_video_loopback.
@@ -557,8 +577,11 @@ mod rtc_smoke {
         crate::session::ready()?;
         let source = Source::configured(crate::Mode::Ipv6Desktop(None))?;
         str0m::crypto::from_feature_flags().install_process_default();
-        for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
-            round_trip(source, true, true, codec).await?;
+        for direct in [false, true] {
+            for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
+                println!("WebRTC {codec:?}, direct={direct}");
+                round_trip(source, true, true, codec, direct).await?;
+            }
         }
         Ok(())
     }
@@ -568,6 +591,7 @@ mod rtc_smoke {
         immediate: bool,
         supports_delay: bool,
         codec: VideoCodec,
+        direct: bool,
     ) -> Result<()> {
         let occupied = UdpSocket::bind("127.0.0.1:0").await?;
         let host =
@@ -612,8 +636,8 @@ mod rtc_smoke {
             (
                 Quality::Native {
                     mode: crate::modes::Mode::from_id(0).unwrap(),
-                    direct: false,
-                    fps: 60,
+                    direct,
+                    fps: if direct { 120 } else { 60 },
                 },
                 12,
             )
@@ -627,11 +651,23 @@ mod rtc_smoke {
                 .unwrap();
         let mut stream = Stream::configured(source, quality, network, codec);
         stream.follow_display = true;
+        let stats = stream.stats.clone();
         let bytes = tokio::select! {
             result=run(rtc,host,stream,None)=>{result?;bail!("host exited before {count} frames");}
             result=read_frames(peer,viewer,negotiated,count,codec)=>result?,
             _=tokio::time::sleep(Duration::from_secs(8))=>bail!("loopback timeout"),
         };
+        if direct {
+            #[cfg(all(windows, feature = "native-nvenc"))]
+            ensure!(
+                matches!(stats.display(),Some(crate::controls::Target::Vdd(out)) if !out.mode().needs_sampling(120)),
+                "direct test needs a compatible refresh rate"
+            );
+            ensure!(
+                !stats.desktop_fallback.load(Ordering::Relaxed),
+                "unexpected WGC fallback"
+            );
+        }
         if codec != VideoCodec::H264 {
             use std::{
                 io::Write,

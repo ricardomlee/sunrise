@@ -3,6 +3,7 @@
 use crate::bitstream;
 use anyhow::{Context, Result, ensure};
 use std::sync::Mutex;
+use sunrise_types::VideoCodec;
 
 pub const START: u32 = 1;
 pub const READ: u32 = 2;
@@ -12,6 +13,7 @@ pub const LIMIT: usize = HEADER + 256 * 1024;
 
 #[derive(Clone, Copy)]
 pub struct Ticket {
+    pub codec: VideoCodec,
     pub generation: u32,
     pub fps: u32,
     pub bitrate: u32,
@@ -19,6 +21,22 @@ pub struct Ticket {
 }
 
 impl Ticket {
+    // Bit 0 is the original refresh request. Legacy drivers reject
+    // any other bits before opening a lease. Never reinterpret them as IDR.
+    pub fn flags(self) -> u32 {
+        (self.codec.wire_id() << 1) | u32::from(self.refresh)
+    }
+
+    pub fn from_request([_, generation, fps, bitrate, flags]: [u32; 5]) -> Option<Self> {
+        Some(Self {
+            codec: VideoCodec::from_wire_id(flags >> 1)?,
+            generation,
+            fps,
+            bitrate,
+            refresh: flags & 1 != 0,
+        })
+    }
+
     pub fn validate(self) -> Result<()> {
         let max = match self.fps {
             60 => 24_000_000,
@@ -71,7 +89,8 @@ impl Bridge {
                 let lease = state.as_mut().context("VDD is closed")?;
                 ensure!(
                     lease.desired.generation == ticket.generation
-                        && lease.desired.fps == ticket.fps,
+                        && lease.desired.fps == ticket.fps
+                        && lease.desired.codec == ticket.codec,
                     "stale stream"
                 );
                 if action == STOP {
@@ -86,7 +105,7 @@ impl Bridge {
             _ => anyhow::bail!("unknown VDD operation"),
         };
         drop(state);
-        encode_reply(out, ticket.generation, frame.as_ref())
+        encode_reply(out, ticket.generation, ticket.codec, frame.as_ref())
     }
 
     pub fn cancel(&self) {
@@ -131,9 +150,20 @@ impl Bridge {
     }
 }
 
-fn encode_reply(out: &mut [u8], generation: u32, frame: Option<&Picture>) -> Result<usize> {
+// Tag even empty START replies. A legacy H.264 acknowledgement must
+// never be accepted on a connection negotiated for AV1 or HEVC.
+fn reply_tag(codec: VideoCodec) -> u32 {
+    2 | (codec.wire_id() << 16)
+}
+
+fn encode_reply(
+    out: &mut [u8],
+    generation: u32,
+    codec: VideoCodec,
+    frame: Option<&Picture>,
+) -> Result<usize> {
     out[..HEADER].fill(0);
-    out[..4].copy_from_slice(&2u32.to_le_bytes());
+    out[..4].copy_from_slice(&reply_tag(codec).to_le_bytes());
     out[4..8].copy_from_slice(&generation.to_le_bytes());
     let Some(pic) = frame else { return Ok(HEADER) };
     let n = pic.data.len();
@@ -147,14 +177,21 @@ fn encode_reply(out: &mut [u8], generation: u32, frame: Option<&Picture>) -> Res
     Ok(HEADER + n)
 }
 
-pub fn decode_reply(buf: &[u8], generation: u32, expected: u32) -> Result<Option<Picture>> {
+pub fn decode_reply(
+    buf: &[u8],
+    generation: u32,
+    expected: u32,
+    codec: VideoCodec,
+) -> Result<Option<Picture>> {
     ensure!(
         (HEADER..=LIMIT).contains(&buf.len()),
         "bad VDD reply length"
     );
     let word = |i: usize| u32::from_le_bytes(buf[i..i + 4].try_into().unwrap());
     ensure!(
-        word(0) == 2 && word(4) == generation && word(12) as usize == buf.len() - HEADER,
+        word(0) == reply_tag(codec)
+            && word(4) == generation
+            && word(12) as usize == buf.len() - HEADER,
         "wrong VDD stream or length"
     );
     if buf.len() == HEADER {
@@ -162,7 +199,7 @@ pub fn decode_reply(buf: &[u8], generation: u32, expected: u32) -> Result<Option
         return Ok(None);
     }
     ensure!(word(8) == expected, "VDD sequence gap");
-    bitstream::validate_picture(&buf[HEADER..], expected == 0)?;
+    bitstream::validate_web(&buf[HEADER..], expected == 0, codec)?;
     Ok(Some(Picture {
         sequence: expected,
         sampled: u64::from_le_bytes(buf[16..24].try_into().unwrap()),
@@ -176,6 +213,7 @@ pub fn decode_reply(buf: &[u8], generation: u32, expected: u32) -> Result<Option
 mod tests {
     use super::*;
     const T: Ticket = Ticket {
+        codec: VideoCodec::H264,
         generation: 7,
         fps: 120,
         bitrate: 45_000_000,
@@ -188,6 +226,55 @@ mod tests {
             encode_us: 2300,
             capture_us: 20,
             data: vec![0, 0, 1, 7, 0, 0, 1, 8, 0, 0, 1, 5, 0x88, 1],
+        }
+    }
+
+    #[test]
+    fn codec_is_bound_to_lease_and_acknowledged_even_without_a_picture() {
+        let mut buf = vec![0; LIMIT];
+        for codec in [VideoCodec::H264, VideoCodec::Av1, VideoCodec::Hevc] {
+            let bridge = Bridge::default();
+            let t = Ticket { codec, ..T };
+            for refresh in [false, true] {
+                let flags = Ticket { refresh, ..t }.flags();
+                let parsed = Ticket::from_request([START, 7, 120, 45_000_000, flags]).unwrap();
+                assert_eq!((parsed.codec, parsed.refresh), (codec, refresh));
+                if codec == VideoCodec::H264 {
+                    assert_eq!(flags, u32::from(refresh));
+                }
+            }
+            let n = bridge.exchange(START, t, &mut buf).unwrap();
+            assert!(decode_reply(&buf[..n], 7, 0, codec).unwrap().is_none());
+            for other in [VideoCodec::H264, VideoCodec::Av1, VideoCodec::Hevc] {
+                if other == codec {
+                    continue;
+                }
+                assert!(decode_reply(&buf[..n], 7, 0, other).is_err());
+                for action in [READ, STOP] {
+                    assert!(
+                        bridge
+                            .exchange(action, Ticket { codec: other, ..t }, &mut buf)
+                            .is_err()
+                    );
+                }
+            }
+            let mut pic = frame();
+            if codec == VideoCodec::Av1 {
+                pic.data = vec![0x0a, 1, 1, 0x32, 1, 0];
+            }
+            if codec == VideoCodec::Hevc {
+                pic.data = [32, 33, 34, 19]
+                    .into_iter()
+                    .flat_map(|kind| [0, 0, 1, kind << 1, 1, 128])
+                    .collect();
+            }
+            bridge.publish(7, pic).unwrap();
+            let n = bridge.exchange(READ, t, &mut buf).unwrap();
+            assert!(decode_reply(&buf[..n], 7, 0, codec).unwrap().is_some());
+            bridge.exchange(STOP, t, &mut buf).unwrap();
+        }
+        for flags in [6, 7, 8, u32::MAX] {
+            assert!(Ticket::from_request([START, 7, 120, 45_000_000, flags]).is_none());
         }
     }
 
@@ -218,7 +305,7 @@ mod tests {
                 &mut buf,
             )
             .unwrap();
-        let p = decode_reply(&buf[..n], 7, 0).unwrap().unwrap();
+        let p = decode_reply(&buf[..n], 7, 0, T.codec).unwrap().unwrap();
         assert_eq!((p.sampled, p.encode_us, p.data), (42, 2300, frame().data));
         let next = bridge.ticket(7, true, false).unwrap();
         assert!(next.refresh && next.bitrate == 8_000_000);
@@ -238,7 +325,7 @@ mod tests {
         bridge.publish(old.generation, frame()).unwrap();
         assert!(bridge.exchange(READ, T, &mut buf).is_err());
         let n = bridge.exchange(READ, new, &mut buf).unwrap();
-        assert!(decode_reply(&buf[..n], 8, 0).unwrap().is_none());
+        assert!(decode_reply(&buf[..n], 8, 0, T.codec).unwrap().is_none());
         assert!(
             bridge
                 .ticket(bridge.current().unwrap().generation, true, false)
@@ -250,14 +337,14 @@ mod tests {
     #[test]
     fn only_complete_bounded_pictures_in_sequence() {
         let mut buf = vec![0; LIMIT];
-        let n = encode_reply(&mut buf, 7, Some(&frame())).unwrap();
+        let n = encode_reply(&mut buf, 7, T.codec, Some(&frame())).unwrap();
         for i in 0..n {
-            assert!(decode_reply(&buf[..i], 7, 0).is_err());
+            assert!(decode_reply(&buf[..i], 7, 0, T.codec).is_err());
         }
-        assert!(decode_reply(&buf[..n], 8, 0).is_err());
-        assert!(decode_reply(&buf[..n], 7, 1).is_err());
+        assert!(decode_reply(&buf[..n], 8, 0, T.codec).is_err());
+        assert!(decode_reply(&buf[..n], 7, 1, T.codec).is_err());
         buf[HEADER + 11] = 1;
-        assert!(decode_reply(&buf[..n], 7, 0).is_err());
+        assert!(decode_reply(&buf[..n], 7, 0, T.codec).is_err());
         assert!(Ticket { fps: 60, ..T }.validate().is_err());
         assert!(Ticket { bitrate: 1, ..T }.validate().is_err());
         assert!(Ticket { fps: 0, ..T }.validate().is_err());

@@ -34,6 +34,15 @@ mod modeset;
 
 const INTERFACE: GUID = GUID::from_u128(0x7478a052_35f7_4d35_85f4_7d4c7b706351);
 const MODES: u32 = 0x00226010;
+const CODECS: u32 = 0x00226014;
+
+pub(super) fn supports_direct_codecs() -> bool {
+    let Ok(file) = open() else { return false };
+    let mut buf = [0; SIZE];
+    request_bytes(&file, CODECS, &mut buf)
+        .and_then(Reply::for_wake)
+        .is_ok()
+}
 const QUERY: u32 = 0x00226000;
 #[cfg(feature = "bench")]
 const ARM: u32 = 0x0022e004;
@@ -155,7 +164,7 @@ impl Device {
             ticket.generation,
             ticket.fps,
             ticket.bitrate,
-            u32::from(ticket.refresh),
+            ticket.flags(),
         ];
         // Negotiate only on START. Never replay a failed read or change
         // the ABI after a successful start or a malformed response.

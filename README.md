@@ -19,7 +19,7 @@
 
 **让每帧少排一次队。**
 主机和浏览器播放器用 Rust 2024 编写，驱动保留 Windows 所需的 C++ 接口。
-主机通过显卡驱动的 `nvEncodeAPI64.dll` 硬件编码，使用单帧 VBV，禁用 B 帧。屏幕采集支持 H.264、AV1 和 HEVC，直出保留 H.264。
+主机通过显卡驱动的 `nvEncodeAPI64.dll` 硬件编码，使用单帧 VBV，禁用 B 帧。屏幕采集和直出都能选择 H.264、AV1 和 HEVC。AV1 和 HEVC 直出需要 VDD 0.3.0.3 或更新版，以及支持相应格式的显卡和浏览器。
 `str0m` 将视频通过 WebRTC 直送浏览器，Rust/Wasm 播放器随页面加载。
 日常播放无需安装 FFmpeg 或 CUDA SDK。
 
@@ -77,8 +77,8 @@ cargo install wasm-bindgen-cli --version 0.2.121 --locked
 
 | 范围 | 状态 |
 | --- | --- |
-| 真机实测 | Windows 11 x64、RTX 4060 Ti、Sunrise VDD 0.3.0.1 已验证桌面串流 |
-| 当前源码 | 主机与 VDD 0.3.0.2 以 Windows 10 2004 x64（19041）为最低目标，已通过构建和离线检查，尚待 Win10 真机验证 |
+| 真机实测 | Windows 11 x64、RTX 4060 Ti、Sunrise VDD 0.3.0.1 和 0.3.0.3 已验证桌面串流。0.3.0.3 的 AV1 直出已在 Edge 验证，HEVC 直出已用独立 WebRTC 接收端解码验证 |
+| 当前源码 | 主机与 VDD 0.3.0.3 以 Windows 10 2004 x64（19041）为最低目标，已通过构建和离线检查，尚待 Win10 真机验证 |
 | 公开预览包 | v0.1.0-preview.1 附带旧版 VDD 0.3.0.1，安装工具要求 Windows 11 22H2 起 |
 | 客户端 | 支持 H.264 WebRTC 的 Chrome 或 Edge，实际帧率取决于主机、网络、客户端解码与屏幕刷新率 |
 

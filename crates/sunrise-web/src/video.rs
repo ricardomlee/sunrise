@@ -84,7 +84,7 @@ impl Quality {
         Some(Self::Native { mode, direct, fps })
     }
 
-    pub(crate) fn detail_size(self) -> Option<(u32, u32)> {
+    fn detail_size(self) -> Option<(u32, u32)> {
         match self {
             Self::Native {
                 mode,
@@ -191,9 +191,17 @@ impl Stream {
             .settings()
             .filter(|_| quality.game() && !source.is_file())
             .map_or(0, |(_, bps)| bps);
-        let network = desktop
-            .filter(|_| max > 0)
-            .map(|settings| crate::network::Network::new(max, settings, codec));
+        let network = desktop.filter(|_| max > 0).map(|settings| {
+            let net = crate::network::Network::new(max, settings, codec);
+            match quality {
+                Quality::Native {
+                    mode,
+                    direct: true,
+                    fps,
+                } => net.with_mode_budget(mode.budget(false, fps) * 1_000_000),
+                _ => net,
+            }
+        });
         Self {
             codec,
             follow_display: false,
@@ -531,7 +539,15 @@ fn produce_vdd(
         let size = negotiated.map_or(size, |out| out.mode().size);
         (size, None)
     } else {
-        match crate::vdd::produce(&stream.stats, tx, kind, fps, bitrate, negotiated)? {
+        match crate::vdd::produce(
+            &stream.stats,
+            tx,
+            kind,
+            fps,
+            bitrate,
+            negotiated,
+            stream.codec,
+        )? {
             crate::vdd::CaptureEnd::Closed => return Ok(()),
             crate::vdd::CaptureEnd::EmptyDesktop(output) => (output.mode().size, Some(output)),
         }
