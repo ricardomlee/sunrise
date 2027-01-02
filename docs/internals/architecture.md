@@ -1,0 +1,285 @@
+# Browser streaming architecture
+
+[Home](../../README.en.md) · [Player](../player.en.md) · [Measurements](benchmarks.md) · [Releases](releasing.md)
+
+## Process boundaries
+
+A browser connects to one interactive Windows console.
+The Windows logon, the display lifetime and the browser login are independent.
+A virtual monitor can be present while the interactive session is disconnected.
+The host must check both before opening capture.
+
+```text
+Browser
+  │ HTTPS          WebSocket            WebRTC
+  │ page / offer   control / audio      H.264 / probes
+  └────────────────────┬───────────────────────────┘
+                  sunrise-web                standard user
+                       │
+         ┌─────────────┴────────────────┐
+  desktop worker                 optional input worker
+  VDD lease / WGC                local grant and input checks
+         │
+  Windows driver host
+  IddCx → D3D11 → NVENC
+```
+
+The launcher starts local workers in the same Windows session.
+The capture worker can open the driver device.
+The optional input worker can target eligible elevated windows.
+Neither worker needs a public socket.
+Local UAC confirmation remains part of startup.
+The host does not install a Windows service or change display drivers at startup.
+
+## Workspace
+
+| Component | Boundary |
+| --- | --- |
+| [sunrise-types](../../crates/sunrise-types/src/lib.rs) | Display table, Annex B and frame timing types |
+| [sunrise-media-engine](../../crates/sunrise-media-engine/src/lib.rs) | GPU, NVENC, loopback sound, VDD client and driver ABI |
+| [sunrise-web](../../crates/sunrise-web/src/lib.rs) | Process dispatch, identity, signaling, WebRTC and input |
+| [sunrise-viewer](../../crates/sunrise-viewer/src/lib.rs) | Browser session, media, rendering, controls and measurement |
+| [sunrise-bench](../../crates/sunrise-bench/src/main.rs) | Explicit local workloads, synthetic inputs and trace options |
+| [SunriseVdd](../../drivers/sunrise-vdd/Driver.cpp) | C++ UMDF and IddCx callbacks linked with the Rust static library |
+
+The default workspace members are types, media engine, viewer and web.
+The host and viewer share the mode table through ordinary Cargo dependencies.
+The media engine supplies desktop texture capture and system audio to both hosts.
+The Web host never imports a daemon source file.
+The optional [GameStream experiment](gamestream-experiment.md) has separate protocols and dependencies.
+
+The browser crate is built separately for `wasm32-unknown-unknown`.
+Run Cargo from the root to load the Web API configuration.
+The build script runs the matching wasm-bindgen CLI and sets `SUNRISE_VIEWER_DIR`.
+The host embeds the generated JS and Wasm at compile time.
+A source-only check can succeed without an embedded player.
+A server with empty assets refuses to start.
+
+## Runtime selection
+
+[cli.rs](../../crates/sunrise-web/src/cli.rs) validates arguments before starting a runtime.
+Only a serving command starts Tokio.
+The operation determines which component owns each resource.
+
+| Invocation | Effect |
+| --- | --- |
+| No options | Local capture, loopback signaling, no input or sound grants |
+| `--tailscale` | Foreground Tailscale Serve with a validated private origin |
+| `--ipv6-desktop ADDRESS` | Dedicated VDD and a specific global IPv6 address |
+| `--allow-input` | Permit the viewer to request control |
+| `--audio` | Permit the viewer to request system audio |
+| `--gamepad` | Prepare an Xbox target for an input-enabled IPv6 desktop |
+| `--admin-input` | Permit local broker grants on an input-enabled IPv6 desktop |
+| `--desktop-worker PID` | Serve the named local host's display requests |
+| `--desktop-input-worker PID` | Run the local input worker, optionally with `--password-file PATH` |
+| `--set-admin-password PATH` | Set the local verifier through the host dialog |
+| `--wake-vdd` | Request display-on for the sole validated output |
+| `--version`, `--help` | Print information, then exit |
+
+The package launcher enables ordinary input unless `-ViewOnly` is selected.
+This differs from invoking the executable without options.
+The development build also exposes a local `--native-vdd` source.
+Developer switches stay out of the packaged command allowlist.
+The separate lab binary only starts loopback workloads.
+
+## Listeners and identity
+
+| Route | Signaling | Media |
+| --- | --- | --- |
+| Local | HTTP 127.0.0.1 port 18091 | Loopback UDP, preferred 48124 |
+| Optional tailnet | HTTPS on a validated .ts.net name at 8444 | Tailnet IPv4 |
+| Direct desktop | HTTPS on the selected IPv6 address, TCP 48443 | UDP 48443 on the same address |
+
+Local media can fall back to an OS-selected UDP port on the same interface.
+The direct host requires its advertised port.
+The public peer is pinned to the signaling address.
+A signaling success alone cannot establish UDP reachability.
+Print a private link only on the operator console.
+Keep URL fragments, tokens, SDP and credentials out of logs.
+
+### HTTPS domain and passkeys
+
+The packaged desktop uses `SUNRISE_DOMAIN` and an operator-supplied TLS identity.
+An AAAA record must resolve directly to the host.
+The certificate chain and key share the per-domain `tls.pem` bundle.
+See [host setup](../player.en.md#host-setup) for provisioning.
+DNS validation is independent of the media path.
+The local controls for passkeys are available without opening a listener.
+
+| Command | Responsibility |
+| --- | --- |
+| `--pair-device DOMAIN` | Create a one-time invitation valid for ten minutes |
+| `--cancel-pairing DOMAIN` | Invalidate the outstanding invitation |
+| `--trusted-devices DOMAIN` | Inspect registered credentials locally |
+| `--revoke-device DOMAIN ID` | Revoke a credential and invalidate its sessions |
+
+A credential and a live login have different lifetimes.
+A same-tab reload can reuse a live login within its validity window.
+The host rechecks revocation while a stream is active.
+Dropping a revoked session stops media and companion work.
+Administrator input has a separate grant and lifetime.
+
+## HTTP and session ownership
+
+[app.rs](../../crates/sunrise-web/src/app.rs) builds the router.
+It owns the active session and the single-viewer semaphore.
+The page, scripts and Wasm come from the same build.
+Response headers restrict framing, caching, referrers, camera and microphone access.
+
+| Endpoint | Responsibility |
+| --- | --- |
+| GET `/` | Browser application with route-specific capabilities |
+| POST `/auth` | Passkey ceremony and authorized device operations |
+| POST `/offer` | Validate SDP, negotiate source and reserve the session |
+| GET `/companion` | Bind control, audio and statistics to the session |
+| POST `/stop` | Stop the caller's current display lease |
+| POST `/media-idle` | Check whether media is idle |
+
+Authenticate before reserving the display.
+A stop request must match the active session and its owner.
+A stale tab cannot end a replacement stream.
+Use one companion per session.
+Release input if its channel goes away, even while video is still flowing.
+A live media lease can outlast the control socket.
+
+## Display negotiation
+
+The source of truth is [modes.rs](../../crates/sunrise-types/src/modes.rs).
+The viewer, setup and worker cannot derive independent mode indices.
+Six rates per resolution produce 96 display modes.
+The rates are 60, 75, 90, 120, 144 and 165 Hz.
+IddCx receives both monitor and target lists.
+Keep their combined size within the 200-entry limit.
+Retain the compile-time check whenever the table changes.
+
+Automatic selection considers physical pixel dimensions and observed frame cadence.
+Browser zoom, power saving and background throttling can affect estimates.
+Manual mode must still match an advertised tuple.
+A stream at 60 fps can sample a display running at 120 Hz.
+A 144 Hz display feeding 120 fps has no integer sampling ratio.
+The worker can use WGC for that combination.
+
+| Offer header | Meaning |
+| --- | --- |
+| `x-sunrise-quality` | Profile and stream rate |
+| `x-sunrise-resolution` | Requested native size |
+| `x-sunrise-hz` | Requested native refresh rate |
+
+A desktop offer must include a complete valid display tuple.
+The direct profiles are `game60` and `game120`.
+The WGC profiles are `detail60` and `detail120`.
+Reject contradictory or duplicated headers before taking the lease.
+Return the actual display mode to the viewer.
+Store preferences after successful playback.
+
+## Display ownership
+
+The public desktop requires one active output belonging to Sunrise.
+The worker checks its identity, origin and session.
+The current desktop can be retained if a requested change fails safely.
+Never silently capture another output.
+A physical monitor appearing mid-stream invalidates the original assumptions.
+
+The split worker pins the peer process and validates its executable.
+Commands select a mode, pin a display, open a source, read or close it.
+Read requests have bounded payloads and deadlines.
+The IPC header carries frame size, timestamps and stage timings.
+Both peers must agree on the header layout before interpreting a frame.
+
+An ordinary disconnect starts a short grace period.
+Reconnect within about ten seconds to keep the selected mode.
+After that the worker attempts to restore the previous mode.
+Recheck session, identity and layout first.
+Skip restoration if another owner changed the environment.
+
+## Capture and encoding
+
+### Driver path
+
+The C++ callbacks register the adapter and advertise the Rust mode table.
+The swap-chain worker drains the compositor even when no viewer is attached.
+The driver owns the acquired surface only until the IddCx release boundary.
+The live producer copies to a private D3D11 texture on the selected adapter.
+Protected content and invalid targets fail closed.
+A versioned device interface returns bounded results.
+No caller-provided texture pointer crosses the device interface.
+
+### Windows capture path
+
+WGC uses the pinned monitor for the dedicated desktop.
+A lost direct feed can reopen through WGC on that monitor.
+Verify the target again before allowing input.
+Local monitor capture has its own selection and DXGI fallback policy.
+A disconnected session cannot be made usable by changing capture APIs.
+
+### NVENC
+
+The browser path uses D3D11 BGRA input and NVIDIA's encode API.
+The Web SDR configuration uses H.264 with no B-frames.
+Web SDR uses P3 at 60 fps and P2 at 120 fps.
+The direct driver producer uses the game preset P2 at both rates.
+VBV capacity is the bitrate divided by the target frame rate.
+Reuse the session, surface registration and event across frames.
+An explicit refresh requests an IDR with parameter sets.
+A bitrate adjustment alone should preserve the prediction reference.
+Replace stale raw work before encoding.
+Do not selectively discard encoded predictive pictures.
+
+## WebRTC and rate control
+
+[stream.rs](../../crates/sunrise-web/src/stream.rs) drives the str0m event loop.
+The viewer offers one receive-only video transceiver.
+A paired probe may add the supported marker channel.
+The media thread drains pending output before accepting more input.
+It services due deadlines immediately after a write.
+Socket backpressure yields instead of spinning.
+Use the same 90 kHz RTP timestamp for delivery and frame diagnostics.
+
+The adaptive desktop consumes recent transport and browser feedback.
+The three preferences change how much headroom the sender keeps.
+An explicit user cap further bounds the encoder target.
+Neither action changes the selected display tuple.
+Video payload, packet overhead, retransmissions and audio have different costs.
+Measure receive rate separately from the encoder target.
+
+## Input and sound
+
+[ControlState](../../crates/sunrise-viewer/src/control_state.rs) owns each input transition.
+
+| State | Allowed action |
+| --- | --- |
+| Idle | Request ordinary or administrator control |
+| Requesting | Wait for the matching grant or cancel |
+| Active | Send absolute pointer, keyboard and controller events |
+| Locked | Send relative motion while pointer lock lasts |
+| Paused | Hold intent without forwarding input |
+| Resuming | Wait for acknowledgement and remember any new pause |
+
+Focus loss takes precedence over closing settings.
+A delayed resume can arrive after a second blur.
+The viewer sends pause again without briefly reactivating devices.
+The click that resumes control is consumed locally.
+A full release discards the grant and pending input.
+A browser keyboard lock is independent of pointer lock.
+
+Local input checks the current foreground and desktop.
+A privileged menu may still capture the mouse.
+If the worker cannot dismiss it, use Esc locally.
+The input process never accepts UAC secure desktop input.
+The optional Xbox target uses an existing ViGEmBus installation.
+The audio source is the Windows default playback endpoint.
+WASAPI loopback supplies PCM over the companion channel.
+
+## Recovery and measurements
+
+The player distinguishes lost signaling, a failed peer and silent video.
+After playback starts, automatic recovery allows at most two retries.
+An explicit stop cancels pending recovery.
+Recovered video must not silently restore a released input grant.
+A same-tab pause may be resumed only within its original window.
+
+Compare the probe, control channel and ICE round trips separately.
+A frame probe includes waiting for a new picture.
+Match host and browser observations using the frame's RTP timestamp.
+Browser presentation callbacks are a software observation.
+The [benchmark guide](benchmarks.md) describes repeatable comparisons.

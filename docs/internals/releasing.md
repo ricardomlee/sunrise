@@ -1,6 +1,6 @@
 # Windows builds and preview releases
 
-The [Windows preview workflow](../.github/workflows/desktop-preview.yml) runs Rust tests with desktop features and builds the Windows x64 package on separate Windows runners. It never installs the driver or submits a signing request. Signing is pending review. See the [code signing policy](code-signing.md).
+The [Windows preview workflow](../../.github/workflows/desktop-preview.yml) runs Rust tests with desktop features and builds the Windows x64 package on separate Windows runners. It never installs the driver or submits a signing request. Signing is pending review. See the [code signing policy](../code-signing.md).
 
 ## Get a build or publish a preview
 
@@ -30,6 +30,6 @@ The package script retrieves a checksum-pinned WDK archive when missing, builds 
 
 The [first preview](https://github.com/ricardomlee/sunrise/releases/tag/v0.1.0-preview.1) was built locally and verified by GitHub Actions before publication. If enrollment is approved, use a GitHub-hosted runner and the [SignPath trusted GitHub integration](https://docs.signpath.io/trusted-build-systems/github) for signing. Review the source revision and approve every request individually. Do not upload a ZIP built on a personal computer as a trusted CI build.
 
-The workflow separates the public preview from the five signing inputs. The [draft artifact configuration](../signing/desktop.xml) scopes the certificate to the two Windows executables and driver catalog. The INF and DLL remain byte-for-byte identical to the files cataloged by Inf2Cat. The DLL is covered by that catalog. If embedded DLL signing is required, sign it first and rebuild the catalog before submitting it separately. Confirm catalog support with the Foundation before enabling signing.
+The workflow separates the public preview from the five signing inputs. The [draft artifact configuration](../../signing/desktop.xml) scopes the certificate to the two Windows executables and driver catalog. The INF and DLL remain byte-for-byte identical to the files cataloged by Inf2Cat. The DLL is covered by that catalog. If embedded DLL signing is required, sign it first and rebuild the catalog before submitting it separately. Confirm catalog support with the Foundation before enabling signing.
 
 Before distributing a signed package, verify the publisher, timestamps and product metadata of the returned files. Verify both catalog members with the Windows SDK. Check that all unchanged package files match the same build. Regenerate both checksum manifests after signing, remove the preview marker only from a verified signed build and test installation and rollback on a clean Windows machine. The current `-VddPackage` path verifies the supplied driver but builds new unsigned host executables. Never label its output as a fully signed release.

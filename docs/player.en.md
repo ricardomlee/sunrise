@@ -1,21 +1,21 @@
 # Sunrise player guide
 
-[Home](../README.en.md) · [简体中文](player.md) · [Host reference](web.md) · [Performance](web.md#finding-the-source-of-lag)
+[Home](../README.en.md) · [简体中文](player.md) · [Host reference](internals/architecture.md) · [Performance](#troubleshooting)
 
-## Start the packaged host
+## Host setup
 
 The host and setup tools require the [Microsoft Visual C++ v14 x64 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
 
-The [public preview](https://github.com/ricardomlee/sunrise/releases/tag/v0.1.0-preview.1) includes an unsigned Sunrise VDD 0.3.0.1. Setup blocks its installation. If you have no compatible display driver, [try the local build](../README.en.md#try-it-without-a-virtual-display).
+The [public preview](https://github.com/ricardomlee/sunrise/releases/tag/v0.1.0-preview.1) includes an unsigned Sunrise VDD 0.3.0.1. Setup blocks its installation. If you have no compatible display driver, [try the local build](../README.en.md).
 
-For the original preview ZIP, use Windows 11 22H2 or later on x64 (build 22621+), H.264 NVENC and PowerShell 7.4+ x64. New builds with VDD 0.3.0.2 target Windows 10 2004 x64. See [what has been tested](../README.en.md#windows-host-compatibility). Check the ZIP’s SHA-256 against the release page before extracting it. Run the following read-only checks from the extracted folder in an ordinary PowerShell window.
+For the original preview ZIP, use Windows 11 22H2 or later on x64 (build 22621+), H.264 NVENC and PowerShell 7.4+ x64. New builds with VDD 0.3.0.2 target Windows 10 2004 x64. See [what has been tested](../README.en.md#status-and-compatibility). Check the ZIP’s SHA-256 against the release page before extracting it. Run the following read-only checks from the extracted folder in an ordinary PowerShell window.
 
 ```powershell
 .\Start-Sunrise.ps1 -CheckOnly
 .\Install-SunriseVdd.ps1
 ```
 
-Continue only with an existing compatible driver. Keep it installed. Use your own hostname, an AAAA record pointing to the PC’s public IPv6 address and a [valid TLS bundle](web.md#https-domain-and-passkeys). The host and client need direct IPv6 connectivity over TCP and UDP 48443.
+Continue only with an existing compatible driver. Keep it installed. Use your own hostname, an AAAA record pointing to the PC’s public IPv6 address and a [valid TLS bundle](#certificate-and-pairing). The host and client need direct IPv6 connectivity over TCP and UDP 48443.
 
 **Direct IPv6 desktop mode shares the entire unlocked Windows session.** It requires the Sunrise display to be the only active output. Run the Web host as a regular user. A separate capture worker accesses the driver.
 
@@ -27,11 +27,29 @@ $ip = Read-Host 'Public IPv6 address of the host'
 
 Confirm the local capture worker’s UAC prompt on the host. In a second ordinary PowerShell window in the extracted folder, run `.\scripts\pair-device.ps1 -Domain desk.example.com` with your own hostname. Open `https://desk.example.com:48443/` using that hostname on the client. Press Ctrl+C in the first window to stop the host.
 
+## Certificate and pairing
+
+Use a DNS-only AAAA record. Store the matching PEM certificate chain and unencrypted private key in
+`%LOCALAPPDATA%\Sunrise\<domain>\tls.pem`. Restrict access to your Windows user.
+For optional Cloudflare DNS validation and scheduled renewal, run these commands one at a time before starting the host.
+Use a zone-specific DNS edit token in the local dialog. The final command registers a task for your user.
+
+```powershell
+$domain = 'desk.example.com'
+$certs = Join-Path $env:LOCALAPPDATA 'Sunrise\Certificates'
+New-Item -ItemType Directory -Force -Path $certs | Out-Null
+Save-PSResource Posh-ACME -Version 4.37.1 -Path $certs -Repository PSGallery
+.\scripts\configure-certificate.ps1 -Domain $domain
+.\scripts\renew-certificate.ps1 -Domain $domain -Staging
+.\scripts\renew-certificate.ps1 -Domain $domain
+.\scripts\schedule-certificate.ps1 -Domain $domain
+```
+
 ## Connect from the browser
 
-Connect directly in the browser for everyday use. If you also use Remote Desktop, [return your session to the Sunrise display](web.md#returning-from-rdp) before closing RDP. A disconnected Windows session can leave the virtual display online without a desktop to capture.
+Connect directly in the browser for everyday use. If you also use Remote Desktop, [return your session to the Sunrise display](../scripts/return-to-vdd.ps1) before closing RDP. A disconnected Windows session can leave the virtual display online without a desktop to capture.
 
-For regular use, configure [a DNS name, automatic renewal and passkeys](web.md#https-domain-and-passkeys). Create a one-time invitation locally. Select **配对新设备** within ten minutes and confirm with your device. Passkeys survive host restarts. Use **设置 → 管理 → 可信设备** to revoke a credential and disconnect its sessions. Administrator input requires a separate grant.
+For regular use, configure [a DNS name, automatic renewal and passkeys](#certificate-and-pairing). Create a one-time invitation locally. Select **配对新设备** within ten minutes and confirm with your device. Passkeys survive host restarts. Use **设置 → 管理 → 可信设备** to revoke a credential and disconnect its sessions. Administrator input requires a separate grant.
 
 Reloading the same tab during a 12-hour login restores an active stream. If you disconnected first, only the login resumes. Click the picture within the original 60-second pause to resume keyboard and mouse control, including administrator input authorized with the local password. A new tab or a host restart requires another passkey sign-in.
 
@@ -49,7 +67,7 @@ Windows Graphics Capture reads the verified Sunrise display at native resolution
 
 Video uses **WebRTC over UDP**. If the page loads but no picture appears, check UDP connectivity to the media port. Native video and Canvas use the same WebRTC track. A separate WebSocket carries input, audio and performance data.
 
-With automatic recovery enabled, the player can reconnect up to twice at the same quality after a picture has appeared. Enable control again after recovery. [Playback and recovery](web.md#recovering-during-playback)
+With automatic recovery enabled, the player can reconnect up to twice at the same quality after a picture has appeared. Enable control again after recovery.
 
 ## Playing from another device
 
@@ -65,6 +83,17 @@ With ordinary control, an elevated window such as Task Manager returns Sunrise t
 
 **Notification menus** can capture the mouse even with administrator input enabled. If this happens, press Esc on the host keyboard and resume control.
 
-To operate elevated windows, start the optional [local administrator input worker](web.md#optional-administrator-input). Passkey desktops can use a separate Sunrise password set on the PC. Without a password file, the worker prints a 32-character code for its lifetime. In **设置 → 管理**, enter the password or code and press Enter or select **启用**. A failed request shows a reason below the field.
+## Administrator input
+
+Run `.\scripts\set-admin-password.ps1` on the host and add `-AdminInput` when launching the package. Confirm local UAC prompts at the PC.
+
+To operate elevated windows, start the optional [local administrator input worker](#administrator-input). Passkey desktops can use a separate Sunrise password set on the PC. Without a password file, the worker prints a 32-character code for its lifetime. In **设置 → 管理**, enter the password or code and press Enter or select **启用**. A failed request shows a reason below the field.
 
 On a personal device, check **记住本浏览器的管理员授权** when entering the Sunrise password. Sign in with the same passkey in the same browser profile next time and click **启用管理员控制**. Select **取消授权** to forget this browser. Resetting the password invalidates all approvals. Both control modes resume after a fullscreen change or closing settings if the page keeps focus. Click the picture within 60 seconds to resume a pause. After a longer pause, explicit release or disconnect, select **启用控制** again. Handle UAC prompts locally.
+
+## Troubleshooting
+
+- Verify the received size and fps in **信息**. Try 60 fps first on a 60 Hz screen.
+- If sharpness drops with the target bitrate and packet loss rises, try the stability profile or a lower cap.
+- If decode or rendering time rises while capture stays steady, bring the tab to the foreground and reduce the resolution.
+- After two failed recovery attempts, check that the Windows console is unlocked before reconnecting.

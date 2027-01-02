@@ -1,49 +1,32 @@
-# sunrise agent guide
+# Sunrise agent guide
 
-Sunrise is a Windows-first Rust 2024 game streaming host with a Rust/WebAssembly browser player. The main product uses Sunrise VDD, NVENC and WebRTC. The Moonlight/GameStream daemon is a separate compatibility experiment.
+Read the [runbook](docs/agent-runbook.md), [README](README.md) and the module being changed first.
 
-Before changing code, read:
+## Product boundaries
 
-1. `docs/agent-runbook.md`
-2. `README.md`
-3. The module you are about to edit
+- Use Rust 2024 and the workspace dependency graph. Keep Windows driver callbacks in the existing C++ adapter.
+- Keep the implementation clean-room. Never copy Sunshine GPL code.
+- Default members are `sunrise-types`, `sunrise-media-engine`, `sunrise-viewer` and `sunrise-web`.
+- Shared types live in `sunrise-types`. Both hosts use the media engine for Windows capture and sound.
+- The Web host embeds the Wasm player. Its CLI, routing and runtime live in `cli.rs`, `app.rs` and `lib.rs`.
+- `sunrise-bench` is an unpublished loopback harness. Keep synthetic sources and trace injection behind the opt-in `bench` feature.
+- The [GameStream daemon](docs/internals/gamestream-experiment.md), config and protocol crates are separate compatibility work.
 
-Core rules:
+## Verification
 
-- Keep the implementation clean-room. Do not copy Sunshine GPL code.
-- Prefer small protocol, capture, encoder, packetizer, and input modules with focused tests.
-- Keep generated artifacts under `target/`; do not commit smoke logs, dumps, H.264 files, BMPs, or local configs.
-- Use Rust 2024 and the existing workspace/crate layout.
-- Prefer PowerShell commands on Windows native unless the task explicitly targets WSL.
-- Use the existing smoke and inspect commands before asking a human to manually test Moonlight.
-
-Fast confidence path:
+Run from the repository root using native PowerShell on Windows.
 
 ```powershell
-cargo test --workspace
+cargo test --workspace --locked
+cargo check --locked -p sunrise-viewer --target wasm32-unknown-unknown
+cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-The browser host build and playback checks are in [the Web guide](docs/web.md#repeatable-tests).
+Build the [test harness](docs/internals/benchmarks.md) with `.\scripts\build-web.ps1 -Benchmark`.
+Use `.\scripts\build-web.ps1 -DesktopRelease` to check the host without lab features.
+Build the Windows package only from the product targets.
+See the [architecture](docs/internals/architecture.md) and [release checks](docs/internals/releasing.md).
 
-## Optional GameStream compatibility daemon
-
-Build and test the compatibility daemon separately when changing it.
-
-```powershell
-cargo test --locked -p sunrise-daemon
-cargo build --locked -p sunrise-daemon
-```
-
-The [GameStream guide](docs/gamestream.md) covers QSV and NVENC capture,
-[Moonlight pairing](docs/gamestream.md#test-with-moonlight) and
-[offline diagnostics](docs/gamestream.md#stream-diagnostics).
-
-Common boundaries:
-
-- Discovery/pairing/app list: HTTP/HTTPS, config, identity, pairing, protocol XML.
-- Launch/RTSP: HTTPS `/launch`, RTSP request parsing, stream setup.
-- Video: capture source, encoder, H.264 Annex B framing, RTP packetizer.
-- Audio: WASAPI/Opus packet source, encrypted audio RTP.
-- Control/input: ENet, AES-GCM control decrypt, input parser, Windows `SendInput`.
-
-If a stream fails, do not guess from "black screen" alone. Use the inspect tools to identify the failing boundary.
+Keep local profiles, credentials, logs, captures and generated artifacts out of version control.
+Write temporary test files under `target/`.
+Respect the operator's authorization for driver, session, security and deployment changes.
