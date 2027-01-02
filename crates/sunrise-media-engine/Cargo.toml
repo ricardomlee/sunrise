@@ -10,11 +10,15 @@ rust-version.workspace = true
 [features]
 # Retain allocation diagnostics when built as a standalone WDK library.
 driver-allocator = []
+desktop-capture = ["dep:windows-capture"]
+speakers = ["windows/Win32_Media_Audio","windows/Win32_Media_KernelStreaming","windows/Win32_Media_Multimedia","windows/Win32_System_Com","windows/Win32_System_Com_StructuredStorage","windows/Win32_System_Memory","windows/Win32_System_Variant"]
 
 [dependencies]
+sunrise-types = { path = "../sunrise-types" }
 anyhow = "1"
 serde_json = "1"
 
+windows-capture = {version="2.0", optional=true}
 [target.'cfg(windows)'.dependencies]
 # Use the raw D3D11 ABI only. Skip SDK import-library linkage and resolve
 # the API from the system driver at runtime. No CUDA toolkit is needed.

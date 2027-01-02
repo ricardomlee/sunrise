@@ -3,7 +3,6 @@ use std::{path::PathBuf, time::Duration};
 use anyhow::Result;
 
 #[cfg(any(test, all(target_os = "windows", feature = "capture-windows")))]
-#[path = "latest_frame.rs"]
 mod latest_frame;
 
 #[cfg(all(target_os = "windows", feature = "capture-windows"))]
@@ -11,9 +10,6 @@ mod latest_frame;
 pub(crate) use windows_capture_impl::WindowsCaptureSource;
 #[cfg(all(target_os = "windows", feature = "native-nvenc"))]
 pub(crate) use windows_capture_impl::capture_one_wgc_frame;
-#[cfg(all(target_os = "windows", feature = "native-nvenc"))]
-#[allow(unused_imports)]
-pub(crate) use windows_capture_impl::{capture_cursor_from_env, wgc_border};
 
 #[derive(Debug, Clone)]
 pub(crate) struct CaptureSourceOptions {

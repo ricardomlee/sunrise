@@ -20,8 +20,7 @@ mod controls;
 mod display;
 mod gamepad;
 mod keyboard;
-#[path = "../../sunrise-media-engine/src/modes.rs"]
-pub mod modes;
+pub use sunrise_types::modes;
 mod pad_state;
 mod performance;
 mod render;

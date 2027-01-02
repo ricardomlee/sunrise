@@ -31,8 +31,6 @@ pub enum Source {
     Benchmark {
         window: bool,
     },
-    #[cfg(all(windows, feature = "capture-windows"))]
-    FfmpegNvenc,
 }
 
 /// An allowlist keeps arbitrary encoder arguments out of the HTTP interface.
@@ -331,16 +329,6 @@ impl Source {
             }
             #[cfg(all(windows, feature = "native-nvenc"))]
             "native-nvenc" => Ok(Self::Desktop),
-            #[cfg(all(windows, feature = "capture-windows"))]
-            "ffmpeg-nvenc" => {
-                let path =
-                    env::var("SUNRISE_FFMPEG").context("specify the full path to ffmpeg.exe")?;
-                ensure!(
-                    Path::new(&path).is_absolute() && Path::new(&path).is_file(),
-                    "invalid SUNRISE_FFMPEG"
-                );
-                Ok(Self::FfmpegNvenc)
-            }
             _ => anyhow::bail!(
                 "unsupported video source {name}. Build on Windows with native-nvenc or set SUNRISE_VIDEO_SOURCE=file"
             ),
@@ -364,49 +352,25 @@ impl Source {
             Self::Vdd(crate::vdd::Kind::Pattern | crate::vdd::Kind::Split) => "bench-iddcx",
             #[cfg(all(windows, feature = "native-nvenc"))]
             Self::Vdd(crate::vdd::Kind::Game) => "bench-iddcx-game",
-            #[cfg(all(windows, feature = "capture-windows"))]
-            Self::FfmpegNvenc => desktop_label(),
         }
     }
 
     fn open(self, _quality: Quality) -> Result<Box<dyn VideoSource>> {
-        #[cfg(all(windows, feature = "capture-windows"))]
-        let profile = _quality
-            .settings()
-            .map(|(fps, bitrate)| crate::encoder::WebQuality {
-                fps,
-                bitrate,
-                game: _quality.game(),
-            });
         #[cfg(all(windows, feature = "native-nvenc"))]
-        if let Some(q) = profile.filter(|q| q.game) {
-            match self {
-                Self::FfmpegNvenc => return crate::game::open(q, None),
-                Self::Desktop if session::rdp() => return crate::game::open(q, None),
-                Self::Desktop => return crate::game::desktop(q),
-                Self::Benchmark { window } => return crate::game::benchmark(q, window),
-                Self::Vdd(_) => anyhow::bail!("VDD owns its encoder"),
-                Self::File | Self::BenchReplay => {}
-            }
-        }
+        let q = {
+            let (fps, bitrate) = _quality.settings().unwrap_or((30, 12_000_000));
+            crate::game::WebQuality { fps, bitrate }
+        };
         match self {
-            Self::File | Self::BenchReplay => {
-                let source = media::AnnexBVideoSource::from_env();
-                ensure!(
-                    source.description().starts_with("Annex B"),
-                    "test file is no longer readable"
-                );
-                Ok(Box::new(source))
-            }
+            Self::File | Self::BenchReplay => Ok(Box::new(media::Replay::open()?)),
             #[cfg(all(windows, feature = "native-nvenc"))]
-            Self::Benchmark { .. } => anyhow::bail!("test clip requires a game mode"),
+            Self::Desktop if session::rdp() => crate::game::open(q, None),
             #[cfg(all(windows, feature = "native-nvenc"))]
-            Self::Vdd(_) => anyhow::bail!("VDD requires a game mode"),
+            Self::Desktop => crate::game::desktop(q),
             #[cfg(all(windows, feature = "native-nvenc"))]
-            Self::Desktop => crate::encoder::paced_native_nvenc_source(profile)
-                .context("DXGI/NVENC unavailable in this Windows session"),
-            #[cfg(all(windows, feature = "capture-windows"))]
-            Self::FfmpegNvenc => crate::encoder::web_ffmpeg_source(profile, None),
+            Self::Benchmark { window } => crate::game::benchmark(q, window),
+            #[cfg(all(windows, feature = "native-nvenc"))]
+            Self::Vdd(_) => anyhow::bail!("VDD owns its encoder"),
         }
     }
 }
@@ -615,11 +579,6 @@ fn pump(
         if source.is_file() {
             timing.backend = "file";
             timing.sampled = Some(begin);
-        } else if timing.backend.is_empty() {
-            // FFmpeg may prefeed multiple inputs before receiving an access unit.
-            // Only the combined call duration is known.
-            timing.backend = "ffmpeg";
-            timing.capture = Some(ready - begin);
         }
         #[cfg(all(windows, feature = "native-nvenc"))]
         if let Source::Vdd(_) = source {

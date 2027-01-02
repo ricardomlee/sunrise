@@ -9,11 +9,15 @@ mod cadence;
 #[cfg(any(windows, test))]
 mod desktop;
 mod metrics;
-pub mod modes;
+pub use sunrise_types::modes;
+#[cfg(all(windows, feature = "desktop-capture"))]
+pub mod capture;
 #[cfg(any(windows, test))]
 mod pipeline;
 #[cfg(any(windows, test))]
 mod retirement;
+#[cfg(all(windows, feature = "speakers"))]
+pub mod speakers;
 #[cfg(any(windows, test))]
 mod trials;
 #[cfg(any(windows, test))]

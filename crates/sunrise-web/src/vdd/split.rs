@@ -32,7 +32,6 @@ const CLOSE: u32 = 4;
 // identity without opening the driver's fixed-rate H.264 producer.
 const PIN_DISPLAY: u32 = 5;
 const SELECT_MODE: u32 = 6;
-#[path = "mode.rs"]
 mod mode;
 pub(crate) use mode::select_mode;
 const MAGIC: [u8; 4] = *b"VD04";

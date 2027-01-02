@@ -73,16 +73,7 @@ impl Window {
             } else {
                 "-".into()
             },
-            mean(
-                previous.capture,
-                if native {
-                    previous.fresh
-                } else if backend == "ffmpeg" {
-                    n
-                } else {
-                    0
-                }
-            ),
+            mean(previous.capture, if native { previous.fresh } else { 0 }),
             mean(previous.encode, if native { n } else { 0 }),
             mean(previous.longest, u64::from(native)),
             mean(previous.queue, n),

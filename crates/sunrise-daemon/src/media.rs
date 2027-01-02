@@ -27,8 +27,6 @@ pub(crate) const AUDIO_CHANNELS: u16 = 2;
 pub(crate) const AUDIO_FRAME_SAMPLES_PER_CHANNEL: usize = 960;
 #[cfg(feature = "audio-windows")]
 const AUDIO_MAX_OPUS_PACKET_BYTES: usize = 1275;
-#[cfg(all(target_os = "windows", feature = "wasapi"))]
-const AUDIO_CAPTURE_WAIT_TIMEOUT: Duration = Duration::from_millis(100);
 
 pub(crate) struct EncodedVideoFrame {
     pub(crate) data: Vec<u8>,
@@ -36,14 +34,22 @@ pub(crate) struct EncodedVideoFrame {
     pub(crate) timestamp_90khz: u32,
 }
 
-// Local monotonic timestamps only. A reused texture has no new sample.
-#[derive(Clone, Copy, Default)]
-#[allow(dead_code)]
-pub(crate) struct FrameTiming {
-    pub(crate) backend: &'static str,
-    pub(crate) sampled: Option<std::time::Instant>,
-    pub(crate) capture: Option<Duration>,
-    pub(crate) encode: Option<Duration>,
+#[cfg(all(windows, feature = "wasapi"))]
+pub(crate) use sunrise_media_engine::speakers::WasapiLoopbackCapture;
+#[cfg(test)]
+use sunrise_types::annex_b::split_annex_b_units;
+pub(crate) use sunrise_types::{
+    FrameTiming, PcmAudioFrame,
+    annex_b::{H264AnnexBInspectReport, inspect_h264_annex_b, split_annex_b_access_units},
+};
+#[cfg(all(windows, feature = "wasapi"))]
+impl PcmAudioCapture for WasapiLoopbackCapture {
+    fn description(&self) -> &str {
+        self.description()
+    }
+    fn next_frame(&mut self) -> Result<PcmAudioFrame> {
+        self.next_frame()
+    }
 }
 
 pub(crate) trait VideoSource: Send {
@@ -363,90 +369,11 @@ fn video_rtp_dump_packet_paths(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct H264AnnexBInspectReport {
-    pub(crate) bytes: usize,
-    pub(crate) frame_count: usize,
-    pub(crate) nal_unit_count: usize,
-    pub(crate) idr_frame_count: usize,
-    pub(crate) frames_with_sps: usize,
-    pub(crate) frames_with_pps: usize,
-    pub(crate) first_idr_frame_index: Option<usize>,
-    pub(crate) parameter_sets_available_by_first_idr: bool,
-    pub(crate) frames: Vec<H264FrameInfo>,
-    pub(crate) failures: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct H264FrameInfo {
-    pub(crate) frame_index: usize,
-    pub(crate) byte_len: usize,
-    pub(crate) nal_unit_types: Vec<u8>,
-    pub(crate) has_picture: bool,
-    pub(crate) has_idr: bool,
-    pub(crate) has_sps: bool,
-    pub(crate) has_pps: bool,
-}
-
 pub(crate) fn inspect_h264_annex_b_file(path: impl AsRef<Path>) -> Result<H264AnnexBInspectReport> {
     let path = path.as_ref();
     let data = fs::read(path)
         .with_context(|| format!("failed to read H.264 Annex B file {}", path.display()))?;
     Ok(inspect_h264_annex_b(&data))
-}
-
-pub(crate) fn inspect_h264_annex_b(data: &[u8]) -> H264AnnexBInspectReport {
-    let access_units = split_annex_b_access_units(data);
-    let mut report = H264AnnexBInspectReport {
-        bytes: data.len(),
-        ..H264AnnexBInspectReport::default()
-    };
-
-    for (frame_index, access_unit) in access_units.iter().enumerate() {
-        let units = split_annex_b_units(access_unit);
-        let nal_unit_types = units
-            .iter()
-            .filter_map(|unit| nal_unit_type(unit))
-            .collect::<Vec<_>>();
-        let has_picture = nal_unit_types
-            .iter()
-            .any(|unit_type| matches!(unit_type, 1 | 5));
-        let has_idr = nal_unit_types.contains(&5);
-        let has_sps = nal_unit_types.contains(&7);
-        let has_pps = nal_unit_types.contains(&8);
-
-        report.nal_unit_count += nal_unit_types.len();
-        report.idr_frame_count += usize::from(has_idr);
-        report.frames_with_sps += usize::from(has_sps);
-        report.frames_with_pps += usize::from(has_pps);
-        report.first_idr_frame_index = report
-            .first_idr_frame_index
-            .or_else(|| has_idr.then_some(frame_index + 1));
-        report.frames.push(H264FrameInfo {
-            frame_index: frame_index + 1,
-            byte_len: access_unit.len(),
-            nal_unit_types,
-            has_picture,
-            has_idr,
-            has_sps,
-            has_pps,
-        });
-    }
-
-    report.frame_count = report.frames.len();
-    if report.nal_unit_count == 0 {
-        report
-            .failures
-            .push("H.264 data contained no Annex B NAL start codes".to_string());
-    }
-    if let Some(first_idr) = report.first_idr_frame_index {
-        let frames_before_or_at_idr = &report.frames[..first_idr];
-        let has_sps = frames_before_or_at_idr.iter().any(|frame| frame.has_sps);
-        let has_pps = frames_before_or_at_idr.iter().any(|frame| frame.has_pps);
-        report.parameter_sets_available_by_first_idr = has_sps && has_pps;
-    }
-
-    report
 }
 
 pub(crate) struct EncodedAudioPacket {
@@ -494,13 +421,6 @@ pub(crate) trait AudioSource: Send {
     fn description(&self) -> &str;
     fn packet_interval(&self) -> Duration;
     fn next_packet(&mut self) -> Result<EncodedAudioPacket>;
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct PcmAudioFrame {
-    pub(crate) samples: Vec<f32>,
-    pub(crate) sample_rate: u32,
-    pub(crate) channels: u16,
 }
 
 pub(crate) trait PcmAudioCapture: Send {
@@ -672,284 +592,6 @@ impl OpusFrameEncoder for LibOpusEncoder {
     }
 }
 
-#[cfg(all(target_os = "windows", feature = "wasapi"))]
-pub(crate) struct WasapiLoopbackCapture {
-    audio_client: windows::Win32::Media::Audio::IAudioClient,
-    capture_client: windows::Win32::Media::Audio::IAudioCaptureClient,
-    format: WasapiSampleFormat,
-    pending: Vec<f32>,
-    description: String,
-    // COM must outlive the capture and audio clients.
-    _com: ComApartment,
-}
-
-#[cfg(all(target_os = "windows", feature = "wasapi"))]
-impl WasapiLoopbackCapture {
-    pub(crate) fn new() -> Result<Self> {
-        use windows::Win32::{
-            Media::Audio::{
-                AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, IAudioCaptureClient,
-                IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
-            },
-            System::Com::{CLSCTX_ALL, CoCreateInstance},
-        };
-
-        let com = ComApartment::new()?;
-        let enumerator: IMMDeviceEnumerator =
-            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
-                .context("failed to create Windows MMDeviceEnumerator")?;
-        let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
-            .context("failed to open default Windows render endpoint")?;
-        let audio_client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
-            .context("failed to activate default render endpoint audio client")?;
-        let mix_format_ptr = unsafe { audio_client.GetMixFormat() }
-            .context("failed to read default render endpoint mix format")?;
-        let mix_format = unsafe { WasapiMixFormat::from_ptr(mix_format_ptr) };
-        if let Err(err) = mix_format.validate_for_opus_rtp() {
-            unsafe {
-                windows::Win32::System::Com::CoTaskMemFree(Some(mix_format_ptr.cast()));
-            }
-            return Err(err);
-        }
-
-        let buffer_duration_100ns = 200_000_i64;
-        let initialize_result = unsafe {
-            audio_client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK,
-                buffer_duration_100ns,
-                0,
-                mix_format_ptr,
-                None,
-            )
-        };
-        unsafe {
-            windows::Win32::System::Com::CoTaskMemFree(Some(mix_format_ptr.cast()));
-        }
-        initialize_result.context("failed to initialize WASAPI shared loopback capture")?;
-        let capture_client: IAudioCaptureClient = unsafe { audio_client.GetService() }
-            .context("failed to acquire WASAPI capture client")?;
-        unsafe { audio_client.Start() }.context("failed to start WASAPI loopback capture")?;
-
-        Ok(Self {
-            _com: com,
-            audio_client,
-            capture_client,
-            format: mix_format.sample_format,
-            pending: Vec::new(),
-            description: format!(
-                "WASAPI loopback {} Hz {}ch {:?}",
-                mix_format.sample_rate, mix_format.channels, mix_format.sample_format
-            ),
-        })
-    }
-
-    fn read_available_packets(&mut self) -> Result<()> {
-        use windows::Win32::Media::Audio::AUDCLNT_BUFFERFLAGS_SILENT;
-
-        loop {
-            let packet_frames = unsafe { self.capture_client.GetNextPacketSize() }
-                .context("failed to query WASAPI loopback packet size")?;
-            if packet_frames == 0 {
-                return Ok(());
-            }
-
-            let mut data = std::ptr::null_mut();
-            let mut frames = 0_u32;
-            let mut flags = 0_u32;
-            unsafe {
-                self.capture_client
-                    .GetBuffer(&mut data, &mut frames, &mut flags, None, None)
-            }
-            .context("failed to read WASAPI loopback packet")?;
-            let result = self.copy_packet(
-                data,
-                frames,
-                flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0,
-            );
-            unsafe { self.capture_client.ReleaseBuffer(frames) }
-                .context("failed to release WASAPI loopback packet")?;
-            result?;
-        }
-    }
-
-    fn copy_packet(&mut self, data: *mut u8, frames: u32, silent: bool) -> Result<()> {
-        let sample_count = frames as usize * usize::from(AUDIO_CHANNELS);
-        if silent || data.is_null() {
-            self.pending.extend(std::iter::repeat_n(0.0, sample_count));
-            return Ok(());
-        }
-
-        match self.format {
-            WasapiSampleFormat::Float32 => {
-                let samples =
-                    unsafe { std::slice::from_raw_parts(data.cast::<f32>(), sample_count) };
-                self.pending.extend(samples.iter().copied());
-            }
-            WasapiSampleFormat::Int16 => {
-                let samples =
-                    unsafe { std::slice::from_raw_parts(data.cast::<i16>(), sample_count) };
-                self.pending
-                    .extend(samples.iter().map(|sample| f32::from(*sample) / 32768.0));
-            }
-            WasapiSampleFormat::Unsupported => {
-                anyhow::bail!("cannot copy unsupported WASAPI sample format")
-            }
-        }
-        Ok(())
-    }
-}
-
-#[cfg(all(target_os = "windows", feature = "wasapi"))]
-impl Drop for WasapiLoopbackCapture {
-    fn drop(&mut self) {
-        unsafe {
-            self.audio_client.Stop().ok();
-        }
-    }
-}
-
-#[cfg(all(target_os = "windows", feature = "wasapi"))]
-unsafe impl Send for WasapiLoopbackCapture {}
-
-#[cfg(all(target_os = "windows", feature = "wasapi"))]
-impl PcmAudioCapture for WasapiLoopbackCapture {
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn next_frame(&mut self) -> Result<PcmAudioFrame> {
-        let expected_samples = AUDIO_FRAME_SAMPLES_PER_CHANNEL * usize::from(AUDIO_CHANNELS);
-        let deadline = std::time::Instant::now() + AUDIO_CAPTURE_WAIT_TIMEOUT;
-        while self.pending.len() < expected_samples && std::time::Instant::now() < deadline {
-            self.read_available_packets()?;
-            if self.pending.len() < expected_samples {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
-        if self.pending.len() < expected_samples {
-            self.pending.resize(expected_samples, 0.0);
-        }
-
-        let samples = self.pending.drain(..expected_samples).collect();
-        Ok(PcmAudioFrame {
-            samples,
-            sample_rate: AUDIO_SAMPLE_RATE,
-            channels: AUDIO_CHANNELS,
-        })
-    }
-}
-
-#[cfg(all(target_os = "windows", feature = "wasapi"))]
-struct ComApartment {
-    uninitialize: bool,
-}
-
-#[cfg(all(target_os = "windows", feature = "wasapi"))]
-impl ComApartment {
-    fn new() -> Result<Self> {
-        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        hr.ok().context("failed to initialize COM for WASAPI")?;
-        Ok(Self { uninitialize: true })
-    }
-}
-
-#[cfg(all(target_os = "windows", feature = "wasapi"))]
-impl Drop for ComApartment {
-    fn drop(&mut self) {
-        if self.uninitialize {
-            unsafe {
-                windows::Win32::System::Com::CoUninitialize();
-            }
-        }
-    }
-}
-
-#[cfg(all(target_os = "windows", feature = "wasapi"))]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum WasapiSampleFormat {
-    Float32,
-    Int16,
-    Unsupported,
-}
-
-#[cfg(all(target_os = "windows", feature = "wasapi"))]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-struct WasapiMixFormat {
-    sample_rate: u32,
-    channels: u16,
-    bits_per_sample: u16,
-    block_align: u16,
-    sample_format: WasapiSampleFormat,
-}
-
-#[cfg(all(target_os = "windows", feature = "wasapi"))]
-impl WasapiMixFormat {
-    unsafe fn from_ptr(format: *const windows::Win32::Media::Audio::WAVEFORMATEX) -> Self {
-        use windows::Win32::Media::{
-            Audio::{WAVE_FORMAT_PCM, WAVEFORMATEXTENSIBLE},
-            KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE},
-            Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT},
-        };
-
-        let tag = unsafe { std::ptr::addr_of!((*format).wFormatTag).read_unaligned() };
-        let sample_rate = unsafe { std::ptr::addr_of!((*format).nSamplesPerSec).read_unaligned() };
-        let channels = unsafe { std::ptr::addr_of!((*format).nChannels).read_unaligned() };
-        let bits_per_sample =
-            unsafe { std::ptr::addr_of!((*format).wBitsPerSample).read_unaligned() };
-        let block_align = unsafe { std::ptr::addr_of!((*format).nBlockAlign).read_unaligned() };
-
-        let sample_format = if u32::from(tag) == WAVE_FORMAT_IEEE_FLOAT {
-            WasapiSampleFormat::Float32
-        } else if u32::from(tag) == WAVE_FORMAT_PCM {
-            WasapiSampleFormat::Int16
-        } else if u32::from(tag) == WAVE_FORMAT_EXTENSIBLE {
-            let extensible = format.cast::<WAVEFORMATEXTENSIBLE>();
-            let sub_format =
-                unsafe { std::ptr::addr_of!((*extensible).SubFormat).read_unaligned() };
-            if sub_format == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
-                WasapiSampleFormat::Float32
-            } else if sub_format == KSDATAFORMAT_SUBTYPE_PCM {
-                WasapiSampleFormat::Int16
-            } else {
-                WasapiSampleFormat::Unsupported
-            }
-        } else {
-            WasapiSampleFormat::Unsupported
-        };
-
-        Self {
-            sample_rate,
-            channels,
-            bits_per_sample,
-            block_align,
-            sample_format,
-        }
-    }
-
-    fn validate_for_opus_rtp(&self) -> Result<()> {
-        if self.sample_rate != AUDIO_SAMPLE_RATE || self.channels != AUDIO_CHANNELS {
-            anyhow::bail!(
-                "WASAPI mix format is {} Hz {}ch; Sunrise currently requires {} Hz {}ch",
-                self.sample_rate,
-                self.channels,
-                AUDIO_SAMPLE_RATE,
-                AUDIO_CHANNELS
-            );
-        }
-        match (self.sample_format, self.bits_per_sample) {
-            (WasapiSampleFormat::Float32, 32) | (WasapiSampleFormat::Int16, 16) => Ok(()),
-            _ => anyhow::bail!(
-                "unsupported WASAPI mix format {:?}/{} bits; expected float32 or int16",
-                self.sample_format,
-                self.bits_per_sample
-            ),
-        }
-    }
-}
-
 pub(crate) struct AudioPacketizer {
     sequence: u16,
     encryption: Option<AudioEncryptionKey>,
@@ -1020,161 +662,6 @@ fn audio_iv(key_id: u32, sequence: u16) -> [u8; 16] {
     let mut iv = [0_u8; 16];
     iv[..4].copy_from_slice(&key_id.wrapping_add(u32::from(sequence)).to_be_bytes());
     iv
-}
-
-pub(crate) fn split_annex_b_access_units(data: &[u8]) -> Vec<Vec<u8>> {
-    let units = split_annex_b_units(data);
-    let mut frames = Vec::new();
-    let mut current = Vec::new();
-    let mut current_has_picture = false;
-
-    for unit in units {
-        let unit_type = nal_unit_type(&unit);
-        let slice_first_mb = match unit_type {
-            Some(1 | 5) => h264_first_mb_in_slice(&unit),
-            _ => None,
-        };
-        let starts_picture = unit_type.is_some_and(|unit_type| unit_type == 1 || unit_type == 5);
-        let starts_new_picture =
-            starts_picture && slice_first_mb.map_or(current_has_picture, |first_mb| first_mb == 0);
-        let starts_next_header = current_has_picture && matches!(unit_type, Some(6..=9));
-
-        if starts_next_header || (starts_new_picture && current_has_picture) {
-            frames.push(std::mem::take(&mut current));
-            current_has_picture = false;
-        }
-
-        current.extend_from_slice(&unit);
-        current_has_picture |= starts_picture;
-    }
-
-    if !current.is_empty() {
-        frames.push(current);
-    }
-
-    frames
-}
-
-fn split_annex_b_units(data: &[u8]) -> Vec<Vec<u8>> {
-    let starts = annex_b_start_codes(data);
-    if starts.is_empty() {
-        return Vec::new();
-    }
-
-    starts
-        .iter()
-        .enumerate()
-        .map(|(index, &start)| {
-            let end = starts.get(index + 1).copied().unwrap_or(data.len());
-            data[start..end].to_vec()
-        })
-        .collect()
-}
-
-fn annex_b_start_codes(data: &[u8]) -> Vec<usize> {
-    let mut starts = Vec::new();
-    let mut index = 0;
-    while index + 3 <= data.len() {
-        if data[index..].starts_with(&[0, 0, 1]) {
-            starts.push(index);
-            index += 3;
-        } else if data[index..].starts_with(&[0, 0, 0, 1]) {
-            starts.push(index);
-            index += 4;
-        } else {
-            index += 1;
-        }
-    }
-    starts
-}
-
-fn nal_unit_type(unit: &[u8]) -> Option<u8> {
-    let header = if unit.starts_with(&[0, 0, 0, 1]) {
-        unit.get(4)
-    } else if unit.starts_with(&[0, 0, 1]) {
-        unit.get(3)
-    } else {
-        None
-    }?;
-    Some(header & 0x1F)
-}
-
-fn h264_first_mb_in_slice(unit: &[u8]) -> Option<u32> {
-    let header_offset = nal_header_offset(unit)?;
-    let rbsp = rbsp_without_emulation_prevention(&unit[header_offset + 1..]);
-    read_unsigned_exp_golomb(&rbsp)
-}
-
-fn nal_header_offset(unit: &[u8]) -> Option<usize> {
-    if unit.starts_with(&[0, 0, 0, 1]) {
-        Some(4)
-    } else if unit.starts_with(&[0, 0, 1]) {
-        Some(3)
-    } else {
-        None
-    }
-}
-
-fn rbsp_without_emulation_prevention(payload: &[u8]) -> Vec<u8> {
-    let mut rbsp = Vec::with_capacity(payload.len());
-    let mut zero_run = 0_u8;
-
-    for &byte in payload {
-        if zero_run >= 2 && byte == 0x03 {
-            zero_run = 0;
-            continue;
-        }
-
-        rbsp.push(byte);
-        zero_run = if byte == 0 {
-            zero_run.saturating_add(1)
-        } else {
-            0
-        };
-    }
-
-    rbsp
-}
-
-fn read_unsigned_exp_golomb(data: &[u8]) -> Option<u32> {
-    let mut reader = BitReader::new(data);
-    let mut leading_zero_bits = 0_u32;
-
-    while !reader.read_bit()? {
-        leading_zero_bits += 1;
-        if leading_zero_bits >= 32 {
-            return None;
-        }
-    }
-
-    let suffix = reader.read_bits(leading_zero_bits)?;
-    Some((1_u32 << leading_zero_bits) - 1 + suffix)
-}
-
-struct BitReader<'a> {
-    data: &'a [u8],
-    bit_index: usize,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, bit_index: 0 }
-    }
-
-    fn read_bit(&mut self) -> Option<bool> {
-        let byte = *self.data.get(self.bit_index / 8)?;
-        let bit = (byte >> (7 - (self.bit_index % 8))) & 1;
-        self.bit_index += 1;
-        Some(bit != 0)
-    }
-
-    fn read_bits(&mut self, count: u32) -> Option<u32> {
-        let mut value = 0_u32;
-        for _ in 0..count {
-            value = (value << 1) | u32::from(self.read_bit()?);
-        }
-        Some(value)
-    }
 }
 
 fn fallback_h264_frame() -> Vec<u8> {
@@ -1544,33 +1031,6 @@ mod tests {
         assert_eq!(first.payload, vec![0xAA, 0x80]);
         assert_eq!(second.timestamp, 960);
         assert_eq!(second.payload, vec![0xAA, 0x40]);
-    }
-
-    #[cfg(all(target_os = "windows", feature = "wasapi"))]
-    #[test]
-    fn wasapi_mix_format_gate_accepts_only_current_opus_rtp_shape() {
-        assert!(
-            WasapiMixFormat {
-                sample_rate: 48_000,
-                channels: 2,
-                bits_per_sample: 32,
-                block_align: 8,
-                sample_format: WasapiSampleFormat::Float32,
-            }
-            .validate_for_opus_rtp()
-            .is_ok()
-        );
-        assert!(
-            WasapiMixFormat {
-                sample_rate: 44_100,
-                channels: 2,
-                bits_per_sample: 32,
-                block_align: 8,
-                sample_format: WasapiSampleFormat::Float32,
-            }
-            .validate_for_opus_rtp()
-            .is_err()
-        );
     }
 
     struct FakePcmCapture {

@@ -2,7 +2,6 @@
 //! Only the current raw texture is replaceable. Never skip an encoded P frame.
 use crate::{
     arrival::{Arrival, Observations},
-    encoder::{GameDesktop, GameTexture, WebQuality},
     media::{EncodedVideoFrame, FrameTiming, VideoSource},
 };
 use anyhow::{Context, Result, ensure};
@@ -10,6 +9,11 @@ use std::{
     sync::mpsc,
     time::{Duration, Instant},
 };
+use sunrise_media_engine::capture::{GameDesktop, GameTexture};
+pub struct WebQuality {
+    pub fps: u32,
+    pub bitrate: u32,
+}
 use sunrise_media_engine::{BgraEncoder, CaptureClock, GpuReplay, ReplayWindow};
 use windows_capture::{
     capture::{CaptureControl, Context as CaptureContext, GraphicsCaptureApiHandler},
@@ -295,7 +299,7 @@ pub fn open(profile: WebQuality, pinned: Option<Monitor>) -> Result<Box<dyn Vide
         Some(m) => m,
         None => monitor()?,
     };
-    let cursor = if crate::capture::capture_cursor_from_env()? {
+    let cursor = if sunrise_media_engine::capture::capture_cursor_from_env()? {
         CursorCaptureSettings::WithCursor
     } else {
         CursorCaptureSettings::WithoutCursor
@@ -312,11 +316,7 @@ pub(super) fn desktop_wgc(
     bitrate: u32,
 ) -> Result<Box<dyn VideoSource>> {
     wgc(
-        WebQuality {
-            fps,
-            bitrate,
-            game: true,
-        },
+        WebQuality { fps, bitrate },
         target,
         Some(target.index()?),
         None,
@@ -342,7 +342,7 @@ fn wgc<T: TryInto<GraphicsCaptureItemType> + Send + 'static>(
     let settings = Settings::new(
         target,
         cursor,
-        crate::capture::wgc_border(),
+        sunrise_media_engine::capture::wgc_border(),
         SecondaryWindowSettings::Default,
         interval,
         DirtyRegionSettings::Default,
@@ -404,9 +404,6 @@ impl VideoSource for Game {
             Input::Replay(_) => "offscreen GPU / BGRA / NVENC P2",
         }
     }
-    fn frame_count_hint(&self) -> Option<usize> {
-        None
-    }
     fn frame_interval(&self) -> Duration {
         Duration::from_secs_f64(1.0 / f64::from(self.fps))
     }
@@ -433,7 +430,6 @@ impl VideoSource for Game {
                     latest.observations.take(arrival, source)
                 });
                 let start = Instant::now();
-                latest.texture()?.prepare()?;
                 let data = self.encoder.encode()?;
                 drop(latest);
                 ("wgc", sampled, start, data)
@@ -466,11 +462,7 @@ impl VideoSource for Game {
         self.log.record(self.timing);
         self.index = self.index.wrapping_add(1);
         self.idle.sent(start, sampled.is_some(), data.len());
-        Ok(Some(EncodedVideoFrame {
-            data,
-            frame_index: self.index,
-            timestamp_90khz: self.index.wrapping_mul(90_000 / self.fps),
-        }))
+        Ok(Some(EncodedVideoFrame { data }))
     }
 }
 

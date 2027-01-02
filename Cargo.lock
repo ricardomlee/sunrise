@@ -3125,7 +3125,9 @@ dependencies = [
  "rusty_enet",
  "sha2 0.10.9",
  "sunrise-config",
+ "sunrise-media-engine",
  "sunrise-protocol",
+ "sunrise-types",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -3144,7 +3146,9 @@ dependencies = [
  "libloading",
  "nvidia-video-codec-sdk",
  "serde_json",
+ "sunrise-types",
  "windows",
+ "windows-capture",
 ]
 
 [[package]]
@@ -3155,10 +3159,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sunrise-types"
+version = "0.1.0"
+
+[[package]]
 name = "sunrise-viewer"
 version = "0.1.0"
 dependencies = [
  "js-sys",
+ "sunrise-types",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -3175,7 +3184,6 @@ dependencies = [
  "hex",
  "hyper",
  "hyper-util",
- "nvenc",
  "rand 0.9.4",
  "rcgen",
  "serde",
@@ -3183,6 +3191,7 @@ dependencies = [
  "sha2 0.10.9",
  "str0m",
  "sunrise-media-engine",
+ "sunrise-types",
  "tempfile",
  "time",
  "tokio",

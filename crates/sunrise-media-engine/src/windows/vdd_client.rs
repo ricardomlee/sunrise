@@ -28,7 +28,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[path = "vdd_modes.rs"]
 mod modeset;
 
 const INTERFACE: GUID = GUID::from_u128(0x7478a052_35f7_4d35_85f4_7d4c7b706351);

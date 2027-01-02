@@ -7,6 +7,7 @@ repository.workspace = true
 rust-version = "1.89"
 
 [dependencies]
+sunrise-types = { path = "../sunrise-types" }
 anyhow = "1"
 aes = "0.8"
 axum = { version = "0.8", features = ["ws"] }
@@ -34,15 +35,11 @@ argon2 = { version = "0.6", optional = true, features = ["zeroize"] }
 zeroize = { version = "1", optional = true }
 vigem-client = { version = "=0.1.4", optional = true }
 sunrise-media-engine = { path = "../sunrise-media-engine", optional = true }
-nvenc = { version = "0.1", optional = true }
 windows = { version = "0.62", optional = true, features = ["Win32_Foundation", "Win32_Devices_Display", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_StationsAndDesktops", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_RemoteDesktop", "Win32_System_Variant", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Gdi"] }
 windows-capture = { version = "2.0", optional = true }
 
 [features]
 desktop-release = ["native-nvenc"]
-wasapi = ["dep:windows"]
+wasapi = ["dep:windows", "sunrise-media-engine/speakers"]
 capture-windows = ["dep:windows-capture", "wasapi"]
-native-nvenc = ["capture-windows", "dep:nvenc", "dep:sunrise-media-engine", "dep:vigem-client", "dep:argon2", "dep:zeroize", "windows/Win32_System_Registry"]
-
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("audio-windows"))'] }
+native-nvenc = ["capture-windows", "sunrise-media-engine/desktop-capture", "dep:vigem-client", "dep:argon2", "dep:zeroize", "windows/Win32_System_Registry"]

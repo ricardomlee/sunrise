@@ -2,28 +2,14 @@
 #[cfg(any(test, all(windows, feature = "native-nvenc")))]
 mod arrival;
 mod auth;
-#[cfg(windows)]
-#[allow(dead_code)]
-#[path = "../../sunrise-daemon/src/capture.rs"]
-mod capture;
 mod companion;
 mod controls;
-#[cfg(windows)]
-#[allow(dead_code)]
-#[path = "../../sunrise-daemon/src/encoder.rs"]
-mod encoder;
 #[cfg(all(windows, feature = "native-nvenc"))]
 mod game;
 mod gamepad;
 mod identity;
-#[allow(dead_code)]
-#[path = "../../sunrise-daemon/src/media.rs"]
 mod media;
-#[cfg(all(windows, feature = "native-nvenc"))]
-pub use sunrise_media_engine::modes;
-#[cfg(not(all(windows, feature = "native-nvenc")))]
-#[path = "../../sunrise-media-engine/src/modes.rs"]
-pub mod modes;
+pub use sunrise_types::modes;
 mod network;
 mod performance;
 mod public_v6;
@@ -127,10 +113,6 @@ impl Mode {
     // These sources use a capture-only worker and support paired probes.
     fn paired_probe(self) -> bool {
         matches!(self, Self::BenchIddCxGame | Self::PublicDesktop)
-    }
-
-    fn pinned_game(self) -> bool {
-        matches!(self, Self::BenchIddCxGame)
     }
 
     fn benchmark(self) -> bool {
@@ -922,7 +904,7 @@ mod tests {
         let view = parse(&base).unwrap();
         assert_eq!(view.mode, Mode::PublicDesktop);
         assert!(view.rtc_immediate && !view.input && !view.audio && !view.gamepad);
-        assert!(!view.mode.pinned_game() && view.mode.paired_probe());
+        assert!(view.mode.paired_probe());
         let desktop =
             parse(&[base.as_slice(), &["--allow-input", "--audio", "--gamepad"]].concat()).unwrap();
         assert!(desktop.audio && desktop.input && desktop.gamepad);

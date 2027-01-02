@@ -584,7 +584,7 @@ mod rtc_smoke {
                 }
             }
         }
-        let report = crate::media::inspect_h264_annex_b(&bytes);
+        let report = sunrise_types::annex_b::inspect_h264_annex_b(&bytes);
         assert!(report.parameter_sets_available_by_first_idr && report.idr_frame_count >= 1);
         assert_eq!(report.frame_count, count);
         println!(

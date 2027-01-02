@@ -1,4 +1,4 @@
-//! Separate system and game render paths. No microphone. The bounded queue prevents a
+//! System output only. The bounded queue prevents a
 //! slow socket from accumulating seconds of old audio on the capture thread.
 use anyhow::Result;
 use axum::body::Bytes;
@@ -16,11 +16,11 @@ fn encode(samples: &[f32]) -> Bytes {
 
 #[cfg(all(windows, feature = "wasapi"))]
 pub fn start() -> Result<mpsc::Receiver<Bytes>> {
-    use crate::media::{PcmAudioCapture, WasapiLoopbackCapture};
     use std::{
         thread,
         time::{Duration, Instant},
     };
+    use sunrise_media_engine::speakers::WasapiLoopbackCapture;
     let (tx, rx) = mpsc::channel(3);
     thread::Builder::new()
         .name("sunrise-speakers".into())
