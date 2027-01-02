@@ -109,7 +109,7 @@ The first native Windows capture path is available behind the `capture-windows` 
 cargo run -p sunrise-daemon --features capture-windows -- capture-list
 ```
 
-`capture-list` prints each active monitor, its Windows display device, adapter string, resolution, refresh rate, and whether a DXGI duplication session can be created. This is useful on headless machines with virtual displays such as Parsec VDD. When no monitor is specified, sunrise probes the primary monitor first and then the remaining active monitors until one accepts DXGI duplication.
+`capture-list` prints each active monitor, its Windows display device, adapter string, resolution, refresh rate, and whether a DXGI duplication session can be created. This is useful on headless machines with virtual displays without a physical monitor. When no monitor is specified, sunrise probes the primary monitor first and then the remaining active monitors until one accepts DXGI duplication.
 
 ```powershell
 cargo run -p sunrise-daemon --features capture-windows -- capture-smoke --output target\capture-smoke\frame.bmp
@@ -121,7 +121,7 @@ If DXGI Desktop Duplication rejects a virtual or headless display with `Access d
 cargo run -p sunrise-daemon --features capture-windows -- wgc-smoke --monitor 17 --output target\capture-smoke\wgc-frame.bmp
 ```
 
-This uses the Windows Graphics Capture API instead of DXGI output duplication and is the intended fallback candidate for Parsec VDD and other virtual displays.
+This uses the Windows Graphics Capture API instead of DXGI output duplication and is the intended fallback candidate for virtual displays.
 
 Live CPU-frame capture defaults to `SUNRISE_CAPTURE_BACKEND=auto`: sunrise tries DXGI Desktop Duplication first and falls back to Windows Graphics Capture if duplication is rejected. You can force a backend while testing:
 
@@ -210,7 +210,7 @@ $env:SUNRISE_CAPTURE_BACKEND = "wgc"
 cargo run -p sunrise-daemon --features native-nvenc
 ```
 
-On headless systems, run `capture-list` first. If the Parsec VDD output is not the primary monitor, set `SUNRISE_CAPTURE_MONITOR` to that one-based monitor index. If the VDD is exposed through a non-NVIDIA adapter, DXGI capture may still work but zero-copy NVENC may need a later cross-adapter copy path.
+On headless systems, run `capture-list` first. If the virtual display is not the primary monitor, set `SUNRISE_CAPTURE_MONITOR` to that one-based monitor index. If the VDD is exposed through a non-NVIDIA adapter, DXGI capture may still work but zero-copy NVENC may need a later cross-adapter copy path.
 
 ## Test With Moonlight
 

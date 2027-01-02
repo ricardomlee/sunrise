@@ -413,33 +413,6 @@ fn inbound(report: &JsValue) -> Option<JsValue> {
     None
 }
 
-// Only these numeric counters leave the viewer. In particular, no raw report,
-// candidate, SSRC, wall clock or decoder details go to the trial journal.
-fn feedback(item: &JsValue) -> String {
-    let mut line = String::from("rx");
-    for field in [
-        "packetsReceived",
-        "packetsLost",
-        "framesReceived",
-        "framesDecoded",
-        "framesDropped",
-        "keyFramesDecoded",
-        "pliCount",
-        "nackCount",
-    ] {
-        let value = get(item, field)
-            .and_then(|n| n.as_f64())
-            .filter(|n| n.is_finite());
-        line.push(' ');
-        if let Some(value) = value {
-            line.push_str(&format!("{value:.0}"));
-        } else {
-            line.push('-');
-        }
-    }
-    line
-}
-
 fn counters(item: &JsValue) -> Inbound {
     Inbound {
         ssrc: number(item, "ssrc"),
@@ -518,10 +491,9 @@ impl Delivery {
 }
 
 impl App {
-    // One getStats call serves desktop adaptation, panel and trial. A late
+    // One getStats call serves desktop adaptation, panel updates. A late
     // promise must never feed the next peer, HTTP leg or a new panel session.
     pub(super) fn sample_receiver(self: &Rc<Self>, link: &mut Link) {
-        let trial = self.remote.ready.get() && element("app").has_attribute("data-trial-ms");
         let desktop = self.remote.ready.get() && element("app").has_attribute("data-desktop");
         let panel = self
             .remote
@@ -530,7 +502,7 @@ impl App {
             .borrow()
             .as_ref()
             .map(Rc::downgrade);
-        if link.stats_pending || (!desktop && !trial && panel.is_none()) {
+        if link.stats_pending || (!desktop && panel.is_none()) {
             return;
         }
         link.stats_pending = true;
@@ -560,9 +532,6 @@ impl App {
                 }
             }
             drop(current);
-            if trial && app.remote.ready.get() {
-                app.remote.send(&feedback(&item));
-            }
             if let Some(s) = panel.and_then(|p| p.upgrade()) {
                 s.collected(&report, &item);
             }

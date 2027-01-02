@@ -86,12 +86,8 @@ async fn run(host: Arc<Host>, mut ws: WebSocket, browser: Option<crate::auth::Br
     let Some((session_id, owner)) = hello.split_once(' ') else {
         return;
     };
-    let kart = host.options.kart_controls;
-    let game = host.options.game_controls;
-    let pinned = kart || game;
     let desktop = host.options.mode == crate::Mode::PublicDesktop;
-    let fast_release = pinned || desktop;
-    let game_audio = host.options.game_audio;
+    let fast_release = desktop;
     let caps = format!(
         "ready {} {}",
         if desktop && host.options.input {
@@ -103,24 +99,12 @@ async fn run(host: Arc<Host>, mut ws: WebSocket, browser: Option<crate::auth::Br
                 (false, true) => "desktop-xbox",
                 (false, false) => "desktop",
             }
-        } else if host.options.gamepad {
-            "xbox"
-        } else if game {
-            "game"
-        } else if kart {
-            "kart"
         } else if host.options.input {
             "1"
         } else {
             "0"
         },
-        if game_audio {
-            "game"
-        } else if host.options.audio {
-            "1"
-        } else {
-            "0"
-        }
+        if host.options.audio { "1" } else { "0" }
     );
     if !send(&mut ws, Message::Text(caps.into())).await {
         return;
@@ -171,8 +155,6 @@ async fn run(host: Arc<Host>, mut ws: WebSocket, browser: Option<crate::auth::Br
     let mut fallback_sent = false;
     let mut sent_status = None;
     let mut foreground: controls::Foreground = Default::default();
-    #[cfg(all(windows, feature = "native-nvenc"))]
-    let mut tray = controls::tray::TrayGuard::default();
     let mut audio: Option<tokio::sync::mpsc::Receiver<axum::body::Bytes>> = None;
     let mut deadline = paused_until.unwrap_or_else(Instant::now) + Duration::from_secs(5);
     let mut pad_until = None;
@@ -195,331 +177,294 @@ async fn run(host: Arc<Host>, mut ws: WebSocket, browser: Option<crate::auth::Br
     let mut offset = Duration::ZERO;
     loop {
         let outgoing = tokio::select! {
-            biased;
-            _=&mut stop=>break, // session removed, including transport changes
-            _=tokio::time::sleep_until(paused_until.unwrap_or(deadline)), if paused_until.is_some()=>{
-                paused_until=None;
-                admin=None;
-                foreground=Default::default();
-                deadline=Instant::now()+Duration::from_secs(5);
-                Message::Text("input expired".into())
-            }
-            _=tokio::time::sleep_until(deadline)=>break,
-            _=ticks.tick(), if local_vdd=>{
-                let wall = std::time::SystemTime::now() + offset;
-                let Some(check) = watch.tick(Instant::now(), wall) else { continue };
-                Message::Text(check.into())
-            }
-            _=tokio::time::sleep_until(pad_until.unwrap_or(deadline)), if pad_until.is_some()=>{
-                pad_until=None;
-                if let Some(input) = &mut held
-                    && controls::Held::apply(input, controls::Action::Pad(Default::default())).is_err() {
-                    break;
-                }
-                continue;
-            }
-            stamp=async {probe.as_mut().unwrap().await},if probe.is_some()=>{
-                probe=None;
-                let Ok(stamp)=stamp else {continue};
-                Message::Text(stamp.message(probe_id).into())
-            }
-            packet=ws.recv()=>{
-                let msg=match packet {
-                    Some(Ok(Message::Text(text)))=>text,
-                    Some(Ok(Message::Ping(_)|Message::Pong(_)))=>continue,
-                    _=>break,
-                };
-                if refill.elapsed()>=Duration::from_secs(1) {
-                    budget=1024;
-                    refill=Instant::now();
-                }
-                if budget==0 {break;}
-                budget-=1;
-                let grant_error;
-                let reply=match msg.as_str() {
-                    "bench-clock" if simulate=>{
-                        simulate=false;
-                        offset=Duration::from_millis(2964);
-                        continue;
-                    }
-                    _ if msg.starts_with("clock ")=>{
-                        if local_vdd && let Ok(id)=msg[6..].parse::<u32>() {
-                            watch.echo(id, Instant::now());
-                        }
-                        continue;
-                    }
-                    "input off"=>{
-                        if paused_until.take().is_some() {
-                            deadline=Instant::now()+Duration::from_secs(5);
-                            foreground=Default::default();
-                        }
-                        admin=None;
-                        if held.is_some() { foreground=Default::default(); }
-                        if fast_release && held.is_some(){deadline=Instant::now()+Duration::from_secs(5);}
-                        pad_until=None;
-                        held=None;
-                        continue;
-                    }
-                    "input pause" if desktop && held.is_some()=>{
-                        held=None;
-                        pad_until=None;
-                        if admin.as_mut().is_some_and(|lease| !lease.pause()) {
-                            admin=None;
-                            "input error"
-                        } else {
-                            // No input device, no active heartbeat grant. Background
-                            // tabs may throttle their timers. Never move this deadline.
-                            let until=Instant::now()+controls::PAUSE_LIMIT;
-                            paused_until=Some(until);
-                            deadline=until+Duration::from_secs(5);
-                            continue;
-                        }
-                    }
-                    "input resume" if desktop && paused_until.is_some()=>{
-                        #[cfg(all(windows, feature = "native-nvenc"))]
-                        { tray = Default::default(); }
-                        let valid=paused_until.take().is_some_and(|end| Instant::now()<end);
-                        deadline=Instant::now()+Duration::from_secs(5);
-                        let blocked=if admin.is_none(){foreground.blocked(true)}else{None};
-                        if valid && blocked.is_none() && stats.bytes.load(Ordering::Relaxed)>0
-                            && let Ok(input)=controls::controller(&stats,&host)
-                            && admin.as_mut().is_none_or(|lease|lease.resume()) {
-                            held=Some(input);
-                            deadline=Instant::now()+Duration::from_secs(2);
-                            if admin.is_some() {"input admin"} else {"input on"}
-                        } else {
-                            if admin.take().is_some() && valid {
-                                controls::Foreground::after_refusal("input expired")
-                            } else {
-                                blocked.unwrap_or("input expired")
-                            }
-                        }
-                    }
-                    "input pause"|"input resume"=>continue,
-                    "audio off"=>{audio=None;continue;}
-                    "audio on" if (host.options.audio || game_audio) && stats.bytes.load(Ordering::Relaxed)>0=>{
-                        if audio.is_none(){audio=if game_audio {sound::game().ok()} else {sound::start().ok()};}
-                        if audio.is_some(){"audio on"}else{"audio error"}
-                    }
-                    "input forget" if held.is_none() && paused_until.is_none() && admin.is_none()=>{
-                        if host.permits(owner) && binding.as_ref().is_some_and(controls::broker::Lease::forget) {
-                            "input memory forgotten"
-                        } else {
-                            "input memory failed"
-                        }
-                    }
-                    _ if msg.starts_with("input admin ") || msg.starts_with("input remember ") || msg=="input trusted"=>{
-                        // A separate opt-in after live media. Switching modes always
-                        // releases the previous keys, even on a refused request.
+                    biased;
+                    _=&mut stop=>break, // session removed, including transport changes
+                    _=tokio::time::sleep_until(paused_until.unwrap_or(deadline)), if paused_until.is_some()=>{
                         paused_until=None;
                         admin=None;
-                        held=None;
-                        pad_until=None;
                         foreground=Default::default();
                         deadline=Instant::now()+Duration::from_secs(5);
-                        let result=if !desktop || !host.options.input || !host.options.admin_input
-                            || stats.bytes.load(Ordering::Relaxed)==0 || !host.permits(owner) {
-                            Err(controls::GrantError::Unavailable)
-                        } else if Instant::now()<next_grant {
-                            Err(controls::GrantError::Retry(1))
-                        } else {
-                            proof(&msg,binding).ok_or(controls::GrantError::NotTrusted)
-                                .and_then(|proof|controls::broker::Lease::open(&stats,proof))
-                                .and_then(|grant| controls::controller(&stats,&host)
-                                    .map(|device|(grant,device))
-                                    .map_err(|_|controls::GrantError::Device))
-                        };
-                        match result {
-                            Ok((grant,input))=>{
-                                if grant.binding().is_some() &&
-                                    !send(&mut ws,Message::Text("input memory trusted".into())).await {break;}
-                                #[cfg(all(windows, feature = "native-nvenc"))]
-                                { tray = Default::default(); }
-                                admin=Some(grant);
-                                held=Some(input);
-                                deadline=Instant::now()+Duration::from_secs(2);
-                                "input admin"
-                            }
-                            Err(reason)=>{
-                                // Repeated clicks during a delay must not extend it.
-                                // The worker owns the cross-connection password limit.
-                                if !matches!(reason,controls::GrantError::Retry(_)){
-                                    next_grant=Instant::now()+Duration::from_secs(1);
-                                }
-                                if reason == controls::GrantError::Foreground {
-                                    controls::Foreground::after_refusal("input protected")
-                                } else {
-                                    grant_error=reason.message();
-                                    &grant_error
-                                }
-                            }
-                        }
+                        Message::Text("input expired".into())
                     }
-                    "input on" if admin.is_some() || paused_until.is_some()=>break,
-                    "input on" if (host.options.input || pinned) && stats.bytes.load(Ordering::Relaxed)>0=>{
-                        if held.is_none() {
-                            foreground=Default::default();
-                            if desktop && let Some(status)=foreground.blocked(true) {
-                                if !send(&mut ws,Message::Text(status.into())).await{break;}
+                    _=tokio::time::sleep_until(deadline)=>break,
+                    _=ticks.tick(), if local_vdd=>{
+                        let wall = std::time::SystemTime::now() + offset;
+                        let Some(check) = watch.tick(Instant::now(), wall) else { continue };
+                        Message::Text(check.into())
+                    }
+                    _=tokio::time::sleep_until(pad_until.unwrap_or(deadline)), if pad_until.is_some()=>{
+                        pad_until=None;
+                        if let Some(input) = &mut held
+                            && controls::Held::apply(input, controls::Action::Pad(Default::default())).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    stamp=async {probe.as_mut().unwrap().await},if probe.is_some()=>{
+                        probe=None;
+                        let Ok(stamp)=stamp else {continue};
+                        Message::Text(stamp.message(probe_id).into())
+                    }
+                    packet=ws.recv()=>{
+                        let msg=match packet {
+                            Some(Ok(Message::Text(text)))=>text,
+                            Some(Ok(Message::Ping(_)|Message::Pong(_)))=>continue,
+                            _=>break,
+                        };
+                        if refill.elapsed()>=Duration::from_secs(1) {
+                            budget=1024;
+                            refill=Instant::now();
+                        }
+                        if budget==0 {break;}
+                        budget-=1;
+                        let grant_error;
+                        let reply=match msg.as_str() {
+                            "bench-clock" if simulate=>{
+                                simulate=false;
+                                offset=Duration::from_millis(2964);
                                 continue;
                             }
-                            held=controls::controller(&stats,&host).ok();
-                            #[cfg(all(windows, feature = "native-nvenc"))]
-                            { tray = Default::default(); }
-                            if fast_release && held.is_some(){deadline=Instant::now()+Duration::from_secs(2);}
-                        }
-                        if held.is_some(){"input on"}else{"input error"}
-                    }
-                    "input return" if desktop && host.options.input && held.is_none() && paused_until.is_none()=>{
-                        // A one-shot foreground request. It never grants input.
-                        if foreground.return_to_app(&stats) {"return ok"} else {"return unavailable"}
-                    }
-                    "input on"|"audio on"=>"denied",
-                    "refresh"=>{
-                        if stats.companion_refresh() {
-                            stats.request_idr.store(true, Ordering::Relaxed);
-                        }
-                        continue;
-                    }
-                    _ if msg.starts_with("limit ") && desktop=>{
-                        if let Some(net)=&stats.network && let Some(cap)=crate::network::parse_limit(&msg[6..]) {
-                            net.set_limit(cap);
-                        }
-                        continue;
-                    }
-                    _ if msg.starts_with("preference ") && desktop=>{
-                        if let Some(net)=&stats.network && let Some(pref)=crate::network::Preference::parse(&msg[11..]){
-                            net.set_preference(pref);
-                        }
-                        continue;
-                    }
-                    _ if msg.starts_with("delivery ") && desktop=>{
-                        if let Some(net)=&stats.network {net.received(&msg[9..]);}
-                        continue;
-                    }
-                    _ if msg.starts_with("rx ")=>{
-                        if let Some(log)=&stats.trial { log.received(&msg[3..]); }
-                        continue;
-                    }
-                    _ if msg.starts_with("timing ") && host.options.mode.paired_probe()=>{
-                        if let Some(log)=&stats.trial { log.timing(&msg[7..]); }
-                        continue;
-                    }
-                    _ if msg.starts_with("paint ")=>{
-                        if let Some(log)=&stats.trial { log.painted(&msg[6..]); }
-                        continue;
-                    }
-                    "meter"=>{
-                        let route=host.route(&stats);
-                        let Some(report)=stats.meter.report(route) else {continue};
-                        if !send(&mut ws,Message::Text(report.into())).await{break;}
-                        continue;
-                    }
-                    _ if msg.starts_with("probe ")=>{
-                        let Ok(id)=msg[6..].parse::<u32>() else {continue};
-                        if Instant::now() >= next_probe {
-                            next_probe=Instant::now()+Duration::from_millis(300);
-                            let Some((rx,early))=stats.meter.arm(id) else {continue};
-                            probe_id=id;
-                            probe=Some(rx);
-                            if host.options.mode.paired_probe() {
-                                let ack=format!("probe-ack {id} {}", u8::from(early));
-                                if !send(&mut ws,Message::Text(ack.into())).await{break;}
-                            }
-                        }
-                        continue;
-                    }
-                    _ if msg.starts_with("ping ")=>{
-                        let Ok(stamp)=msg[5..].parse::<u64>() else {break};
-                        if paused_until.is_none(){
-                            deadline=Instant::now()+Duration::from_secs(if fast_release && held.is_some(){2}else{5});
-                        }
-                        let count=stats.bytes.load(Ordering::Relaxed);
-                        if !send(&mut ws,Message::Text(format!("stats {stamp} {count}").into())).await{break;}
-                        let target=stats.bitrate.load(Ordering::Relaxed);
-                        #[cfg(all(windows,feature="native-nvenc"))]
-                        if desktop && !mode_sent && let Some(controls::Target::Vdd(output))=stats.display.get(){
-                            let m=output.mode();
-                            if !send(&mut ws,Message::Text(format!("display {}x{} {}",m.size.0,m.size.1,m.hz).into())).await{break;}
-                            mode_sent=true;
-                        }
-                        if desktop && target!=budget_sent {
-                            budget_sent=target;
-                            if !send(&mut ws,Message::Text(format!("budget {target}").into())).await{break;}
-                        }
-                        if let Some(net)=&stats.network {
-                            if !fallback_sent && stats.desktop_fallback.load(Ordering::Relaxed) {
-                                fallback_sent=true;
-                                if !send(&mut ws,Message::Text("capture wgc".into())).await{break;}
-                            }
-                            let (max,phase)=net.status();
-                            if sent_status!=Some((max,phase)){
-                                sent_status=Some((max,phase));
-                                if !send(&mut ws,Message::Text(format!("adapt {max} {phase}").into())).await{break;}
-                            }
-                        }
-                        let blocked=if paused_until.is_some(){None} else if let Some(lease)=admin.as_mut() {
-                            (!lease.heartbeat()).then(||controls::Foreground::after_refusal("input error"))
-                        } else if desktop && held.is_some() {
-                            foreground.blocked(false)
-                        } else {None};
-                        if let Some(status)=blocked {
-                            admin=None;
-                            held=None;
-                            pad_until=None;
-                            if !send(&mut ws,Message::Text(status.into())).await{break;}
-                        }
-                        continue;
-                    }
-                    _=>{
-                        let Some(action)=controls::parse(&msg) else {continue};
-                        if matches!(action,controls::Action::Relative(..)) && (!stats.game || pinned) {continue;}
-                        let Some(input)=held.as_mut() else {continue;};
-                        #[cfg(all(windows, feature = "native-nvenc"))]
-                        if desktop {
-                            use controls::{Action, Press, tray::Decision};
-                            match tray.filter(action).await {
-                                Decision::Forward => {
-                                    // A read of the shell can yield. Never inject a click
-                                    // after losing the session or missing its heartbeat.
-                                    if matches!(action, Action::Toggle(Press::Button(2), true))
-                                        && (Instant::now() >= deadline || !matches!(stop.try_recv(),Err(oneshot::error::TryRecvError::Empty))){
-                                        break;
-                                    }
+                            _ if msg.starts_with("clock ")=>{
+                                if local_vdd && let Ok(id)=msg[6..].parse::<u32>() {
+                                    watch.echo(id, Instant::now());
                                 }
-                                Decision::Ignore => continue,
-                                Decision::Warn => {
-                                    if !send(&mut ws,Message::Text("input tray".into())).await{break;}
+                                continue;
+                            }
+                            "input off"=>{
+                                if paused_until.take().is_some() {
+                                    deadline=Instant::now()+Duration::from_secs(5);
+                                    foreground=Default::default();
+                                }
+                                admin=None;
+                                if held.is_some() { foreground=Default::default(); }
+                                if fast_release && held.is_some(){deadline=Instant::now()+Duration::from_secs(5);}
+                                pad_until=None;
+                                held=None;
+                                continue;
+                            }
+                            "input pause" if desktop && held.is_some()=>{
+                                held=None;
+                                pad_until=None;
+                                if admin.as_mut().is_some_and(|lease| !lease.pause()) {
+                                    admin=None;
+                                    "input error"
+                                } else {
+                                    // No input device, no active heartbeat grant. Background
+                                    // tabs may throttle their timers. Never move this deadline.
+                                    let until=Instant::now()+controls::PAUSE_LIMIT;
+                                    paused_until=Some(until);
+                                    deadline=until+Duration::from_secs(5);
                                     continue;
                                 }
                             }
-                        }
-                        if let controls::Action::Pad(report)=action {
-                            if !host.options.gamepad { continue; }
-                            pad_until=(report!=Default::default()).then(||Instant::now()+Duration::from_millis(350));
-                        }
-                        // The virtual Xbox device always stays with the ordinary host.
-                        let ok=match admin.as_mut() {
-                            Some(lease) if !matches!(action,controls::Action::Pad(_))=>lease.apply(&msg),
-                            _=>input.apply(action).is_ok(),
+                            "input resume" if desktop && paused_until.is_some()=>{
+                                let valid=paused_until.take().is_some_and(|end| Instant::now()<end);
+                                deadline=Instant::now()+Duration::from_secs(5);
+                                let blocked=if admin.is_none(){foreground.blocked(true)}else{None};
+                                if valid && blocked.is_none() && stats.bytes.load(Ordering::Relaxed)>0
+                                    && let Ok(input)=controls::controller(&stats,&host)
+                                    && admin.as_mut().is_none_or(|lease|lease.resume()) {
+                                    held=Some(input);
+                                    deadline=Instant::now()+Duration::from_secs(2);
+                                    if admin.is_some() {"input admin"} else {"input on"}
+                                } else {
+                                    if admin.take().is_some() && valid {
+                                        controls::Foreground::after_refusal("input expired")
+                                    } else {
+                                        blocked.unwrap_or("input expired")
+                                    }
+                                }
+                            }
+                            "input pause"|"input resume"=>continue,
+                            "audio off"=>{audio=None;continue;}
+                            "audio on" if host.options.audio && stats.bytes.load(Ordering::Relaxed)>0=>{
+        if audio.is_none(){audio=sound::start().ok();}
+                                if audio.is_some(){"audio on"}else{"audio error"}
+                            }
+                            "input forget" if held.is_none() && paused_until.is_none() && admin.is_none()=>{
+                                if host.permits(owner) && binding.as_ref().is_some_and(controls::broker::Lease::forget) {
+                                    "input memory forgotten"
+                                } else {
+                                    "input memory failed"
+                                }
+                            }
+                            _ if msg.starts_with("input admin ") || msg.starts_with("input remember ") || msg=="input trusted"=>{
+                                // A separate opt-in after live media. Switching modes always
+                                // releases the previous keys, even on a refused request.
+                                paused_until=None;
+                                admin=None;
+                                held=None;
+                                pad_until=None;
+                                foreground=Default::default();
+                                deadline=Instant::now()+Duration::from_secs(5);
+                                let result=if !desktop || !host.options.input || !host.options.admin_input
+                                    || stats.bytes.load(Ordering::Relaxed)==0 || !host.permits(owner) {
+                                    Err(controls::GrantError::Unavailable)
+                                } else if Instant::now()<next_grant {
+                                    Err(controls::GrantError::Retry(1))
+                                } else {
+                                    proof(&msg,binding).ok_or(controls::GrantError::NotTrusted)
+                                        .and_then(|proof|controls::broker::Lease::open(&stats,proof))
+                                        .and_then(|grant| controls::controller(&stats,&host)
+                                            .map(|device|(grant,device))
+                                            .map_err(|_|controls::GrantError::Device))
+                                };
+                                match result {
+                                    Ok((grant,input))=>{
+                                        if grant.binding().is_some() &&
+                                            !send(&mut ws,Message::Text("input memory trusted".into())).await {break;}
+                                        admin=Some(grant);
+                                        held=Some(input);
+                                        deadline=Instant::now()+Duration::from_secs(2);
+                                        "input admin"
+                                    }
+                                    Err(reason)=>{
+                                        // Repeated clicks during a delay must not extend it.
+                                        // The worker owns the cross-connection password limit.
+                                        if !matches!(reason,controls::GrantError::Retry(_)){
+                                            next_grant=Instant::now()+Duration::from_secs(1);
+                                        }
+                                        if reason == controls::GrantError::Foreground {
+                                            controls::Foreground::after_refusal("input protected")
+                                        } else {
+                                            grant_error=reason.message();
+                                            &grant_error
+                                        }
+                                    }
+                                }
+                            }
+                            "input on" if admin.is_some() || paused_until.is_some()=>break,
+                            "input on" if host.options.input && stats.bytes.load(Ordering::Relaxed)>0=>{
+                                if held.is_none() {
+                                    foreground=Default::default();
+                                    if desktop && let Some(status)=foreground.blocked(true) {
+                                        if !send(&mut ws,Message::Text(status.into())).await{break;}
+                                        continue;
+                                    }
+                                    held=controls::controller(&stats,&host).ok();
+                                    if fast_release && held.is_some(){deadline=Instant::now()+Duration::from_secs(2);}
+                                }
+                                if held.is_some(){"input on"}else{"input error"}
+                            }
+                            "input return" if desktop && host.options.input && held.is_none() && paused_until.is_none()=>{
+                                // A one-shot foreground request. It never grants input.
+                                if foreground.return_to_app(&stats) {"return ok"} else {"return unavailable"}
+                            }
+                            "input on"|"audio on"=>"denied",
+                            "refresh"=>{
+                                if stats.companion_refresh() {
+                                    stats.request_idr.store(true, Ordering::Relaxed);
+                                }
+                                continue;
+                            }
+                            _ if msg.starts_with("limit ") && desktop=>{
+                                if let Some(net)=&stats.network && let Some(cap)=crate::network::parse_limit(&msg[6..]) {
+                                    net.set_limit(cap);
+                                }
+                                continue;
+                            }
+                            _ if msg.starts_with("preference ") && desktop=>{
+                                if let Some(net)=&stats.network && let Some(pref)=crate::network::Preference::parse(&msg[11..]){
+                                    net.set_preference(pref);
+                                }
+                                continue;
+                            }
+                            _ if msg.starts_with("delivery ") && desktop=>{
+                                if let Some(net)=&stats.network {net.received(&msg[9..]);}
+                                continue;
+                            }
+                            "meter"=>{
+                                let route=host.route(&stats);
+                                let Some(report)=stats.meter.report(route) else {continue};
+                                if !send(&mut ws,Message::Text(report.into())).await{break;}
+                                continue;
+                            }
+                            _ if msg.starts_with("probe ")=>{
+                                let Ok(id)=msg[6..].parse::<u32>() else {continue};
+                                if Instant::now() >= next_probe {
+                                    next_probe=Instant::now()+Duration::from_millis(300);
+                                    let Some((rx,early))=stats.meter.arm(id) else {continue};
+                                    probe_id=id;
+                                    probe=Some(rx);
+                                    if host.options.mode.paired_probe() {
+                                        let ack=format!("probe-ack {id} {}", u8::from(early));
+                                        if !send(&mut ws,Message::Text(ack.into())).await{break;}
+                                    }
+                                }
+                                continue;
+                            }
+                            _ if msg.starts_with("ping ")=>{
+                                let Ok(stamp)=msg[5..].parse::<u64>() else {break};
+                                if paused_until.is_none(){
+                                    deadline=Instant::now()+Duration::from_secs(if fast_release && held.is_some(){2}else{5});
+                                }
+                                let count=stats.bytes.load(Ordering::Relaxed);
+                                if !send(&mut ws,Message::Text(format!("stats {stamp} {count}").into())).await{break;}
+                                let target=stats.bitrate.load(Ordering::Relaxed);
+                                #[cfg(all(windows,feature="native-nvenc"))]
+                                if desktop && !mode_sent && let Some(controls::Target::Vdd(output))=stats.display.get(){
+                                    let m=output.mode();
+                                    if !send(&mut ws,Message::Text(format!("display {}x{} {}",m.size.0,m.size.1,m.hz).into())).await{break;}
+                                    mode_sent=true;
+                                }
+                                if desktop && target!=budget_sent {
+                                    budget_sent=target;
+                                    if !send(&mut ws,Message::Text(format!("budget {target}").into())).await{break;}
+                                }
+                                if let Some(net)=&stats.network {
+                                    if !fallback_sent && stats.desktop_fallback.load(Ordering::Relaxed) {
+                                        fallback_sent=true;
+                                        if !send(&mut ws,Message::Text("capture wgc".into())).await{break;}
+                                    }
+                                    let (max,phase)=net.status();
+                                    if sent_status!=Some((max,phase)){
+                                        sent_status=Some((max,phase));
+                                        if !send(&mut ws,Message::Text(format!("adapt {max} {phase}").into())).await{break;}
+                                    }
+                                }
+                                let blocked=if paused_until.is_some(){None} else if let Some(lease)=admin.as_mut() {
+                                    (!lease.heartbeat()).then(||controls::Foreground::after_refusal("input error"))
+                                } else if desktop && held.is_some() {
+                                    foreground.blocked(false)
+                                } else {None};
+                                if let Some(status)=blocked {
+                                    admin=None;
+                                    held=None;
+                                    pad_until=None;
+                                    if !send(&mut ws,Message::Text(status.into())).await{break;}
+                                }
+                                continue;
+                            }
+                            _=>{
+                                let Some(action)=controls::parse(&msg) else {continue};
+                                if matches!(action,controls::Action::Relative(..)) && !stats.game {continue;}
+                                let Some(input)=held.as_mut() else {continue;};
+                                if let controls::Action::Pad(report)=action {
+                                    if !host.options.gamepad { continue; }
+                                    pad_until=(report!=Default::default()).then(||Instant::now()+Duration::from_millis(350));
+                                }
+                                // The virtual Xbox device always stays with the ordinary host.
+                                let ok=match admin.as_mut() {
+                                    Some(lease) if !matches!(action,controls::Action::Pad(_))=>lease.apply(&msg),
+                                    _=>input.apply(action).is_ok(),
+                                };
+                                if ok {continue;}
+                                let was_admin=admin.take().is_some();
+                                held=None;
+                                pad_until=None;
+                                if was_admin {controls::Foreground::after_refusal("input error")}
+                                else if desktop {foreground.blocked(true).unwrap_or("input error")} else {"input error"}
+                            }
                         };
-                        if ok {continue;}
-                        let was_admin=admin.take().is_some();
-                        held=None;
-                        pad_until=None;
-                        if was_admin {controls::Foreground::after_refusal("input error")}
-                        else if desktop {foreground.blocked(true).unwrap_or("input error")} else {"input error"}
+                        Message::Text(reply.into())
+                    }
+                    pcm=async {audio.as_mut().unwrap().recv().await},if audio.is_some()=>{
+                        match pcm {
+                            Some(bytes)=>Message::Binary(bytes),
+                            None=>{audio=None;Message::Text("audio error".into())}
+                        }
                     }
                 };
-                Message::Text(reply.into())
-            }
-            pcm=async {audio.as_mut().unwrap().recv().await},if audio.is_some()=>{
-                match pcm {
-                    Some(bytes)=>Message::Binary(bytes),
-                    None=>{audio=None;Message::Text("audio error".into())}
-                }
-            }
-        };
         if !send(&mut ws, outgoing).await {
             break;
         }
@@ -574,15 +519,12 @@ mod tests {
             admin_password: false,
             #[cfg(all(windows, feature = "native-nvenc"))]
             pad: None,
-            journal: None,
             options: Options::default(),
             origin: String::new(),
             bearer: "Bearer test".into(),
             media_ip: Ipv4Addr::LOCALHOST.into(),
             slot: Arc::new(tokio::sync::Semaphore::new(1)),
             source: Source::File,
-            #[cfg(all(windows, feature = "capture-windows"))]
-            displays: None,
             active: Mutex::new(Some(Session {
                 owner: "Bearer test".into(),
                 id: "current".into(),

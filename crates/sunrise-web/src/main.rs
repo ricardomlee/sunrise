@@ -25,8 +25,6 @@ pub use sunrise_media_engine::modes;
 #[path = "../../sunrise-media-engine/src/modes.rs"]
 pub mod modes;
 mod network;
-#[cfg(any(test, all(windows, feature = "capture-windows")))]
-mod parsec;
 mod performance;
 mod public_v6;
 mod route;
@@ -36,7 +34,6 @@ mod session;
 mod sound;
 mod stream;
 mod stream_rate;
-mod trial;
 #[cfg(all(windows, feature = "native-nvenc"))]
 mod vdd;
 mod video;
@@ -63,7 +60,6 @@ use tracing::{info, warn};
 
 const JS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/viewer.js"));
 const WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/viewer_bg.wasm"));
-const TRIAL_TIME: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 struct Session {
     owner: String,
@@ -77,15 +73,12 @@ struct Host {
     admin_password: bool,
     #[cfg(all(windows, feature = "native-nvenc"))]
     pad: Option<gamepad::xbox::Bus>,
-    journal: Option<Arc<trial::Journal>>,
     origin: String,
     bearer: String,
     media_ip: IpAddr,
     slot: Arc<Semaphore>,
     active: Mutex<Option<Session>>,
     source: video::Source,
-    #[cfg(all(windows, feature = "capture-windows"))]
-    displays: Option<parsec::managed::Client>,
     options: Options,
 }
 
@@ -119,8 +112,6 @@ fn validate_endpoint(origin: &str, ip: Ipv4Addr, ports: serve::Ports) -> Result<
 enum Mode {
     #[default]
     Normal,
-    Trial,
-    PublicGame,
     PublicDesktop,
     BenchGpu,
     BenchWindow,
@@ -130,25 +121,16 @@ enum Mode {
     BenchIddCxSplit,
     BenchIddCxGame,
     NativeVdd,
-    Parsec,
-    CheckParsec,
-    ProbeParsec,
-    ManageParsec,
-    CheckManaged,
-    ProbeManaged,
 }
 
 impl Mode {
     // These sources use a capture-only worker and support paired probes.
     fn paired_probe(self) -> bool {
-        matches!(
-            self,
-            Self::PublicGame | Self::BenchIddCxGame | Self::PublicDesktop
-        )
+        matches!(self, Self::BenchIddCxGame | Self::PublicDesktop)
     }
 
     fn pinned_game(self) -> bool {
-        matches!(self, Self::PublicGame | Self::BenchIddCxGame)
+        matches!(self, Self::BenchIddCxGame)
     }
 
     fn benchmark(self) -> bool {
@@ -163,13 +145,6 @@ impl Mode {
                 | Self::BenchIddCxGame
         )
     }
-
-    fn diagnostic(self) -> bool {
-        matches!(
-            self,
-            Self::CheckParsec | Self::ProbeParsec | Self::CheckManaged | Self::ProbeManaged
-        )
-    }
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -182,10 +157,7 @@ struct Options {
     audio: bool,
     input: bool,
     admin_input: bool,
-    kart_controls: bool,
-    game_controls: bool,
     gamepad: bool,
-    game_audio: bool,
     rtc_immediate: bool,
     mode: Mode,
 }
@@ -193,11 +165,10 @@ struct Options {
 impl Options {
     fn parse(args: impl Iterator<Item = String>) -> Result<Self> {
         let mut opts = Self::default();
-        let mut legacy_rtc_only = false;
         let mut args = args;
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--ipv6-trial" | "--ipv6-desktop" => {
+                "--ipv6-desktop" => {
                     ensure!(opts.mode == Mode::Normal, "select one source mode");
                     let ip = args
                         .next()
@@ -208,42 +179,25 @@ impl Options {
                         "expected a global unicast IPv6 address"
                     );
                     opts.public_v6 = Some(ip);
-                    opts.mode = if arg == "--ipv6-desktop" {
-                        Mode::PublicDesktop
-                    } else {
-                        Mode::PublicGame
-                    };
+                    opts.mode = Mode::PublicDesktop;
                 }
                 "--loopback-v6" => opts.loopback_v6 = true,
                 "--tailscale" => opts.remote = true,
                 "--audio" => opts.audio = true,
                 "--allow-input" => opts.input = true,
                 "--admin-input" => opts.admin_input = true,
-                "--kart-controls" => opts.kart_controls = true,
-                "--game-controls" => opts.game_controls = true,
                 "--gamepad" => opts.gamepad = true,
-                "--game-audio" => opts.game_audio = true,
                 "--rtc-immediate" => opts.rtc_immediate = true,
-                // Older trial scripts can still request the only video transport.
-                "--rtc-only" => legacy_rtc_only = true,
-                "--trial"
-                | "--bench-gpu"
+                "--bench-gpu"
                 | "--bench-window"
                 | "--bench-replay"
                 | "--bench-vdd"
                 | "--bench-iddcx"
                 | "--bench-iddcx-split"
                 | "--bench-iddcx-game"
-                | "--native-vdd"
-                | "--parsec"
-                | "--check-parsec"
-                | "--probe-parsec"
-                | "--manage-parsec"
-                | "--check-managed-parsec"
-                | "--probe-managed-parsec" => {
+                | "--native-vdd" => {
                     ensure!(opts.mode == Mode::Normal, "select one source mode");
                     opts.mode = match arg.as_str() {
-                        "--trial" => Mode::Trial,
                         "--bench-gpu" => Mode::BenchGpu,
                         "--bench-window" => Mode::BenchWindow,
                         "--bench-replay" => Mode::BenchReplay,
@@ -252,54 +206,20 @@ impl Options {
                         "--bench-iddcx-split" => Mode::BenchIddCxSplit,
                         "--bench-iddcx-game" => Mode::BenchIddCxGame,
                         "--native-vdd" => Mode::NativeVdd,
-                        "--parsec" => Mode::Parsec,
-                        "--probe-parsec" => Mode::ProbeParsec,
-                        "--manage-parsec" => Mode::ManageParsec,
-                        "--check-managed-parsec" => Mode::CheckManaged,
-                        "--probe-managed-parsec" => Mode::ProbeManaged,
-                        _ => Mode::CheckParsec,
+                        _ => unreachable!(),
                     };
                 }
-                _ => anyhow::bail!(
-                    "usage: sunrise-web [--trial] [--rtc-immediate] [--tailscale | --loopback-v6] [--audio] [--allow-input] [--parsec | --manage-parsec | --native-vdd] | --ipv6-desktop ADDRESS [--allow-input [--admin-input] [--gamepad]] [--audio] | --desktop-worker PID | --desktop-input-worker PID | --ipv6-trial ADDRESS [--kart-controls | --game-controls [--gamepad]] [--game-audio] | --check-parsec | --probe-parsec | --check-managed-parsec | --probe-managed-parsec | --bench-gpu | --bench-window | --bench-replay | --bench-vdd | --bench-iddcx | --bench-iddcx-split | --bench-iddcx-game [--kart-controls | --game-controls [--gamepad]] [--game-audio] | --bench-iddcx-worker PID [--game-pid PID] | --wake-vdd"
-                ),
+                _ => anyhow::bail!("unknown argument, see --help"),
             }
         }
         ensure!(
-            !legacy_rtc_only || opts.mode == Mode::Trial,
-            "--rtc-only requires --trial"
-        );
-        ensure!(
-            !opts.loopback_v6 || !(opts.remote || opts.mode.diagnostic()),
+            !opts.loopback_v6 || !opts.remote,
             "--loopback-v6 requires a local streaming mode"
         );
         ensure!(
-            !opts.kart_controls || matches!(opts.mode, Mode::PublicGame | Mode::BenchIddCxGame),
-            "--kart-controls requires a pinned IPv6 trial or local game benchmark"
+            !opts.gamepad || (opts.mode == Mode::PublicDesktop && opts.input),
+            "--gamepad requires a dedicated IPv6 desktop with --allow-input"
         );
-        ensure!(
-            !opts.game_controls || (opts.mode.pinned_game() && !opts.kart_controls),
-            "--game-controls requires a pinned game and cannot be combined with --kart-controls"
-        );
-        ensure!(
-            !opts.gamepad || opts.game_controls || (opts.mode == Mode::PublicDesktop && opts.input),
-            "--gamepad requires --game-controls or a dedicated IPv6 desktop with --allow-input"
-        );
-        ensure!(
-            !opts.game_audio || opts.mode.pinned_game(),
-            "--game-audio requires a pinned game"
-        );
-        if opts.mode == Mode::Trial {
-            ensure!(!opts.audio, "trial mode is silent");
-            opts.rtc_immediate = true;
-        }
-        if opts.mode == Mode::PublicGame {
-            ensure!(
-                !(opts.remote || opts.loopback_v6 || opts.input || opts.audio),
-                "the IPv6 game trial cannot expose desktop input, system audio or other interfaces"
-            );
-            opts.rtc_immediate = true;
-        }
         ensure!(
             !opts.admin_input || (opts.mode == Mode::PublicDesktop && opts.input),
             "administrator input requires --ipv6-desktop ADDRESS --allow-input"
@@ -314,7 +234,7 @@ impl Options {
         if opts.mode == Mode::NativeVdd {
             opts.rtc_immediate = true;
         }
-        if opts.mode.diagnostic() || opts.mode.benchmark() {
+        if opts.mode.benchmark() {
             ensure!(
                 !(opts.remote || opts.audio || opts.input),
                 "run the local test alone"
@@ -433,9 +353,8 @@ fn main() -> Result<()> {
     #[cfg(all(windows, feature = "native-nvenc"))]
     if matches!(
         env::args().nth(1).as_deref(),
-        Some("--bench-iddcx-worker" | "--ipv6-trial-worker" | "--desktop-worker")
+        Some("--bench-iddcx-worker" | "--desktop-worker")
     ) {
-        let trial = env::args().nth(1).as_deref() == Some("--ipv6-trial-worker");
         let desktop = env::args().nth(1).as_deref() == Some("--desktop-worker");
         let mut args = env::args().skip(2);
         let host = args.next().context("missing local host PID")?.parse()?;
@@ -445,7 +364,7 @@ fn main() -> Result<()> {
             _ => anyhow::bail!("expected --game-pid PID"),
         };
         ensure!(args.next().is_none(), "extra worker arguments");
-        return vdd::split::worker(host, game, trial, desktop);
+        return vdd::split::worker(host, game, desktop);
     }
     let options = Options::parse(env::args().skip(1))?;
     #[cfg(all(windows, feature = "native-nvenc"))]
@@ -457,16 +376,6 @@ fn main() -> Result<()> {
 
 #[tokio::main]
 async fn run_web(options: Options) -> Result<()> {
-    if options.mode.diagnostic() {
-        #[cfg(all(windows, feature = "capture-windows"))]
-        return match options.mode {
-            Mode::CheckManaged => parsec::managed::check(),
-            Mode::ProbeManaged => parsec::managed::probe(),
-            _ => parsec::check(options.mode == Mode::ProbeParsec),
-        };
-        #[cfg(not(all(windows, feature = "capture-windows")))]
-        anyhow::bail!("Parsec VDD needs Windows with capture-windows enabled");
-    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -477,12 +386,7 @@ async fn run_web(options: Options) -> Result<()> {
         !JS.is_empty() && WASM.starts_with(b"\0asm"),
         "viewer not embedded. Build using scripts/build-web.ps1"
     );
-    if options.input
-        || options.kart_controls
-        || options.game_controls
-        || options.game_audio
-        || options.mode == Mode::PublicDesktop
-    {
+    if options.input || options.mode == Mode::PublicDesktop {
         // Select per-monitor DPI awareness before discovering any displays.
         controls::initialize()?;
     }
@@ -511,27 +415,11 @@ async fn run_web(options: Options) -> Result<()> {
     let admin_password = options.admin_input && controls::broker::prepare()?;
     #[cfg(not(all(windows, feature = "native-nvenc")))]
     let admin_password = false;
-    #[cfg(all(windows, feature = "native-nvenc"))]
-    if options.kart_controls || options.game_controls || options.game_audio {
-        vdd::split::game_target(options.kart_controls)?;
-    }
-    #[cfg(all(windows, feature = "capture-windows"))]
-    let mut manager = if options.mode == Mode::ManageParsec {
-        Some(parsec::managed::start()?)
-    } else {
-        None
-    };
     ensure!(
-        !source.is_file()
-            || !(options.input
-                || options.audio
-                || options.game_controls
-                || options.game_audio
-                || options.kart_controls),
+        !source.is_file() || !(options.input || options.audio),
         "file replay cannot access input or system audio"
     );
-    let trial = matches!(options.mode, Mode::Trial | Mode::PublicGame);
-    let ports = if trial { serve::TRIAL } else { serve::NORMAL };
+    let ports = serve::NORMAL;
     let mut bind: SocketAddr = ports.local.parse()?;
     if options.mode.benchmark() {
         bind.set_port(0);
@@ -545,12 +433,6 @@ async fn run_web(options: Options) -> Result<()> {
     let listener = TcpListener::bind(bind)
         .await
         .with_context(|| format!("{bind} unavailable"))?;
-    let journal = trial
-        .then(|| trial::Journal::create(std::path::Path::new("target/sunrise-trials")))
-        .transpose()
-        .context("cannot create the local trial report")?;
-    // Absolute deadline for this host, shared by every viewer and reconnect.
-    let expires = tokio::time::Instant::now() + TRIAL_TIME;
     let endpoint = serve::Endpoint::new(options.remote, ports)?;
     validate_endpoint(&endpoint.origin, endpoint.ip, ports)?;
     let site = env::var_os("SUNRISE_DOMAIN")
@@ -563,7 +445,7 @@ async fn run_web(options: Options) -> Result<()> {
     let (origin, media_ip) = if let Some(site) = &site {
         ensure!(
             options.mode == Mode::PublicDesktop
-                || (source.is_file() && options.loopback_v6 && bind.ip().is_loopback() && !trial),
+                || (source.is_file() && options.loopback_v6 && bind.ip().is_loopback()),
             "SUNRISE_DOMAIN requires an IPv6 desktop or isolated IPv6 file test"
         );
         (
@@ -591,15 +473,12 @@ async fn run_web(options: Options) -> Result<()> {
             .transpose()?,
         #[cfg(all(windows, feature = "native-nvenc"))]
         pad,
-        journal,
         origin: origin.clone(),
         media_ip,
         bearer: format!("Bearer {secret}"),
         slot: Arc::new(Semaphore::new(1)),
         active: Mutex::new(None),
         source,
-        #[cfg(all(windows, feature = "capture-windows"))]
-        displays: manager.as_ref().map(|m| m.client.clone()),
         options,
     });
     str0m::crypto::from_feature_flags().install_process_default();
@@ -607,20 +486,10 @@ async fn run_web(options: Options) -> Result<()> {
     let app = Router::new()
         .route("/",get(move || async move {
             let base = include_str!("../public/index.html");
-            let page = if options.kart_controls {
-                std::borrow::Cow::Owned(base.replacen("Sunrise · 远程桌面", "Sunrise · SuperTuxKart", 1)
-                    .replacen("连接到桌面", "SuperTuxKart", 1))
-            } else if options.game_controls {
-                std::borrow::Cow::Owned(base.replacen("Sunrise · 远程桌面", "Sunrise · 游戏串流", 1)
-                    .replacen("连接到桌面", "连接到游戏", 1))
-            } else { std::borrow::Cow::Borrowed(base) };
+let page=base;
             if named {
                 let flags=if options.mode==Mode::PublicDesktop {" data-vdd data-paired-probe data-desktop"}else{""};
                 Html(page.replacen("id=\"app\"", &format!("id=\"app\" data-passkey{flags}"),1)).into_response()
-            } else if trial {
-                let remaining = expires.saturating_duration_since(tokio::time::Instant::now()).as_millis();
-                let vdd = if options.mode.paired_probe() { " data-vdd data-paired-probe" } else { "" };
-                Html(page.replacen("id=\"app\"", &format!("id=\"app\" data-trial-ms=\"{remaining}\"{vdd}"),1)).into_response()
             } else if options.mode==Mode::PublicDesktop {
                 Html(page.replacen("id=\"app\"", "id=\"app\" data-vdd data-paired-probe data-desktop",1)).into_response()
             } else if options.mode.paired_probe() {
@@ -656,9 +525,6 @@ async fn run_web(options: Options) -> Result<()> {
             r
         }))
         .with_state(host.clone());
-    if trial {
-        println!("Sunrise 120 fps trial | auto-stop in 15 minutes | Ctrl+C to end now");
-    }
     if named {
         println!("Sunrise Passkey {origin}/");
         let weak = Arc::downgrade(&host);
@@ -677,13 +543,8 @@ async fn run_web(options: Options) -> Result<()> {
     } else {
         // Private console only. Do not put this link in tracing or access logs.
         println!(
-            "Sunrise Web   |   input={}   |   kart={}   |   game={}   |   xbox={}   |   game audio={}   |   speaker audio={}   |   {source:?}   |   Ctrl+C to close\nPrivate link (valid until exit)\n{origin}/#{secret}",
-            options.input,
-            options.kart_controls,
-            options.game_controls,
-            options.gamepad,
-            options.game_audio,
-            options.audio
+            "Sunrise Web | input={} | xbox={} | speaker audio={} | {source:?} | Ctrl+C to close\nPrivate link (valid until exit)\n{origin}/#{secret}",
+            options.input, options.gamepad, options.audio
         );
     }
     // Small WebSocket replies (including frame IDs) should not wait for an
@@ -708,19 +569,8 @@ async fn run_web(options: Options) -> Result<()> {
     tokio::select! {
         r=serving=>r?,
         r=endpoint.wait()=>r?,
-        _=tokio::time::sleep_until(expires), if trial => info!("trial ended"),
     }
-    // Revoke the session before removing the virtual output on Ctrl+C.
     drop(host.active.lock().unwrap().take());
-    if trial {
-        // The listener is gone. Give the media task a chance to flush the last interval.
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), host.slot.acquire()).await;
-    }
-    #[cfg(all(windows, feature = "capture-windows"))]
-    if let Some(owner) = &mut manager {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), host.slot.acquire()).await;
-        owner.shutdown()?;
-    }
     Ok(())
 }
 
@@ -767,8 +617,6 @@ async fn offer(
     let stream = host.stream(&h)?;
     let port = if host.options.mode.benchmark() {
         0
-    } else if host.options.mode == Mode::Trial {
-        serve::TRIAL.udp
     } else {
         serve::NORMAL.udp
     };
@@ -778,13 +626,12 @@ async fn offer(
         None
     };
     let socket = if pinned.is_some() {
-        // The public trial has exactly one authorized media port.
+        // The public desktop has exactly one authorized media port.
         UdpSocket::bind(SocketAddr::new(host.media_ip, public_v6::PORT)).await
     } else {
         media_socket(host.media_ip, port).await
     }
     .map_err(|e| {
-        stream.stats.event("udp_bind_failed");
         warn!("cannot bind media socket: {e}");
         StatusCode::SERVICE_UNAVAILABLE
     })?;
@@ -797,10 +644,7 @@ async fn offer(
         host.options.mode.paired_probe() && stream.stats.game,
         stream.stats.network.is_some(),
     )
-    .map_err(|_| {
-        stream.stats.event("offer_rejected");
-        StatusCode::UNPROCESSABLE_ENTITY
-    })?;
+    .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
     // Bind the clock check to this lease before the companion can attach.
     // A host clock correction says nothing about an off-machine browser.
     stream.stats.local_viewer.store(
@@ -875,10 +719,7 @@ impl Host {
             return Err(StatusCode::NOT_IMPLEMENTED);
         }
         if (self.options.mode.benchmark()
-            || matches!(
-                self.options.mode,
-                Mode::NativeVdd | Mode::PublicGame | Mode::PublicDesktop
-            ))
+            || matches!(self.options.mode, Mode::NativeVdd | Mode::PublicDesktop))
             && !quality.game()
         {
             return Err(StatusCode::BAD_REQUEST);
@@ -886,14 +727,7 @@ impl Host {
         let desktop =
             network::Settings::from_headers(headers, self.options.mode == Mode::PublicDesktop)
                 .map_err(|_| StatusCode::BAD_REQUEST)?;
-        let report = self.journal.as_ref().map(|log| log.connection(quality));
-        let stream = video::Stream::configured(self.source, quality, report, desktop);
-        #[cfg(all(windows, feature = "capture-windows"))]
-        let stream = {
-            let mut stream = stream;
-            stream.displays = self.displays.clone();
-            stream
-        };
+        let stream = video::Stream::configured(self.source, quality, desktop);
         Ok(stream)
     }
 
@@ -922,9 +756,6 @@ impl Host {
     ) -> Result<String, StatusCode> {
         let dedicated = stats.game;
         let id = hex::encode(rand::random::<[u8; 16]>());
-        if let Some(log) = &stats.trial {
-            log.bind(&id);
-        }
         let (tx, rx) = oneshot::channel();
         let mut active = self.active.lock().unwrap();
         if !self.permits(owner) {
@@ -941,26 +772,7 @@ impl Host {
         let host = self.clone();
         let session = async move {
             let _guard = guard;
-            let periodic = async {
-                if let Some(log) = &stats.trial {
-                    loop {
-                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                        if stats.game {
-                            log.route(host.route(&stats));
-                        }
-                        log.sample("sample");
-                    }
-                }
-                std::future::pending::<()>().await
-            };
-            let end = tokio::select! {
-                _=rx=>{info!("viewer stopped"); "stopped"},
-                res=task=>if let Err(e)=res{warn!("stream ended: {e:#}"); "error"}else{"ended"},
-                _=periodic=>unreachable!(),
-            };
-            if let Some(log) = &stats.trial {
-                log.sample(end);
-            }
+            tokio::select! {_=rx=>info!("viewer stopped"), res=task=>if let Err(e)=res{warn!("stream ended: {e:#}");}}
             host.active.lock().unwrap().take();
         };
         if dedicated {
@@ -1010,9 +822,6 @@ async fn stop(
         .lock()
         .unwrap()
         .take_if(|s| s.id == id && s.owner == bearer(&h));
-    if let Some(journal) = &host.journal {
-        journal.stop_reason(&id, &h);
-    }
     if let Some(session) = session {
         // A media handoff releases the old capture, but keeps its display warm.
         if h.get("x-sunrise-reconnect").is_none_or(|v| v != "1") {
@@ -1036,13 +845,10 @@ mod tests {
     fn packaged_host_accepts_only_desktop_and_operator_commands() {
         for args in [
             &[][..],
-            &["--trial"],
             &["--bench-iddcx-worker", "123"],
-            &["--ipv6-trial", "::1"],
             &["--ipv6-desktop", "::1", "--rtc-immediate"],
             &["--ipv6-desktop", "::1", "--tailscale"],
             &["--desktop-worker", "123", "--game-pid", "123"],
-            &["--parsec"],
         ] {
             assert!(!super::desktop_command(args));
         }
@@ -1106,74 +912,11 @@ mod tests {
                 ..Default::default()
             })
         } else {
-            vdd::split::worker(role.parse()?, None, false, true)
+            vdd::split::worker(role.parse()?, None, true)
         }
     }
     #[test]
-    fn pinned_controller_requires_separate_grants() {
-        let parse = |args: &[&str]| Options::parse(args.iter().map(|s| s.to_string()));
-        for mut args in [
-            vec!["--ipv6-trial", "2408:abcd::12"],
-            vec!["--bench-iddcx-game"],
-        ] {
-            assert!(parse(&[args.as_slice(), &["--gamepad"]].concat()).is_err());
-            let sound_only = parse(&[args.as_slice(), &["--game-audio"]].concat()).unwrap();
-            assert!(
-                sound_only.game_audio
-                    && !sound_only.audio
-                    && !sound_only.input
-                    && !sound_only.game_controls
-            );
-            args.push("--game-controls");
-            let opts = parse(&args).unwrap();
-            assert!(opts.game_controls && !opts.gamepad && !opts.input);
-            args.push("--gamepad");
-            assert!(parse(&args).unwrap().gamepad);
-            args.push("--game-audio");
-            let opt = parse(&args).unwrap();
-            assert!(opt.game_audio && !opt.audio && opt.gamepad && !opt.input);
-            for bad in ["--allow-input", "--kart-controls", "--tailscale", "--audio"] {
-                assert!(parse(&[args.as_slice(), &[bad]].concat()).is_err());
-            }
-        }
-        for mode in [
-            "--native-vdd",
-            "--trial",
-            "--loopback-v6",
-            "--bench-iddcx-split",
-        ] {
-            assert!(parse(&[mode, "--game-controls"]).is_err());
-            assert!(parse(&[mode, "--gamepad"]).is_err());
-            assert!(parse(&[mode, "--game-audio"]).is_err());
-        }
-    }
-    #[test]
-    fn kart_controls_require_explicit_game_mode_and_never_allow_desktop_control() {
-        let parse = |args: &[&str]| Options::parse(args.iter().map(|s| s.to_string()));
-        for mut args in [
-            vec!["--ipv6-trial", "2408:abcd::12"],
-            vec!["--bench-iddcx-game"],
-        ] {
-            assert!(!parse(&args).unwrap().kart_controls);
-            args.push("--kart-controls");
-            let opt = parse(&args).unwrap();
-            assert!(opt.kart_controls && !opt.input && !opt.audio);
-            for bad in ["--allow-input", "--audio", "--tailscale"] {
-                assert!(parse(&[args.as_slice(), &[bad]].concat()).is_err());
-            }
-        }
-        for mode in [
-            "--trial",
-            "--native-vdd",
-            "--bench-iddcx-split",
-            "--loopback-v6",
-        ] {
-            assert!(parse(&[mode, "--kart-controls"]).is_err());
-        }
-    }
-
-    #[test]
-    fn dedicated_desktop_and_trial_are_distinct_host_grants() {
+    fn dedicated_desktop_has_explicit_grants() {
         let parse = |args: &[&str]| Options::parse(args.iter().map(|s| s.to_string()));
         let base = ["--ipv6-desktop", "2408:abcd::12"];
         let view = parse(&base).unwrap();
@@ -1190,18 +933,12 @@ mod tests {
                 .admin_input
         );
         assert!(parse(&["--allow-input", "--admin-input"]).is_err());
-        assert!(parse(&["--ipv6-trial", "2408:abcd::12", "--admin-input"]).is_err());
         for flag in [
             "--admin-input",
             "--tailscale",
             "--loopback-v6",
-            "--rtc-only",
-            "--trial",
             "--native-vdd",
-            "--kart-controls",
             "--gamepad",
-            "--game-controls",
-            "--game-audio",
         ] {
             assert!(parse(&[base.as_slice(), &[flag]].concat()).is_err());
         }
@@ -1216,50 +953,11 @@ mod tests {
             assert!(parse(&["--ipv6-desktop", invalid]).is_err());
         }
     }
-    #[test]
-    fn public_trial_is_an_explicit_isolated_game_mode() {
-        let parse = |args: &[&str]| Options::parse(args.iter().map(|s| s.to_string()));
-        let ip = "2408:abcd::12";
-        let opts = parse(&["--ipv6-trial", ip]).unwrap();
-        assert_eq!(opts.mode, Mode::PublicGame);
-        assert_eq!(opts.public_v6, Some(ip.parse().unwrap()));
-        assert!(opts.rtc_immediate && !opts.remote && !opts.input && !opts.audio);
-        for bad in [
-            "::",
-            "::1",
-            "::ffff:127.0.0.1",
-            "fd7a:115c:a1e0::1",
-            "fe80::1",
-            "ff02::1",
-            "2001:db8::1",
-            "2001:0::1",
-            "2002::1",
-            "example.org",
-        ] {
-            assert!(parse(&["--ipv6-trial", bad]).is_err());
-        }
-        assert!(parse(&["--ipv6-trial"]).is_err());
-        for flag in [
-            "--tailscale",
-            "--loopback-v6",
-            "--trial",
-            "--native-vdd",
-            "--allow-input",
-            "--audio",
-            "--bench-iddcx-game",
-            "--rtc-only",
-        ] {
-            assert!(parse(&["--ipv6-trial", ip, flag]).is_err());
-            assert!(parse(&[flag, "--ipv6-trial", ip]).is_err());
-        }
-    }
     #[tokio::test]
     async fn ipv6_loopback_is_local_only_including_port_fallback() {
-        for other in ["--tailscale", "--probe-parsec"] {
-            assert!(
-                Options::parse(["--loopback-v6", other].into_iter().map(String::from)).is_err()
-            );
-        }
+        let other = "--tailscale";
+        assert!(Options::parse(["--loopback-v6", other].into_iter().map(String::from)).is_err());
+
         let options = Options::parse(
             ["--loopback-v6", "--bench-iddcx-game"]
                 .into_iter()
@@ -1279,12 +977,7 @@ mod tests {
 
     #[test]
     fn no_implicit_control_or_audio() {
-        for flags in [
-            vec![],
-            vec!["--tailscale"],
-            vec!["--tailscale", "--parsec"],
-            vec!["--tailscale", "--manage-parsec"],
-        ] {
+        for flags in [vec![], vec!["--tailscale"]] {
             let opts = Options::parse(flags.into_iter().map(String::from)).unwrap();
             assert!(!opts.input && !opts.audio);
         }
@@ -1295,67 +988,11 @@ mod tests {
         assert!(Options::parse(["--input".into()].into_iter()).is_err());
     }
     #[test]
-    fn managed_screen_can_explicitly_enable_control_without_audio() {
-        let options = Options::parse(
-            ["--manage-parsec", "--tailscale", "--allow-input"]
-                .into_iter()
-                .map(String::from),
-        )
-        .unwrap();
-        assert_eq!(options.mode, Mode::ManageParsec);
-        assert!(options.remote && options.input && !options.audio);
-    }
-    #[test]
-    fn trial_has_an_independent_endpoint_and_explicit_input() {
-        let trial = Options::parse(["--trial".into()].into_iter()).unwrap();
-        assert!(trial.mode == Mode::Trial && trial.rtc_immediate);
-        assert!(Options::parse(["--rtc-only".into()].into_iter()).is_err());
-        let strict = Options::parse(["--trial".into(), "--rtc-only".into()].into_iter()).unwrap();
-        assert_eq!(strict.mode, Mode::Trial);
-        assert!(!strict.input && !strict.audio && !strict.remote);
-        assert!(!trial.audio && !trial.input && !trial.remote);
-        let remote = Options::parse(
-            ["--trial", "--tailscale", "--allow-input"]
-                .into_iter()
-                .map(String::from),
-        )
-        .unwrap();
-        assert!(remote.remote && remote.input && !remote.audio);
-        for flag in [
-            "--audio",
-            "--parsec",
-            "--manage-parsec",
-            "--bench-replay",
-            "--trial",
-        ] {
-            assert!(Options::parse(["--trial".into(), flag.into()].into_iter()).is_err());
-        }
-        assert_eq!(TRIAL_TIME.as_secs(), 900);
-        assert!(
-            validate_endpoint("http://127.0.0.1:18092", Ipv4Addr::LOCALHOST, serve::TRIAL).is_ok()
-        );
-        for port in [8444, 8445] {
-            let url = format!("https://pc.example.ts.net:{port}");
-            let ip = Ipv4Addr::new(100, 88, 0, 1);
-            assert_eq!(
-                validate_endpoint(&url, ip, serve::TRIAL).is_ok(),
-                port == 8445
-            );
-            assert_eq!(
-                validate_endpoint(&url, ip, serve::NORMAL).is_ok(),
-                port == 8444
-            );
-        }
-    }
-    #[test]
     fn native_vdd_is_an_explicit_game_source_and_defaults_to_view_only() {
         let opts = Options::parse(["--native-vdd".into()].into_iter()).unwrap();
         assert_eq!(opts.mode, Mode::NativeVdd);
         assert!(opts.rtc_immediate && !opts.mode.benchmark());
         assert!(!opts.input && !opts.audio && !opts.remote);
-        for other in ["--trial", "--parsec", "--manage-parsec", "--rtc-only"] {
-            assert!(Options::parse(["--native-vdd".into(), other.into()].into_iter()).is_err());
-        }
         #[cfg(not(all(windows, feature = "native-nvenc")))]
         assert!(video::Source::configured(opts.mode).is_err());
     }
@@ -1372,7 +1009,7 @@ mod tests {
             "--bench-iddcx-game",
         ] {
             let mode = Options::parse([flag.into()].into_iter()).unwrap().mode;
-            assert!(mode.benchmark() && !mode.diagnostic());
+            assert!(mode.benchmark());
             let opts = Options::parse([flag.into(), "--rtc-immediate".into()].into_iter()).unwrap();
             assert!(opts.rtc_immediate && opts.mode == mode);
             assert!(!opts.remote && !opts.audio && !opts.input);
@@ -1380,8 +1017,6 @@ mod tests {
                 "--tailscale",
                 "--allow-input",
                 "--audio",
-                "--parsec",
-                "--manage-parsec",
                 "--bench-window",
                 "--bench-vdd",
                 "--bench-iddcx",
@@ -1401,30 +1036,6 @@ mod tests {
             }
         }
     }
-    #[test]
-    fn display_checks_are_local_only() {
-        for flag in [
-            "--check-parsec",
-            "--probe-parsec",
-            "--check-managed-parsec",
-            "--probe-managed-parsec",
-        ] {
-            let mode = Options::parse([flag.into()].into_iter()).unwrap().mode;
-            assert!(mode.diagnostic());
-            for other in [
-                "--tailscale",
-                "--audio",
-                "--allow-input",
-                "--parsec",
-                "--manage-parsec",
-                flag,
-            ] {
-                assert!(Options::parse([flag.into(), other.into()].into_iter()).is_err());
-            }
-        }
-        let opts = Options::parse(["--parsec".into(), "--tailscale".into()].into_iter()).unwrap();
-        assert!(opts.remote && opts.mode == Mode::Parsec);
-    }
     #[tokio::test]
     async fn only_current_authenticated_stop_can_end_a_display_lease() {
         use std::sync::atomic::Ordering;
@@ -1434,15 +1045,12 @@ mod tests {
             admin_password: false,
             #[cfg(all(windows, feature = "native-nvenc"))]
             pad: None,
-            journal: None,
             origin: "http://localhost".into(),
             bearer: "Bearer test".into(),
             media_ip: Ipv4Addr::LOCALHOST.into(),
             slot: Arc::new(Semaphore::new(1)),
             active: Mutex::new(None),
             source: video::Source::File,
-            #[cfg(all(windows, feature = "capture-windows"))]
-            displays: None,
             options: Options::default(),
         });
         for (handoff, finish) in [(Some("1"), false), (None, true), (Some("0"), true)] {

@@ -146,7 +146,6 @@ fn install_lock(app: &Rc<App>) -> JsResult<()> {
 
 pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
     install_lock(app)?;
-    install_kart(app)?;
     keyboard::install(app)?;
     let stage = element("stage");
     let a = app.clone();
@@ -165,7 +164,7 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
         let gesture = gesture.clone();
         listen(&stage, name, move |evt| {
             let r = &a.remote;
-            if !r.controlling.get() || r.locked.get() || r.kart.get() {
+            if !r.controlling.get() || r.locked.get() {
                 return;
             }
             let e: PointerEvent = evt.unchecked_into();
@@ -271,7 +270,7 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
     let a = app.clone();
     listen(&stage, "wheel", move |evt| {
         let r = &a.remote;
-        if !r.controlling.get() || r.kart.get() {
+        if !r.controlling.get() {
             return;
         }
         let e: WheelEvent = evt.unchecked_into();
@@ -327,19 +326,10 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
                 r.release();
                 return;
             }
-            // A modifier pressed after the accelerator must not swallow its release.
-            if (e.meta_key() && !(r.kart.get() && name == "keyup")) || e.code().starts_with("Meta")
-            {
+            if e.meta_key() || e.code().starts_with("Meta") {
                 return;
             }
             e.prevent_default();
-            if r.kart.get() {
-                let physical = e.code();
-                if let Some(key) = kart_key(&physical) {
-                    r.drive(physical, key, name == "keydown");
-                }
-                return;
-            }
             r.action(&format!("key {} {}", e.code(), u8::from(name == "keydown")));
         })?;
     }
@@ -390,94 +380,5 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
             a.remote.pause();
         }
     })?;
-    Ok(())
-}
-
-const PAD: [&str; 8] = [
-    "ArrowLeft",
-    "ArrowRight",
-    "ArrowUp",
-    "ArrowDown",
-    "KeyN",
-    "KeyV",
-    "Backspace",
-    "Space",
-];
-
-fn kart_key(code: &str) -> Option<&'static str> {
-    match code {
-        "KeyW" => Some("ArrowUp"),
-        "KeyA" => Some("ArrowLeft"),
-        "KeyS" => Some("ArrowDown"),
-        "KeyD" => Some("ArrowRight"),
-        "KeyB" => Some("KeyB"),
-        _ => PAD.into_iter().find(|&key| key == code),
-    }
-}
-
-impl companion::Remote {
-    pub(super) fn clear_driving(&self) {
-        self.driving.borrow_mut().clear();
-        for key in PAD {
-            let _ = element(&format!("kart-{key}")).set_attribute("aria-pressed", "false");
-        }
-        show("kart-pad", false);
-    }
-
-    // Keyboard aliases and simultaneous touches can hold the same pedal.
-    // Send only the first press and the final release for a logical key.
-    fn drive(&self, source: String, key: &'static str, down: bool) {
-        let mut held = self.driving.borrow_mut();
-        let before = held.iter().any(|(_, k)| *k == key);
-        if down {
-            if held.iter().any(|(id, _)| *id == source) {
-                return;
-            }
-            held.push((source, key));
-        } else {
-            held.retain(|(id, k)| *id != source || *k != key);
-        }
-        let after = held.iter().any(|(_, k)| *k == key);
-        drop(held);
-        if before != after {
-            if key != "KeyB" {
-                let _ = element(&format!("kart-{key}"))
-                    .set_attribute("aria-pressed", if after { "true" } else { "false" });
-            }
-            self.action(&format!("key {key} {}", u8::from(after)));
-        }
-    }
-}
-
-fn install_kart(app: &Rc<App>) -> JsResult<()> {
-    for key in PAD {
-        let target = element(&format!("kart-{key}"));
-        for name in [
-            "pointerdown",
-            "pointerup",
-            "pointercancel",
-            "lostpointercapture",
-        ] {
-            let remote = app.remote.clone();
-            let button = target.clone();
-            listen(&target, name, move |ev| {
-                if !remote.kart.get() || !remote.controlling.get() {
-                    return;
-                }
-                let e: PointerEvent = ev.unchecked_into();
-                e.prevent_default();
-                e.stop_propagation();
-                let id = e.pointer_id();
-                let down = name == "pointerdown";
-                if down {
-                    if e.button() != 0 || button.set_pointer_capture(id).is_err() {
-                        return;
-                    }
-                    let _ = element("stage").unchecked_into::<HtmlElement>().focus();
-                }
-                remote.drive(format!("pointer{id}"), key, down);
-            })?;
-        }
-    }
     Ok(())
 }

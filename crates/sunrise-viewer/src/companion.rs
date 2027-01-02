@@ -91,12 +91,9 @@ pub(super) struct Remote {
     wire: RefCell<Option<Wire>>,
     player: RefCell<Option<Player>>,
     pub(super) controlling: Cell<bool>,
-    pub(super) kart: Cell<bool>,
     pub(super) desktop: Cell<bool>,
     pub(super) keyboard: keyboard::Keyboard,
     pub(super) pad: gamepad::Pad,
-    game_audio: Cell<bool>,
-    pub(super) driving: RefCell<Vec<(String, &'static str)>>,
     pub(super) allow_lock: Cell<bool>,
     pub(super) locked: Cell<bool>,
     requested: Cell<bool>,
@@ -245,9 +242,6 @@ impl Remote {
         if doc().pointer_lock_element() == Some(element("stage")) {
             doc().exit_pointer_lock();
         }
-        if self.kart.get() {
-            self.clear_driving();
-        }
         self.pad.stop();
         element("stage").set_class_name("");
     }
@@ -265,9 +259,7 @@ impl Remote {
         toggle(
             "control",
             false,
-            if self.kart.get() {
-                "启用驾驶"
-            } else if self.trusted_input.get() {
+            if self.trusted_input.get() {
                 "启用管理员控制"
             } else {
                 "启用控制"
@@ -358,7 +350,6 @@ impl Remote {
         self.monitor.reset();
         self.ready.set(false);
         self.release();
-        self.kart.set(false);
         self.desktop.set(false);
         self.admin_available.set(false);
         self.admin_password.set(false);
@@ -371,7 +362,6 @@ impl Remote {
             .unchecked_into::<HtmlInputElement>()
             .set_value("");
         self.pad.enabled.set(false);
-        self.game_audio.set(false);
         self.bytes.set(None);
         self.rtt.set(None);
         self.media_progress.set(None);
@@ -439,9 +429,6 @@ impl Remote {
                     self.send(&format!("preference {}", display::preference()));
                 }
                 self.last_response.set(now());
-                let kart = *input == "kart";
-                self.kart.set(kart);
-                let game = matches!(*input, "xbox" | "game");
                 let password = matches!(*input, "desktop-password" | "desktop-password-xbox");
                 self.input_memory(false, false);
                 if password {
@@ -479,20 +466,15 @@ impl Remote {
                 self.desktop.set(desktop);
                 self.pad.enabled.set(matches!(
                     *input,
-                    "xbox" | "desktop-xbox" | "desktop-admin-xbox" | "desktop-password-xbox"
+                    "desktop-xbox" | "desktop-admin-xbox" | "desktop-password-xbox"
                 ));
-                let input = *input == "1" || kart || game || desktop;
+                let input = *input == "1" || desktop;
                 if desktop {
                     self.allow_lock.set(game_mode());
                     text("source", "Sunrise 桌面");
                 }
-                toggle("control", false, if kart { "启用驾驶" } else { "启用控制" });
-                if kart || game {
-                    self.allow_lock.set(false);
-                    text("source", if kart { "SuperTuxKart" } else { "游戏串流" });
-                }
-                self.game_audio.set(*audio == "game");
-                let audio = *audio == "1" || self.game_audio.get();
+                toggle("control", false, "启用控制");
+                let audio = *audio == "1";
                 show("control", input);
                 show("full-control", input);
                 show("readonly", !input);
@@ -504,24 +486,16 @@ impl Remote {
                 } else if self.player.borrow().is_some() {
                     self.send("audio on");
                 }
-                let controls = if kart {
-                    "仅限赛车 · 方向键或 WASD 驾驶，V 漂移，N 氮气，空格使用道具，退格救援。"
-                } else if desktop && self.pad.enabled.get() {
+                let controls = if desktop && self.pad.enabled.get() {
                     "启用控制后，点「输入」查看手柄状态或发送快捷键。按手柄任意键接入，或选「切到触屏」。"
                 } else if desktop {
                     "启用控制后可用键鼠和触屏。Esc 暂停，Shift + Esc 退出。"
-                } else if self.pad.enabled.get() {
-                    "启用控制后可用键鼠。外接手柄按任意键识别，触屏手柄可切换到外接。Esc 释放控制。"
-                } else if game {
-                    "启用控制后，键鼠仅发送到游戏窗口。Esc 释放控制。"
                 } else if input {
                     "启用控制后可以点按、拖动或使用键鼠。Esc 释放控制。"
                 } else {
                     "仅查看。主机未开启键鼠控制。"
                 };
-                let speakers = if self.game_audio.get() {
-                    "仅播放游戏及其子进程的声音。"
-                } else if audio {
+                let speakers = if audio {
                     "可播放主机系统声音。"
                 } else {
                     "主机未开启声音。"
@@ -622,7 +596,6 @@ impl Remote {
                     && (*mode == "admin") == self.admin_requested.get() =>
             {
                 self.controlling.set(true);
-                let kart = self.kart.get();
                 let admin = *mode == "admin";
                 text(
                     "resume-control",
@@ -637,14 +610,11 @@ impl Remote {
                     true,
                     if admin {
                         "释放管理员控制"
-                    } else if kart {
-                        "退出驾驶"
                     } else {
                         "释放控制"
                     },
                 );
                 element("stage").set_class_name("controlling");
-                show("kart-pad", kart);
                 show("keys", self.desktop.get());
                 if self.pad.enabled.get() {
                     self.pad.start(self.desktop.get());
@@ -656,8 +626,6 @@ impl Remote {
                 }
                 self.notify(if admin {
                     "已启用管理员控制 · Esc 暂停 · Shift + Esc 退出"
-                } else if kart {
-                    "方向键或 WASD 驾驶 · Esc 退出驾驶"
                 } else if self.desktop.get() && self.pad.enabled.get() {
                     "已启用控制 · 在「输入」查看手柄或发送快捷键 · Esc 暂停"
                 } else if self.desktop.get() {
@@ -703,9 +671,6 @@ impl Remote {
                     self.update_admin_button();
                     self.grant_denied("尝试过于频繁，请在倒计时结束后重试。");
                 }
-            }
-            ["input", "tray"] if self.desktop.get() && self.controlling.get() => {
-                self.notify("这个通知图标的菜单可能锁住鼠标，已拦截右键。控制仍可用。");
             }
             ["input", "protected", "menu"] if self.desktop.get() => {
                 let help =
@@ -773,11 +738,7 @@ impl Remote {
             }
             ["audio", "error"] => {
                 self.mute();
-                self.notify(if self.game_audio.get() {
-                    "游戏声音暂不可用，已静音。"
-                } else {
-                    "主机音频不可用，请检查默认播放设备是否为 48 kHz 双声道。"
-                });
+                self.notify("主机音频不可用，请检查默认播放设备是否为 48 kHz 双声道。");
             }
             ["denied"] => {
                 self.release();

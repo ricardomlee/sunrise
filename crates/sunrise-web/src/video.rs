@@ -33,10 +33,6 @@ pub enum Source {
     },
     #[cfg(all(windows, feature = "capture-windows"))]
     FfmpegNvenc,
-    #[cfg(all(windows, feature = "capture-windows"))]
-    Parsec(crate::parsec::Binding),
-    #[cfg(all(windows, feature = "capture-windows"))]
-    Managed,
 }
 
 /// An allowlist keeps arbitrary encoder arguments out of the HTTP interface.
@@ -44,15 +40,9 @@ pub enum Source {
 pub enum Quality {
     #[default]
     Host,
-    Saver,
-    Balanced,
-    Sharp,
-    Smooth,
-    Game60,
-    Game120,
-    Detail720,
-    Detail900,
-    Detail1080,
+    Local {
+        fps: u32,
+    },
     Native {
         mode: crate::modes::Mode,
         direct: bool,
@@ -67,7 +57,15 @@ impl Quality {
         desktop: bool,
     ) -> Option<Self> {
         let Some(hz) = hz else {
-            return Self::requested(profile, resolution, desktop);
+            if resolution.is_some() || desktop {
+                return None;
+            }
+            return match profile {
+                b"host" | b"balanced" => Some(Self::Host),
+                b"game60" => Some(Self::Local { fps: 60 }),
+                b"game120" => Some(Self::Local { fps: 120 }),
+                _ => None,
+            };
         };
         if !desktop {
             return None;
@@ -86,21 +84,8 @@ impl Quality {
         Some(Self::Native { mode, direct, fps })
     }
 
-    pub fn requested(profile: &[u8], resolution: Option<&[u8]>, desktop: bool) -> Option<Self> {
-        match (desktop, profile, resolution) {
-            (true, b"detail60", Some(b"1280x720")) => Some(Self::Detail720),
-            (true, b"detail60", Some(b"1600x900")) => Some(Self::Detail900),
-            (true, b"detail60", Some(b"1920x1080")) => Some(Self::Detail1080),
-            (_, _, None) => Self::parse(profile),
-            _ => None,
-        }
-    }
-
     fn detail_size(self) -> Option<(u32, u32)> {
         match self {
-            Self::Detail720 => Some((1280, 720)),
-            Self::Detail900 => Some((1600, 900)),
-            Self::Detail1080 => Some((1920, 1080)),
             Self::Native {
                 mode,
                 direct: false,
@@ -110,43 +95,13 @@ impl Quality {
         }
     }
 
-    pub fn parse(value: &[u8]) -> Option<Self> {
-        Some(match value {
-            b"host" => Self::Host,
-            b"saver" => Self::Saver,
-            b"balanced" => Self::Balanced,
-            b"sharp" => Self::Sharp,
-            b"smooth" => Self::Smooth,
-            b"game60" => Self::Game60,
-            b"game120" => Self::Game120,
-            _ => return None,
-        })
-    }
-
     pub fn game(self) -> bool {
-        matches!(
-            self,
-            Self::Game60
-                | Self::Game120
-                | Self::Detail720
-                | Self::Detail900
-                | Self::Detail1080
-                | Self::Native { .. }
-        )
+        !matches!(self, Self::Host)
     }
-
     fn settings(self) -> Option<(u32, u32)> {
         Some(match self {
             Self::Host => return None,
-            Self::Saver => (24, 6_000_000),
-            Self::Balanced => (30, 12_000_000),
-            Self::Sharp => (30, 25_000_000),
-            Self::Smooth => (60, 32_000_000),
-            Self::Game60 => (60, 24_000_000),
-            Self::Game120 => (120, 45_000_000),
-            Self::Detail720 => (60, 18_000_000),
-            Self::Detail900 => (60, 28_000_000),
-            Self::Detail1080 => (60, 40_000_000),
+            Self::Local { fps } => (fps, if fps == 120 { 45_000_000 } else { 24_000_000 }),
             Self::Native { mode, direct, fps } => (fps, mode.budget(direct, fps) * 1_000_000),
         })
     }
@@ -154,7 +109,6 @@ impl Quality {
 
 #[derive(Default)]
 pub struct Stats {
-    pub trial: Option<crate::trial::Connection>,
     pub bytes: AtomicU64,
     pub meter: crate::performance::Meter,
     pub route: crate::route::Route,
@@ -176,9 +130,6 @@ impl Stats {
         if !self.game {
             return false;
         }
-        if let Some(log) = &self.trial {
-            return log.refresh();
-        }
         let Some(mut last) = self.vdd_refresh.as_ref().and_then(|m| m.lock().ok()) else {
             return false;
         };
@@ -190,12 +141,6 @@ impl Stats {
         *last = Some(Instant::now());
         true
     }
-
-    pub fn event(&self, category: &'static str) {
-        if let Some(log) = &self.trial {
-            log.event(category);
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -203,8 +148,6 @@ pub struct Stream {
     pub source: Source,
     quality: Quality,
     pub stats: Arc<Stats>,
-    #[cfg(all(windows, feature = "capture-windows"))]
-    pub displays: Option<crate::parsec::managed::Client>,
 }
 impl Stream {
     pub fn detail(&self) -> bool {
@@ -214,19 +157,18 @@ impl Stream {
     pub fn game120(&self) -> bool {
         matches!(
             self.quality,
-            Quality::Game120 | Quality::Native { fps: 120, .. }
+            Quality::Local { fps: 120 } | Quality::Native { fps: 120, .. }
         )
     }
 
     #[cfg(test)]
-    pub fn new(source: Source, quality: Quality, trial: Option<crate::trial::Connection>) -> Self {
-        Self::configured(source, quality, trial, None)
+    pub fn new(source: Source, quality: Quality) -> Self {
+        Self::configured(source, quality, None)
     }
 
     pub fn configured(
         source: Source,
         quality: Quality,
-        trial: Option<crate::trial::Connection>,
         desktop: Option<crate::network::Settings>,
     ) -> Self {
         let max = quality
@@ -240,7 +182,6 @@ impl Stream {
             source,
             quality,
             stats: Arc::new(Stats {
-                trial,
                 game: quality.game(),
                 #[cfg(all(windows, feature = "native-nvenc"))]
                 vdd_refresh: matches!(source, Source::Vdd(_)).then(Default::default),
@@ -248,8 +189,6 @@ impl Stream {
                 network,
                 ..Stats::default()
             }),
-            #[cfg(all(windows, feature = "capture-windows"))]
-            displays: None,
         }
     }
 }
@@ -302,10 +241,6 @@ impl Source {
     pub fn verify_display(self) -> Result<()> {
         #[cfg(all(windows, feature = "capture-windows"))]
         match self {
-            Self::Parsec(binding) => {
-                binding.verify()?;
-            }
-            Self::Managed => crate::session::ready()?,
             #[cfg(feature = "native-nvenc")]
             Self::Vdd(
                 crate::vdd::Kind::Native
@@ -324,7 +259,6 @@ impl Source {
             mode,
             super::Mode::NativeVdd
                 | super::Mode::PublicDesktop
-                | super::Mode::PublicGame
                 | super::Mode::BenchVdd
                 | super::Mode::BenchIddCx
                 | super::Mode::BenchIddCxSplit
@@ -343,17 +277,13 @@ impl Source {
                     super::Mode::BenchIddCx => Kind::Pattern,
                     super::Mode::BenchIddCxSplit => Kind::Split,
                     super::Mode::PublicDesktop => Kind::Desktop,
-                    super::Mode::BenchIddCxGame | super::Mode::PublicGame => Kind::Game,
+                    super::Mode::BenchIddCxGame => Kind::Game,
                     _ => Kind::Native,
                 };
                 if kind != Kind::Offscreen {
                     crate::session::ready()?;
                     if matches!(kind, Kind::Split | Kind::Game | Kind::Desktop) {
-                        crate::vdd::split::prepare(
-                            kind == Kind::Game,
-                            mode == super::Mode::PublicGame,
-                            kind == Kind::Desktop,
-                        )?;
+                        crate::vdd::split::prepare(kind == Kind::Game, kind == Kind::Desktop)?;
                     } else {
                         sunrise_media_engine::VddSource::check_device()?;
                     }
@@ -391,8 +321,7 @@ impl Source {
             #[cfg(not(all(windows, feature = "native-nvenc")))]
             anyhow::bail!("Web benchmark needs Windows native-nvenc");
         }
-        let parsec = matches!(mode, super::Mode::Parsec | super::Mode::ManageParsec);
-        let name = source_name(parsec, env::var("SUNRISE_VIDEO_SOURCE").ok())?;
+        let name = env::var("SUNRISE_VIDEO_SOURCE").unwrap_or_else(|_| "native-nvenc".into());
         match name.as_str() {
             "file" => {
                 let path = env::var("SUNRISE_H264_PATH")
@@ -410,15 +339,7 @@ impl Source {
                     Path::new(&path).is_absolute() && Path::new(&path).is_file(),
                     "invalid SUNRISE_FFMPEG"
                 );
-                if mode == super::Mode::ManageParsec {
-                    crate::parsec::managed::check()?;
-                    Ok(Self::Managed)
-                } else if parsec {
-                    let (binding, _) = crate::parsec::resolve()?;
-                    Ok(Self::Parsec(binding))
-                } else {
-                    Ok(Self::FfmpegNvenc)
-                }
+                Ok(Self::FfmpegNvenc)
             }
             _ => anyhow::bail!(
                 "unsupported video source {name}. Build on Windows with native-nvenc or set SUNRISE_VIDEO_SOURCE=file"
@@ -445,10 +366,6 @@ impl Source {
             Self::Vdd(crate::vdd::Kind::Game) => "bench-iddcx-game",
             #[cfg(all(windows, feature = "capture-windows"))]
             Self::FfmpegNvenc => desktop_label(),
-            #[cfg(all(windows, feature = "capture-windows"))]
-            Self::Parsec(_) => "parsec",
-            #[cfg(all(windows, feature = "capture-windows"))]
-            Self::Managed => "parsec-managed",
         }
     }
 
@@ -464,17 +381,12 @@ impl Source {
         #[cfg(all(windows, feature = "native-nvenc"))]
         if let Some(q) = profile.filter(|q| q.game) {
             match self {
-                Self::Parsec(binding) => {
-                    let source = crate::game::open(q, Some(binding.verify()?))?;
-                    binding.verify()?;
-                    return Ok(source);
-                }
                 Self::FfmpegNvenc => return crate::game::open(q, None),
                 Self::Desktop if session::rdp() => return crate::game::open(q, None),
                 Self::Desktop => return crate::game::desktop(q),
                 Self::Benchmark { window } => return crate::game::benchmark(q, window),
                 Self::Vdd(_) => anyhow::bail!("VDD owns its encoder"),
-                Self::File | Self::BenchReplay | Self::Managed => {}
+                Self::File | Self::BenchReplay => {}
             }
         }
         match self {
@@ -495,27 +407,7 @@ impl Source {
                 .context("DXGI/NVENC unavailable in this Windows session"),
             #[cfg(all(windows, feature = "capture-windows"))]
             Self::FfmpegNvenc => crate::encoder::web_ffmpeg_source(profile, None),
-            #[cfg(all(windows, feature = "capture-windows"))]
-            Self::Managed => anyhow::bail!("missing managed display lease"),
-            #[cfg(all(windows, feature = "capture-windows"))]
-            Self::Parsec(binding) => {
-                let source = crate::encoder::web_ffmpeg_source(profile, Some(binding.capture()?))?;
-                binding.verify()?;
-                Ok(source)
-            }
         }
-    }
-}
-
-fn source_name(parsec: bool, configured: Option<String>) -> Result<String> {
-    if parsec {
-        ensure!(
-            configured.as_deref().is_none_or(|s| s == "ffmpeg-nvenc"),
-            "--parsec requires ffmpeg-nvenc. Unset the conflicting SUNRISE_VIDEO_SOURCE"
-        );
-        Ok("ffmpeg-nvenc".into())
-    } else {
-        Ok(configured.unwrap_or_else(|| "native-nvenc".into()))
     }
 }
 
@@ -622,19 +514,6 @@ fn produce(stream: Stream, tx: &mpsc::Sender<Result<Frame>>) -> Result<()> {
         // Keep the verified identity pinned until WGC and NVENC close.
         return pump(&stream, stream.source, tx, camera);
     }
-    #[cfg(all(windows, feature = "capture-windows"))]
-    if matches!(stream.source, Source::Managed) {
-        let mut lease = stream
-            .displays
-            .as_ref()
-            .context("no display manager")?
-            .acquire()?;
-        let source = Source::Parsec(lease.binding);
-        // capture() drops WGC and the encoder before the lease is released.
-        let result = capture(&stream, source, tx);
-        lease.allow_reconnect = result.is_ok() && !stream.stats.finish.load(Ordering::Acquire);
-        return result;
-    }
     capture(&stream, stream.source, tx)
 }
 
@@ -663,10 +542,7 @@ fn capture(stream: &Stream, source: Source, tx: &mpsc::Sender<Result<Frame>>) ->
         use crate::controls::Target;
         // Record the verified WGC binding before making the first frame
         // available. A DISPLAY number alone can be recycled after hotplug.
-        let target = match source {
-            Source::Parsec(binding) => Target::Parsec(binding),
-            _ => Target::Desktop(camera.display_number().unwrap_or_default()),
-        };
+        let target = Target::Desktop(camera.display_number().unwrap_or_default());
         ensure!(
             stream.stats.display.set(target).is_ok(),
             "capture target changed"
@@ -698,10 +574,6 @@ fn pump(
         }
         if Instant::now() >= session_check {
             ensure!(!source.disconnected(), "Windows session disconnected");
-            #[cfg(all(windows, feature = "capture-windows"))]
-            if matches!(stream.source, Source::Managed) {
-                crate::session::ready()?;
-            }
             source.verify_display()?;
             session_check = Instant::now() + Duration::from_secs(1);
         }
@@ -718,9 +590,6 @@ fn pump(
         // request. Dropping already encoded P frames would break the GOP.
         if stream.stats.game && tx.capacity() == 0 {
             stream.stats.meter.skip();
-            if let Some(log) = &stream.stats.trial {
-                log.skipped();
-            }
             next = (next + interval).max(Instant::now());
             continue;
         }
@@ -752,10 +621,6 @@ fn pump(
             timing.backend = "ffmpeg";
             timing.capture = Some(ready - begin);
         }
-        #[cfg(all(windows, feature = "capture-windows"))]
-        if let Source::Parsec(binding) = source {
-            ensure!(binding.on_console(), "Parsec console no longer active");
-        }
         #[cfg(all(windows, feature = "native-nvenc"))]
         if let Source::Vdd(_) = source {
             // Validate after acquisition and before releasing each picture.
@@ -767,9 +632,6 @@ fn pump(
             );
         }
         ensure!(!frame.data.is_empty(), "empty H.264 access unit");
-        if let Some(log) = &stream.stats.trial {
-            log.produced(timing, begin);
-        }
         let size = frame.data.len() as u64;
         if tx
             .blocking_send(Ok(Frame {
@@ -830,83 +692,19 @@ mod tests {
         }
     }
     #[test]
-    fn resolution_is_allowlisted_and_only_for_the_desktop_detail_profile() {
-        for (token, size, mbps) in [
-            ("1280x720", (1280, 720), 18),
-            ("1600x900", (1600, 900), 28),
-            ("1920x1080", (1920, 1080), 40),
-        ] {
-            let size_header = Some(token.as_bytes());
-            let q = Quality::requested(b"detail60", size_header, true).unwrap();
-            assert!(q.game());
-            assert_eq!(q.detail_size(), Some(size));
-            assert_eq!(q.settings(), Some((60, mbps * 1_000_000)));
-            assert!(Quality::requested(b"detail60", size_header, false).is_none());
-            assert!(Quality::requested(b"game120", size_header, true).is_none());
-        }
-        for bad in [
-            None,
-            Some(b"".as_slice()),
-            Some(b"4k"),
-            Some(b"1920x1080 "),
-            Some(b"16384x16384"),
-        ] {
-            assert!(Quality::requested(b"detail60", bad, true).is_none());
-        }
-    }
-    #[test]
-    fn parsec_never_falls_back_to_other_sources() {
-        assert_eq!(source_name(false, None).unwrap(), "native-nvenc");
-        assert_eq!(source_name(true, None).unwrap(), "ffmpeg-nvenc");
+    fn local_profiles_do_not_select_desktop_modes() {
         assert_eq!(
-            source_name(true, Some("ffmpeg-nvenc".into())).unwrap(),
-            "ffmpeg-nvenc"
+            Quality::negotiate(b"game60", None, None, false),
+            Some(Quality::Local { fps: 60 })
         );
-        for source in ["file", "native-nvenc", "auto", ""] {
-            assert!(source_name(true, Some(source.into())).is_err());
-        }
+        assert!(Quality::negotiate(b"game60", None, None, true).is_none());
+        assert!(Quality::negotiate(b"detail60", Some(b"1280x720"), None, false).is_none());
+        assert!(Quality::negotiate(b"unknown", None, None, false).is_none());
     }
-    #[test]
-    fn only_explicit_game_profiles_enable_game_controls() {
-        for quality in [
-            Quality::Host,
-            Quality::Smooth,
-            Quality::Sharp,
-            Quality::Balanced,
-            Quality::Saver,
-        ] {
-            assert!(!Stream::new(Source::File, quality, None).stats.game);
-        }
-        for quality in [Quality::Game60, Quality::Game120] {
-            assert!(Stream::new(Source::File, quality, None).stats.game);
-        }
-    }
-
-    #[test]
-    fn profiles_are_bounded_and_explicit() {
-        for (name, expected) in [
-            ("host", None),
-            ("saver", Some((24, 6_000_000))),
-            ("balanced", Some((30, 12_000_000))),
-            ("sharp", Some((30, 25_000_000))),
-            ("smooth", Some((60, 32_000_000))),
-            ("game60", Some((60, 24_000_000))),
-            ("game120", Some((120, 45_000_000))),
-        ] {
-            assert_eq!(
-                Quality::parse(name.as_bytes()).unwrap().settings(),
-                expected
-            );
-        }
-        for bad in ["", "saver -i x", "4k", "1000", "game", "game240", "game60 "] {
-            assert_eq!(Quality::parse(bad.as_bytes()), None);
-        }
-    }
-
     #[tokio::test]
     async fn capture_must_wait_for_previous_worker() {
         let finishing = CAPTURE.acquire().await.unwrap();
-        let waiting = Feed::start(Stream::new(Source::File, Quality::Host, None));
+        let waiting = Feed::start(Stream::new(Source::File, Quality::Host));
         tokio::pin!(waiting);
         assert!(
             tokio::time::timeout(Duration::from_millis(30), &mut waiting)
@@ -947,7 +745,10 @@ mod tests {
     fn replay_is_independent_of_the_desktop() {
         assert!(!Source::File.disconnected());
         assert!(!Source::BenchReplay.disconnected());
-        for (q, rate) in [(Quality::Game60, 60.), (Quality::Game120, 120.)] {
+        for (q, rate) in [
+            (Quality::Local { fps: 60 }, 60.),
+            (Quality::Local { fps: 120 }, 120.),
+        ] {
             assert_eq!(
                 Source::File.replay_interval(q).unwrap(),
                 Duration::from_secs_f64(1. / 30.)

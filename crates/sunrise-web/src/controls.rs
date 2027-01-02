@@ -114,34 +114,8 @@ pub fn parse(msg: &str) -> Option<Action> {
     }
 }
 
-// The game trial has no generic input device. Only these physical game
-// keys have a scan code, even if a modified client sends desktop commands.
-#[cfg(any(test, all(windows, feature = "native-nvenc")))]
-fn kart_scan(action: Action) -> Option<(u16, u16, bool)> {
-    let Action::Toggle(Press::Key(vk, extended), down) = action else {
-        return None;
-    };
-    let scan = match (vk, extended) {
-        (37, true) => 0x14b, // left
-        (38, true) => 0x148,
-        (39, true) => 0x14d,
-        (40, true) => 0x150,
-        (32, false) => 0x39, // fire
-        (78, false) => 0x31, // nitro
-        (86, false) => 0x2f, // drift
-        (66, false) => 0x30, // look back
-        (8, false) => 0x0e,  // rescue
-        _ => return None,
-    };
-    Some((vk, scan, down))
-}
-
 type Device = Box<dyn FnMut(Action) -> Result<()> + Send>;
-
-// A pause is local to the original live companion socket. No keys, mouse
-// buttons or controller reports remain held during this interval.
 pub const PAUSE_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
-
 // Only these fixed reasons can cross the authenticated companion. Keep
 // Windows errors, credential material and foreground identities local.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,8 +199,6 @@ pub mod broker {
 #[cfg(all(windows, feature = "native-nvenc"))]
 mod foreground;
 #[cfg(all(windows, feature = "native-nvenc"))]
-pub(crate) mod tray;
-#[cfg(all(windows, feature = "native-nvenc"))]
 pub use foreground::Foreground;
 
 // Public desktop requires the native VDD. Other builds cannot switch focus.
@@ -248,141 +220,8 @@ impl Foreground {
 }
 
 pub fn controller(stats: &crate::video::Stats, host: &crate::Host) -> Result<Held<Device>> {
-    let kart = host.options.kart_controls;
-    if !kart && !host.options.game_controls {
-        anyhow::ensure!(host.options.input, "desktop input unavailable");
-        return Ok(Held::new(Box::new(device(stats, host)?)));
-    }
-    #[cfg(not(all(windows, feature = "native-nvenc")))]
-    bail!("game controls require the native worker");
-    #[cfg(all(windows, feature = "native-nvenc"))]
-    {
-        use windows::Win32::{
-            Foundation::{HWND, LPARAM, WPARAM},
-            UI::WindowsAndMessaging::*,
-        };
-        let (pid, raw) = crate::vdd::split::game_target(kart)?;
-        let mut pad = host
-            .pad
-            .as_ref()
-            .map(crate::gamepad::xbox::Lease::acquire)
-            .transpose()?;
-        let mut mouse = WindowMouse::default();
-        Ok(Held::new(Box::new(move |action| {
-            if let Action::Pad(r) = action {
-                let Some(pad) = pad.as_mut() else {
-                    bail!("no gamepad grant")
-                };
-                if r != Default::default() {
-                    crate::vdd::split::verify_game_window(raw)?;
-                }
-                return pad.update(r);
-            }
-            if !matches!(action, Action::Toggle(_, false)) {
-                crate::vdd::split::verify_game_window(raw)?;
-            }
-            let hwnd = HWND(raw as *mut _);
-            let mut owner = 0;
-            let (msg, wp, lp) = if let Action::Toggle(Press::Key(vk, ext), down) = action {
-                let scan = if kart {
-                    kart_scan(action)
-                        .ok_or_else(|| anyhow::anyhow!("unsupported game control"))?
-                        .1
-                } else {
-                    use windows::Win32::UI::Input::KeyboardAndMouse::{
-                        MAPVK_VK_TO_VSC, MapVirtualKeyW,
-                    };
-                    // Browser shortcuts and system keys stay local.
-                    if !game_key(vk) {
-                        return Ok(());
-                    }
-                    let sc = unsafe { MapVirtualKeyW(vk.into(), MAPVK_VK_TO_VSC) };
-                    if sc == 0 {
-                        return Ok(());
-                    }
-                    (sc as u16 & 0xff) | if ext { 0x100 } else { 0 }
-                };
-                let flags = 1 | (u32::from(scan) << 16) | if down { 0 } else { 0xc0000000 };
-                let vk = match vk {
-                    0xa0 | 0xa1 => 16,
-                    0xa2 | 0xa3 => 17,
-                    value => value,
-                };
-                (
-                    if down { WM_KEYDOWN } else { WM_KEYUP },
-                    vk as usize,
-                    flags as isize,
-                )
-            } else {
-                ensure!(!kart, "mouse unavailable for kart");
-                mouse.message(action)?
-            };
-            // Releases can reach the same game after it becomes obscured.
-            // Never use foreground routing or system-wide SendInput here.
-            unsafe {
-                GetWindowThreadProcessId(hwnd, Some(&mut owner));
-                ensure!(owner == pid && raw != 0, "game target gone");
-                PostMessageW(Some(hwnd), msg, WPARAM(wp), LPARAM(lp))?;
-            }
-            Ok(())
-        })))
-    }
-}
-
-#[cfg(any(test, all(windows, feature = "native-nvenc")))]
-fn game_key(vk: u16) -> bool {
-    // Tab and Esc stay with the browser. No system menu, Alt, lock keys or function keys.
-    matches!(vk, 8|13|32..=40|45..=46|48..=57|65..=90|96..=111|160..=163|186..=192|219..=222)
-}
-
-#[cfg(all(windows, feature = "native-nvenc"))]
-#[derive(Default)]
-struct WindowMouse {
-    pos: Option<isize>,
-    held: usize,
-}
-
-#[cfg(all(windows, feature = "native-nvenc"))]
-impl WindowMouse {
-    fn message(&mut self, action: Action) -> Result<(u32, usize, isize)> {
-        use windows::Win32::UI::WindowsAndMessaging::*;
-        let mut extra = 0usize;
-        let msg = match action {
-            Action::Move(x, y) => {
-                // Worker and Web host both require a 1920x1080 client at screen (0,0).
-                let pixel = |v: u16, max: u32| (u32::from(v) * max + 32767) / 65535;
-                self.pos = Some((pixel(x, 1919) | pixel(y, 1079) << 16) as isize);
-                WM_MOUSEMOVE
-            }
-            Action::Toggle(Press::Button(i), down) => {
-                let (mask, press, release) = match i {
-                    0 => (1, WM_LBUTTONDOWN, WM_LBUTTONUP),
-                    1 => (16, WM_MBUTTONDOWN, WM_MBUTTONUP),
-                    2 => (2, WM_RBUTTONDOWN, WM_RBUTTONUP),
-                    _ => bail!("invalid button"),
-                };
-                ensure!(self.pos.is_some(), "missing game position");
-                if down {
-                    self.held |= mask;
-                    press
-                } else {
-                    self.held &= !mask;
-                    release
-                }
-            }
-            Action::Wheel(n) => {
-                extra = (n as u16 as usize) << 16;
-                WM_MOUSEWHEEL
-            }
-            _ => bail!("invalid game pointer event"),
-        };
-        Ok((
-            msg,
-            self.held | extra,
-            self.pos
-                .ok_or_else(|| anyhow::anyhow!("missing game position"))?,
-        ))
-    }
+    anyhow::ensure!(host.options.input, "desktop input unavailable");
+    Ok(Held::new(Box::new(device(stats, host)?)))
 }
 
 pub struct Held<F: FnMut(Action) -> Result<()>> {
@@ -509,7 +348,6 @@ pub(crate) fn initialize_input_tests() {
 #[derive(Clone, Copy)]
 pub enum Target {
     Desktop(usize),
-    Parsec(crate::parsec::Binding),
     #[cfg(feature = "native-nvenc")]
     Vdd(sunrise_media_engine::VddTarget),
 }
@@ -589,10 +427,6 @@ fn mapped_device(
     #[cfg(feature = "native-nvenc")]
     let privileged = host.is_none();
     let (monitor, pinned) = match target {
-        Some(Target::Parsec(binding)) => {
-            crate::session::ready()?;
-            (binding.verify()?, true)
-        }
         #[cfg(feature = "native-nvenc")]
         Some(Target::Vdd(output)) => {
             let monitor = vdd_monitor(output, None)?;
@@ -630,9 +464,6 @@ fn mapped_device(
         }
         if !matches!(action, Action::Toggle(_, false)) {
             match target {
-                Some(Target::Parsec(binding)) => {
-                    ensure!(binding.on_console(), "console changed during control")
-                }
                 #[cfg(feature = "native-nvenc")]
                 Some(Target::Vdd(output)) => ensure!(
                     (!dedicated || output.is_only_output())
@@ -743,81 +574,6 @@ pub fn device(_: &crate::video::Stats, _: &crate::Host) -> Result<fn(Action) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn game_window_filters_system_keys() {
-        for key in [8, 13, 32, 37, 38, 65, 87, 90, 160, 161, 162, 163] {
-            assert!(game_key(key));
-        }
-        for key in [9, 18, 20, 27, 91, 92, 115, 144, 164, 165] {
-            assert!(!game_key(key));
-        }
-    }
-
-    #[cfg(all(windows, feature = "native-nvenc"))]
-    #[test]
-    fn pointer_stays_in_game_with_button_chords() {
-        use windows::Win32::UI::WindowsAndMessaging::*;
-        let mut m = WindowMouse::default();
-        let button = |i, down| Action::Toggle(Press::Button(i), down);
-        assert!(m.message(button(0, true)).is_err());
-        assert!(m.message(Action::Relative(1, 1)).is_err());
-        let corner = (1079 << 16) | 1919;
-        assert_eq!(
-            m.message(Action::Move(65535, 65535)).unwrap(),
-            (WM_MOUSEMOVE, 0, corner)
-        );
-        assert_eq!(
-            m.message(button(2, true)).unwrap(),
-            (WM_RBUTTONDOWN, 2, corner)
-        );
-        assert_eq!(
-            m.message(button(0, true)).unwrap(),
-            (WM_LBUTTONDOWN, 3, corner)
-        );
-        assert_eq!(m.message(Action::Move(0, 0)).unwrap(), (WM_MOUSEMOVE, 3, 0));
-        assert_eq!(m.message(button(0, false)).unwrap(), (WM_LBUTTONUP, 2, 0));
-        assert_eq!(
-            m.message(Action::Wheel(-120)).unwrap(),
-            (WM_MOUSEWHEEL, 0xff880002, 0)
-        );
-        assert_eq!(m.message(button(2, false)).unwrap(), (WM_RBUTTONUP, 0, 0));
-    }
-
-    #[test]
-    fn kart_has_only_driving_keys() {
-        for code in [
-            "ArrowLeft",
-            "ArrowUp",
-            "ArrowRight",
-            "ArrowDown",
-            "KeyV",
-            "KeyN",
-            "KeyB",
-            "Backspace",
-            "Space",
-        ] {
-            for down in [0, 1] {
-                let msg = format!("key {code} {down}");
-                let (_, _, pressed) = kart_scan(parse(&msg).unwrap()).unwrap();
-                assert_eq!(pressed, down == 1);
-            }
-        }
-        for msg in [
-            "key Escape 1",
-            "key Tab 1",
-            "key AltLeft 1",
-            "key Enter 1",
-            "key F4 1",
-            "key KeyX 1",
-            "move 0 0",
-            "button 0 1",
-            "rel 1 2",
-            "wheel 1",
-        ] {
-            assert!(kart_scan(parse(msg).unwrap()).is_none());
-        }
-    }
 
     #[cfg(all(windows, feature = "native-nvenc"))]
     #[test]
@@ -950,26 +706,6 @@ mod tests {
             Some(Action::Toggle(Press::Key(39, true), true))
         );
     }
-    #[test]
-    fn additional_desktop_keys_never_reach_the_game_only_window() {
-        for (code, vk, ext) in [
-            ("MetaLeft", 0x5b, true),
-            ("MetaRight", 0x5c, true),
-            ("ContextMenu", 0x5d, true),
-            ("F13", 0x7c, false),
-            ("F24", 0x87, false),
-            ("IntlBackslash", 0xe2, false),
-            ("ScrollLock", 0x91, false),
-            ("Pause", 0x13, false),
-            ("PrintScreen", 0x2c, true),
-        ] {
-            let action = parse(&format!("key {code} 1")).unwrap();
-            assert_eq!(action, Action::Toggle(Press::Key(vk, ext), true));
-            assert!(!game_key(vk));
-            assert_eq!(kart_scan(action), None);
-        }
-    }
-
     #[test]
     fn disconnect_releases_exactly_the_unreleased_inputs_in_reverse() {
         let mut log = vec![];

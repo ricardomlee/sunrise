@@ -14,7 +14,6 @@
 <header>
   <img class="brand" src="/sunrise.svg" alt="Sunrise" width="126" height="28">
   <div class="connection">
-    <span id="trial" hidden></span>
     <button id="performance" hidden aria-pressed="false" aria-controls="telemetry" title="显示或隐藏串流性能"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 13h5l3-9 4 16 3-10 2 3h3"/></svg>性能</button>
     <i></i><span id="status" role="status">载入中</span>
   </div>
@@ -22,20 +21,6 @@
 <main id="stage" tabindex="-1" aria-label="串流画面">
   <video id="video" muted autoplay playsinline disablepictureinpicture aria-label="串流画面"></video>
   <canvas id="rtc-canvas" hidden aria-label="WebRTC 自绘画面"></canvas>
-  <div id="kart-pad" hidden aria-label="赛车操控">
-    <div>
-      <button id="kart-Backspace" tabindex="-1" aria-pressed="false" title="Backspace">救援</button>
-      <button id="kart-KeyV" tabindex="-1" aria-pressed="false" title="V">漂移</button>
-      <button id="kart-ArrowLeft" tabindex="-1" aria-pressed="false" title="A" aria-label="左转">←</button>
-      <button id="kart-ArrowRight" tabindex="-1" aria-pressed="false" title="D" aria-label="右转">→</button>
-    </div>
-    <div>
-      <button id="kart-Space" tabindex="-1" aria-pressed="false" title="Space">道具</button>
-      <button id="kart-KeyN" tabindex="-1" aria-pressed="false" title="N">氮气</button>
-      <button id="kart-ArrowDown" tabindex="-1" aria-pressed="false" title="S">刹车</button>
-      <button id="kart-ArrowUp" tabindex="-1" aria-pressed="false" title="W">油门</button>
-    </div>
-  </div>
   <div id="xpad" hidden role="group" aria-label="触屏手柄">
     <div class="shoulders left"><button id="gp-6" tabindex="-1" aria-pressed="false" aria-label="LT">LT</button><button id="gp-4" tabindex="-1" aria-pressed="false" aria-label="LB">LB</button></div>
     <div class="shoulders right"><button id="gp-5" tabindex="-1" aria-pressed="false" aria-label="RB">RB</button><button id="gp-7" tabindex="-1" aria-pressed="false" aria-label="RT">RT</button></div>
@@ -170,10 +155,7 @@
   <label id="quality-row" class="row" for="quality"><span id="profile-label">画质</span>
     <select id="quality">
       <option value="host">跟随主机</option>
-      <option value="saver">省流 · 24 fps / 6 Mbps</option>
       <option value="balanced">均衡 · 30 fps / 12 Mbps</option>
-      <option value="sharp">清晰 · 30 fps / 25 Mbps</option>
-      <option value="smooth">流畅 · 60 fps / 32 Mbps</option>
       <option id="game60-option" value="game60">游戏 · 60 fps / 24 Mbps</option>
       <option id="game120-option" value="game120">游戏 · 120 fps / 45 Mbps</option>
     </select>

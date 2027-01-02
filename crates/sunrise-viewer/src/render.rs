@@ -331,8 +331,7 @@ pub(super) fn profile_changed() {
         matches!(
             quality().value().as_str(),
             "detail60" | "detail120" | "game120"
-        ) && (element("app").has_attribute("data-trial-ms")
-            || element("app").has_attribute("data-vdd")),
+        ) && element("app").has_attribute("data-vdd"),
     );
 }
 
@@ -361,34 +360,5 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
             a.select_surface();
         }
     })?;
-    if let Some(ms) = element("app")
-        .get_attribute("data-trial-ms")
-        .and_then(|s| s.parse::<u32>().ok())
-    {
-        quality().set_value("game120");
-        profile_changed();
-        show("trial", true);
-        let deadline = now() + ms as f64;
-        let a = app.clone();
-        let expired = Cell::new(false);
-        let update = move || {
-            let s = ((deadline - now()).max(0.) / 1000.).ceil() as u32;
-            if s > 0 {
-                text("trial", &format!("试玩 {:02}:{:02}", s / 60, s % 60));
-            } else if !expired.replace(true) {
-                a.close("本次试玩已结束，链接已过期。");
-                a.key.borrow_mut().clear();
-                text("trial", "试玩结束");
-                show("connect", false);
-            }
-        };
-        update();
-        let timer = Closure::wrap(Box::new(update) as Box<dyn FnMut()>);
-        window().set_interval_with_callback_and_timeout_and_arguments_0(
-            timer.as_ref().unchecked_ref(),
-            1000,
-        )?;
-        timer.forget();
-    }
     Ok(())
 }

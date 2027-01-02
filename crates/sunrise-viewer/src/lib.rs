@@ -33,8 +33,6 @@ const MAX_RECOVERIES: u32 = 2;
 type JsResult<T> = Result<T, JsValue>;
 const SESSION_OFFLINE: &str =
     "Sunrise 所在的 Windows 会话已断开。请在主机恢复原桌面，再点「重新连接」。";
-const PARSEC_UNAVAILABLE: &str =
-    "Parsec 虚拟屏已不可用。请检查主机的本地登录和虚拟屏状态。显示器变更后需重启 Sunrise。";
 fn window() -> web_sys::Window {
     web_sys::window().unwrap()
 }
@@ -636,7 +634,6 @@ impl App {
             403 => return Err("访问地址不匹配，请使用主机显示的原始网址。".into()),
             409 => return Err("已有设备在观看。请先断开，或稍后重试。".into()),
             423 => return Err(SESSION_OFFLINE.into()),
-            424 => return Err(PARSEC_UNAVAILABLE.into()),
             422 => return Err("双方没有兼容的 H.264 格式，请用新版 Chrome 或 Edge。".into()),
             501 => return Err("游戏模式需要原生 NVENC 版本，请切回桌面画质或更新主机。".into()),
             503 => return Err("主机无法绑定视频端口，请检查主机的 UDP 端口。".into()),
@@ -659,8 +656,6 @@ impl App {
             Some("bench-iddcx") => "Sunrise 虚拟屏实测",
             Some("native-vdd") => "Sunrise 虚拟屏",
             Some("bench-window") => "WGC 窗口测试",
-            Some("parsec") => "Parsec 虚拟屏",
-            Some("parsec-managed") => "按需虚拟屏",
             Some("rdp") => "RDP 桌面",
             _ => "远程桌面",
         };
@@ -695,7 +690,7 @@ impl App {
         if v.paused() {
             play(&v);
         }
-        if game_mode() && self.remote.ready.get() && element("app").has_attribute("data-trial-ms") {
+        if game_mode() && self.remote.ready.get() && element("app").has_attribute("data-vdd") {
             self.remote.send("refresh");
             if !manual {
                 self.remote
@@ -835,14 +830,6 @@ impl App {
         let gap = t - link.last_frame;
         if link.live && !link.id.is_empty() {
             self.pulse(&link.id, t);
-            if advanced && self.remote.ready.get() && element("app").has_attribute("data-trial-ms")
-            {
-                self.remote.send(if link.drawing {
-                    "paint canvas"
-                } else {
-                    "paint video"
-                });
-            }
             if self.remote.monitor.active() {
                 text("perf-connection", &format!("ICE {}", ice(&link.peer)));
             }
@@ -850,9 +837,7 @@ impl App {
             self.sample_receiver(link);
             show(
                 "refresh-frame",
-                game_mode()
-                    && self.remote.ready.get()
-                    && element("app").has_attribute("data-trial-ms"),
+                game_mode() && self.remote.ready.get() && element("app").has_attribute("data-vdd"),
             );
             if state == State::Connected
                 && (1500.0..4500.0).contains(&gap)

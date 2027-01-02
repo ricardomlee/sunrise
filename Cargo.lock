@@ -3191,7 +3191,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vigem-client",
- "wasapi",
  "webauthn-rs",
  "windows",
  "windows-capture",
@@ -3684,19 +3683,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b857e6f99efe1e1eb1e4dfb035de8ae7ec8ec56bd1928edcbd7c6e4427634d52"
 dependencies = [
  "winapi",
-]
-
-[[package]]
-name = "wasapi"
-version = "0.23.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80c3aa5d6b0e7acc3ea10cb19c334df0c8d825060f14a30d9e3b03385e6e5175"
-dependencies = [
- "log",
- "num-integer",
- "thiserror 2.0.18",
- "windows",
- "windows-core",
 ]
 
 [[package]]

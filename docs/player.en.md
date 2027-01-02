@@ -63,7 +63,7 @@ Start the IPv6 desktop host with the desired capabilities. Select **启用控制
 
 With ordinary control, an elevated window such as Task Manager returns Sunrise to view-only mode. If **切回上一窗口** appears, use it to request the previous ordinary window. Check the picture before selecting **启用控制** again.
 
-**Notification area** — Sunrise skips right-clicks and touch long presses on the NVIDIA tray icon and tray icons it cannot identify in time. Some tray menus can capture the pointer even with administrator input enabled. If that happens, press Esc on the host keyboard and resume control.
+**Notification menus** can capture the mouse even with administrator input enabled. If this happens, press Esc on the host keyboard and resume control.
 
 To operate elevated windows, start the optional [local administrator input worker](web.md#optional-administrator-input). Passkey desktops can use a separate Sunrise password set on the PC. Without a password file, the worker prints a 32-character code for its lifetime. In **设置 → 管理**, enter the password or code and press Enter or select **启用**. A failed request shows a reason below the field.
 

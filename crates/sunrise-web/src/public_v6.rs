@@ -36,26 +36,16 @@ pub fn usable(ip: Ipv6Addr) -> bool {
         && !(a == 0x3fff && b < 0x1000)
 }
 
-fn identity(ip: Ipv6Addr, desktop: bool) -> Result<TlsAcceptor> {
+fn identity(ip: Ipv6Addr) -> Result<TlsAcceptor> {
     let key = rcgen::KeyPair::generate()?;
     let mut params = rcgen::CertificateParams::new(vec![ip.to_string()])?;
     let now = time::OffsetDateTime::now_utc();
     params.not_before = now - time::Duration::minutes(5);
-    params.not_after = now
-        + if desktop {
-            time::Duration::days(365)
-        } else {
-            time::Duration::minutes(20)
-        };
+    params.not_after = now + time::Duration::days(365);
     params.distinguished_name = rcgen::DistinguishedName::new();
-    params.distinguished_name.push(
-        rcgen::DnType::CommonName,
-        if desktop {
-            "Sunrise Desktop"
-        } else {
-            "Sunrise IPv6 Trial"
-        },
-    );
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Sunrise Desktop");
     let cert = params.self_signed(&key)?;
     let config = ServerConfig::builder()
         .with_no_client_auth()
@@ -90,7 +80,7 @@ pub async fn serve(
     );
     let tls = match site {
         Some(s) => s.watch()?,
-        None => tokio::sync::watch::channel(identity(ip, desktop)?).1,
+        None => tokio::sync::watch::channel(identity(ip)?).1,
     };
     let limit = Arc::new(Semaphore::new(32));
     loop {

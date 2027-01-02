@@ -20,11 +20,6 @@ pub(super) const NORMAL: Ports = Ports {
     https: 8444,
     udp: 48124,
 };
-pub(super) const TRIAL: Ports = Ports {
-    local: "127.0.0.1:18092",
-    https: 8445,
-    udp: 48125,
-};
 
 struct Foreground(Child);
 impl Drop for Foreground {
@@ -192,10 +187,6 @@ mod tests {
                 "100.88.1.12".parse().unwrap(),
                 "https://pc.lab.ts.net:8444".into()
             )
-        );
-        assert_eq!(
-            machine(&v, TRIAL.https).unwrap().1,
-            "https://pc.lab.ts.net:8445"
         );
         v["BackendState"] = json!("Stopped");
         assert!(machine(&v, 8444).is_err());

@@ -38,7 +38,6 @@ pub(crate) use mode::select_mode;
 const MAGIC: [u8; 4] = *b"VD04";
 // Game handshakes also identify the process selected by the local operator.
 const GAME_MAGIC: [u8; 4] = *b"VG05";
-const TRIAL_MAGIC: [u8; 4] = *b"VT05";
 const DESKTOP_MAGIC: [u8; 4] = *b"VS04";
 // The original 36 bytes followed by thirteen u32 timing fields. Both
 // endpoints verify the same executable and agree on this version first.
@@ -58,7 +57,7 @@ fn micros(begin: u64, end: u64) -> u32 {
 struct Link {
     pipe: Mutex<File>,
     picture: OwnedHandle,
-    game: Option<Game>,
+    _game: Option<Game>,
 }
 static LINK: OnceLock<Link> = OnceLock::new();
 
@@ -172,8 +171,8 @@ fn receive_idle(
     Ok(true)
 }
 
-pub fn prepare(game: bool, trial: bool, desktop: bool) -> Result<()> {
-    ensure!(!(desktop && (trial || game)), "ambiguous desktop request");
+pub fn prepare(game: bool, desktop: bool) -> Result<()> {
+    ensure!(!(desktop && game), "ambiguous desktop request");
     // Auto-reset, one outstanding read. Signal only after the complete
     // frame has been written. This removes the receiver's polling delay.
     let picture = unsafe {
@@ -228,8 +227,6 @@ pub fn prepare(game: bool, trial: bool, desktop: bool) -> Result<()> {
             && handshake
                 == if desktop {
                     DESKTOP_MAGIC
-                } else if trial {
-                    TRIAL_MAGIC
                 } else if game {
                     GAME_MAGIC
                 } else {
@@ -248,7 +245,7 @@ pub fn prepare(game: bool, trial: bool, desktop: bool) -> Result<()> {
         LINK.set(Link {
             pipe: Mutex::new(file),
             picture,
-            game: pinned,
+            _game: pinned,
         })
         .is_ok(),
         "duplicate IddCx test"
@@ -458,8 +455,7 @@ impl Drop for Reader {
 // belong to the shell on a headless console.
 struct Game {
     pid: u32,
-    session: u32,
-    owner: OwnedHandle,
+    _owner: OwnedHandle,
 }
 
 impl Game {
@@ -477,11 +473,7 @@ impl Game {
             session == crate::session::console_session()?,
             "game is outside console"
         );
-        Ok(Self {
-            pid,
-            session,
-            owner,
-        })
+        Ok(Self { pid, _owner: owner })
     }
 
     fn verify(&self) -> Result<windows::Win32::Foundation::HWND> {
@@ -516,66 +508,10 @@ impl Game {
     }
 }
 
-// The non-elevated host independently checks the worker's local game
-// identity. Nothing supplied by a network peer can select a PID or HWND.
-pub fn game_target(kart: bool) -> Result<(u32, isize)> {
-    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
-    crate::session::ready()?;
-    let game = LINK
-        .get()
-        .and_then(|l| l.game.as_ref())
-        .context("no pinned game")?;
-    let window = game.verify()?;
-    if !kart {
-        return Ok((game.pid, window.0 as isize));
-    }
-    let mut path = vec![0u16; 32768];
-    let mut len = path.len() as u32;
-    let mut class = [0u16; 64];
-    // SAFETY: the process handle is owned for the life of this link.
-    // Both output buffers have the stated capacity.
-    let n = unsafe {
-        QueryFullProcessImageNameW(
-            HANDLE(game.owner.as_raw_handle()),
-            PROCESS_NAME_WIN32,
-            PWSTR(path.as_mut_ptr()),
-            &mut len,
-        )?;
-        GetClassNameW(window, &mut class)
-    };
-    let path = String::from_utf16(&path[..len as usize])?;
+pub fn worker(pid: u32, game_pid: Option<u32>, desktop: bool) -> Result<()> {
     ensure!(
-        path.rsplit('\\')
-            .next()
-            .is_some_and(|s| s.eq_ignore_ascii_case("supertuxkart.exe"))
-            && n > 0
-            && class[..n as usize]
-                .iter()
-                .copied()
-                .eq("SDL_app".encode_utf16()),
-        "expected the local SuperTuxKart window"
-    );
-    Ok((game.pid, window.0 as isize))
-}
-
-pub fn verify_game_window(raw: isize) -> Result<()> {
-    let game = LINK
-        .get()
-        .and_then(|l| l.game.as_ref())
-        .context("no pinned game")?;
-    crate::session::verify_local(game.session)?;
-    ensure!(game.verify()?.0 as isize == raw, "game window changed");
-    Ok(())
-}
-
-pub fn worker(pid: u32, game_pid: Option<u32>, trial: bool, desktop: bool) -> Result<()> {
-    ensure!(
-        !desktop || (!trial && game_pid.is_none()),
+        !desktop || game_pid.is_none(),
         "desktop worker takes only a host PID"
-    );
-    ensure!(
-        !trial || game_pid.is_some(),
-        "public trial requires a pinned game"
     );
     crate::session::ready()?;
     let _owner = peer(pid)?;
@@ -613,13 +549,8 @@ pub fn worker(pid: u32, game_pid: Option<u32>, trial: bool, desktop: bool) -> Re
     // registration while waiting for a viewer, including after a retry.
     let mut _schedule = None;
     let mut display_request = None;
-    if trial {
-        game.as_ref().context("missing trial game")?.verify()?;
-    }
     file.write_all(if desktop {
         &DESKTOP_MAGIC
-    } else if trial {
-        &TRIAL_MAGIC
     } else if game.is_some() {
         &GAME_MAGIC
     } else {
@@ -641,15 +572,7 @@ pub fn worker(pid: u32, game_pid: Option<u32>, trial: bool, desktop: bool) -> Re
     let clock = CaptureClock::new()?;
     'commands: loop {
         let mut args = [0u8; 8];
-        // The pinned game may be waiting for the owner to open the trial
-        // link. The pipe is local and fails closed when its host exits.
-        let idle = if source.is_some() {
-            2
-        } else if trial {
-            crate::TRIAL_TIME.as_secs() + 10
-        } else {
-            25
-        };
+        let idle = if source.is_some() { 2 } else { 25 };
         let deadline = Instant::now() + Duration::from_secs(idle);
         let until = if desktop {
             source.is_some().then_some(deadline)
@@ -894,14 +817,10 @@ mod tests {
         assert!(Game::pin(0).is_err());
         assert!(Game::pin(std::process::id()).is_err());
         assert_ne!(MAGIC, GAME_MAGIC);
-        assert_ne!(TRIAL_MAGIC, GAME_MAGIC);
-        assert_ne!(TRIAL_MAGIC, MAGIC);
-        assert!(worker(1, None, true, false).is_err());
-        for other in [MAGIC, GAME_MAGIC, TRIAL_MAGIC] {
+        for other in [MAGIC, GAME_MAGIC] {
             assert_ne!(DESKTOP_MAGIC, other);
         }
-        assert!(worker(1, Some(2), false, true).is_err());
-        assert!(worker(1, None, true, true).is_err());
+        assert!(worker(1, Some(2), true).is_err());
     }
 
     #[test]

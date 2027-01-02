@@ -246,12 +246,7 @@ an active lease after two seconds.
 The host and worker must agree on game versus pattern capture. A game
 session is labeled `bench-iddcx-game`. Mismatched handshakes fail before
 the first lease. The game handshake includes the worker's pinned game PID.
-For [manual SuperTuxKart driving](web.md#short-direct-ipv6-game-trial-on-windows)
-on loopback, launch the host directly with `--bench-iddcx-game --kart-controls`
-and use the same local worker command above. The measurement script keeps
-input disabled. The [general game controls and audio](web.md#game-controllers-and-game-audio)
-use the same display and worker. The Web process owns the virtual controller,
-application audio capture and game window messages.
+The measurement script keeps input disabled.
 
 Add `--software-decode` to the script for an isolated
 browser comparison. Check decoder activity separately on the test GPU.

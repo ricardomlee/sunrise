@@ -580,9 +580,6 @@ pub fn produce(
             encode: Some(pic.encode),
         };
         let size = u64::try_from(pic.data.len()).context("invalid VDD frame size")?;
-        if let Some(log) = &stats.trial {
-            log.produced(timing, pic.sampled.unwrap_or(last));
-        }
         if tx
             .blocking_send(Ok(Frame {
                 data: pic.data,

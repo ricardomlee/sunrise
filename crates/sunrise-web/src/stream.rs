@@ -177,20 +177,13 @@ pub async fn run(
                         }
                         other => other,
                     };
-                    let n = result.inspect_err(|_| source.stats.event("udp_send_error"))?;
+                    let n = result?;
                     ensure!(n == pkt.contents.len(), "partial UDP datagram");
                     if rtp
                         && let (Some(trace), Some(t0), Some(t1), Some(t2)) =
                             (&mut trace, polled, ready, sending)
                     {
                         trace.sent(&pkt.contents, t0, t1, t2, blocked);
-                    }
-                    // Count actual sends, including retransmissions. Exclude
-                    // STUN, DTLS and multiplexed RTCP (RFC 5761).
-                    if let Some(log) = &source.stats.trial
-                        && rtp
-                    {
-                        log.sent_rtp(pkt.contents.len(), Instant::now());
                     }
                 }
                 continue;
@@ -251,7 +244,6 @@ pub async fn run(
                         track = Some((m.mid, pt, immediate));
                     }
                     Event::Connected => {
-                        source.stats.event("rtc_connected");
                         tracing::info!("WebRTC connected");
                     }
                     Event::KeyframeRequest(_)
@@ -316,7 +308,6 @@ pub async fn run(
                         }
                     }
                     Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
-                        source.stats.event("ice_disconnected");
                         break;
                     }
                     _ => {}
@@ -330,11 +321,6 @@ pub async fn run(
             deadline = Instant::now() + Duration::from_secs(15);
         }
         if Instant::now() >= deadline {
-            source.stats.event(if feed.is_some() {
-                "video_timeout"
-            } else {
-                "rtc_setup_timeout"
-            });
             bail!("timeout waiting for ICE, DTLS or video");
         }
         // str0m queues an access unit on write and asks for an already
@@ -378,17 +364,11 @@ pub async fn run(
                     let zero = MediaTime::from_hundredths(0);
                     writer = writer.playout_delay(zero, zero);
                 }
-                if let Some(log) = &source.stats.trial {
-                    log.picture(&frame.data, source.stats.bitrate.load(Ordering::Relaxed));
-                }
                 burst=rate.burst(now, frame.data.len(), source.game120());
                 writer.write(pt,now,MediaTime::from_90khz(ticks),frame.data)?;
                 wrote_frame = true;
                 if let Some(log) = &mut trace {
                     log.written();
-                }
-                if let Some(log) = &source.stats.trial {
-                    log.submitted();
                 }
                 deadline=now+Duration::from_secs(10);
             }
@@ -457,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn only_paired_bench_and_trial_can_negotiate_one_marker_channel() {
+    fn only_paired_bench_and_desktop_can_negotiate_one_marker_channel() {
         let base = "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\n";
         let data = "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
         assert!(viewer_offer(base, false) && viewer_offer(base, true));
@@ -551,12 +531,12 @@ mod rtc_smoke {
             .accept_answer(pending, SdpAnswer::from_sdp_string(&answer)?)?;
         // A static desktop only repeats a few frames per second.
         let (quality, count) = if source.is_file() {
-            (Quality::Game60, 30)
+            (Quality::Local { fps: 60 }, 30)
         } else {
-            (Quality::Game120, 5)
+            (Quality::Local { fps: 120 }, 5)
         };
         let bytes = tokio::select! {
-            result=run(rtc,host,Stream::new(source,quality,None),None)=>{result?;bail!("host exited before {count} frames");}
+            result=run(rtc,host,Stream::new(source,quality),None)=>{result?;bail!("host exited before {count} frames");}
             result=read_frames(peer,viewer,negotiated,count)=>result?,
             _=tokio::time::sleep(Duration::from_secs(8))=>bail!("loopback timeout"),
         };

@@ -77,7 +77,7 @@ Tailnet routing and access policy remain under Tailscale.
 This shares the **entire unlocked Windows console**, including visible
 notifications. Use one dedicated Sunrise VDD with no other active display.
 See [which host and driver combinations have been tested](../README.en.md#windows-host-compatibility).
-Pair only devices you trust with desktop control. The listener has no trial timer and runs
+Pair only devices you trust with desktop control. The listener runs
 until stopped. It does not install a service or start at Windows login.
 
 The default **屏幕采集 · WGC** profile streams at 60 fps. The host requests
@@ -467,103 +467,8 @@ control request or socket invalidates the offer.
 
 Windows can [decline foreground activation](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow).
 A tray menu can keep mouse capture even when the main window is hidden.
-On the public desktop the standard host checks right presses, including
-touch long presses, over the notification area before forwarding them to
-either input path. It skips the NVIDIA icon and unreadable or changing
-targets, shows a warning and consumes the matching release. It reads the
-icon label locally with a bounded wait. No label goes to the viewer.
-This is a precaution for a known popup, not a general permission check.
+If a protected menu holds the pointer, press Esc on the host keyboard before resuming control.
 
-If a protected menu already owns capture, press Esc on the **host keyboard**
-and re-enable control. The browser's normal Esc shortcut pauses control.
-Administrator input still cannot control a system-owned menu. If the previous app is unavailable
-or the switch fails, return to a normal window on the host. This action
-cannot control an elevated app or approve a UAC prompt. The host still
-requires the unlocked Default desktop.
-
-### Short direct IPv6 game trial on Windows
-
-Use this opt-in mode only for a dedicated, unlocked Sunrise VDD console
-with one 1920×1080 display. Start a game that covers the whole output.
-The source is the display, so notifications and overlays can be visible.
-This trial defaults to silent, view-only playback. Never send a private link to anyone
-who should not see this screen. There is no persistent listener, relay,
-Tailscale setup or automatic firewall configuration.
-
-In a regular terminal start the Web process with one specific, assigned
-global unicast IPv6 address. Within 35 seconds start the same executable's
-local capture worker in an elevated terminal on that console. Supply the
-PID printed by the first process and the local game's PID.
-
-```powershell
-& $web --ipv6-trial $ipv6
-& $web --ipv6-trial-worker $webPid --game-pid $gamePid
-```
-
-For manual SuperTuxKart play, start a single-player race without
-`--profile-time`. Add `--kart-controls` to the first command only. The
-worker passes the locally selected game PID to the regular Web process.
-That process checks the SuperTuxKart window, posts only driving keys
-directly to it and never grants desktop control. The game must keep
-covering the VDD. The public trial still rejects `--allow-input`.
-
-Select **启用驾驶** after connecting or entering fullscreen. Use WASD
-or the arrow keys, V to drift, N for nitro, Space to use an item, B to
-look back and Backspace to rescue the kart. Touchscreens show a pad
-with simultaneous steering and throttle. Press Esc or **退出驾驶** to
-release keys. Losing focus or disconnecting also releases input.
-Reconnects start in view-only mode.
-
-The first process listens for HTTPS on TCP 48443 for at most 15 minutes.
-Its in-memory certificate changes on every launch. Check the full SHA-256
-fingerprint from the local console against the certificate presented by
-the client before entering the 48-character connection code. Do not
-install the certificate as a trusted root. If the identity cannot be
-verified, do not submit the code. Use a browser with native IPv6 access.
-The URL without the secret is `https://[IPv6-address]:48443/`.
-
-The authenticated WebRTC offer binds UDP 48443 on that same IPv6.
-Media is restricted to the actual HTTPS peer IP. Proxying HTTPS alone,
-changing IPv6 addresses mid-session or blocking incoming UDP can prevent
-WebRTC playback. Check the ICE state and **IPv6 · 直连** in the performance
-panel. Neither a local browser test nor the presence of a public address confirms
-external reachability through a router or ISP. Stop the host with Ctrl+C
-to revoke access early. Any separately authorized firewall exceptions
-must have their own cleanup.
-
-### Game controllers and game audio
-
-The local `--bench-iddcx-game` and direct `--ipv6-trial` modes support
-three separate grants on the **Web process**. The local capture worker
-still takes only the Web PID and game PID. Start the Web process first if
-the game enumerates controllers at launch. Once the host prints its PID,
-launch the game on the dedicated display and start the worker within
-35 seconds.
-
-```powershell
-# Loopback example. Use the Web PID and game PID in the worker terminal.
-& $web --bench-iddcx-game --loopback-v6 --rtc-immediate --game-controls --gamepad --game-audio
-& $web --bench-iddcx-worker $webPid --game-pid $gamePid
-```
-
-- `--game-controls` delivers ordinary game keys, absolute pointer movement,
-  left/middle/right buttons and scrolling to the selected window. It uses
-  window messages. Games requiring raw input or relative mouse look may
-  ignore them. Esc releases control. Alt, Tab, Windows keys, function keys
-  and lock keys are excluded. This mode and `--kart-controls` are mutually
-  exclusive.
-- `--gamepad` also requires `--game-controls` and an existing working
-  ViGEmBus installation. The host creates one Xbox 360 controller for its
-  lifetime. **Other Windows applications can see this device.** Keep only
-  the intended game running on this console and share access only with a
-  trusted player. Sunrise does not install or update drivers.
-- `--game-audio` captures only the pinned game process and its children
-  through WASAPI application loopback. It can be granted independently.
-  Select **开启声音** and use the local volume slider in settings. Unsupported
-  capture or a game with no sound leaves the stream silent. There is no
-  fallback to the system mix. Audio uses 10 ms packets of 48 kHz stereo
-  PCM16 over the authenticated companion socket, about 1.54 Mbps plus
-  transport overhead.
 
 After connecting, select **启用控制**. Connect the physical controller to
 the viewing device, select **切到外接** if the touch pad is visible, and
@@ -640,102 +545,6 @@ device flags. Use only on your own active desktop with a trusted viewer.
 | 游戏 · 60 fps | 60 | 24 |
 | 游戏 · 120 fps | 120 | 45 |
 
-## 15-minute game trial
-
-With a current build, run one of these on your own interactive Windows desktop.
-
-```powershell
-# Local, view only
-.\target\release\sunrise-web.exe --trial
-# Or private Tailscale, with keyboard, mouse and touch
-.\target\release\sunrise-web.exe --trial --tailscale --allow-input
-```
-
-The trial uses loopback TCP 18092, optional private HTTPS 8445, and prefers
-UDP 48125 for WebRTC. It refuses a busy HTTPS port, audio, benchmarks and
-virtual display management. The host stops after 15 minutes including time
-spent waiting for a viewer. Reconnecting or refreshing does not renew it.
-Ctrl+C ends the trial early. The countdown is an estimate, enforced by the
-host. Opening the link starts video. With the input flag, anyone able to
-reach the host with the full link can control the desktop. Keep it private.
-Select **启用控制** to play and press **Esc** to release input.
-
-The trial preselects **游戏 · 120 fps** and enables the WebRTC immediate
-playout hint. While receiving either game profile over WebRTC, toggle **串流设置 →
-Canvas 自绘** to compare renderers without reconnecting. The trial starts
-with canvas enabled at 120 fps. Selecting 60 fps starts with native video.
-Ordinary launches still use native video by default.
-The viewer keeps the native video playing and draws from a cloned track.
-The 120 fps VDD canvas requests room for two decoded frames to tolerate a
-short main-thread stall. It consumes each frame immediately without waiting
-for the queue to fill. Other profiles request one slot. The viewer falls
-back to video if the drawing path is unavailable, stalls or overloads
-the main thread. In canvas mode **性能**
-counts draws and measures the synchronous draw call. Actual display time
-remains unknown. For lower bandwidth, choose **游戏 · 60 fps** and
-**应用并重连**. Neither profile changes the desktop refresh rate.
-
-### Confirming a WebRTC trial
-
-All trials use WebRTC. Older `--trial` commands can still include
-`--rtc-only` with no effect. **性能** shows the ICE state. A successful
-handshake alone does not confirm that the player has displayed a frame.
-
-If the screen looks black, press **Esc** to release control. During a live
-WebRTC game trial, open **串流设置 → 检查黑屏并请求关键帧**. The button
-releases held input and checks a single 32 × 18 sample of the decoded video
-locally in the browser. A very dark scene may also look black to this test.
-Neither the sample nor the result is saved or transmitted. If the sample
-contains colour, compare with **Canvas 自绘** on the same connection. If it
-looks black even with a bright desktop, check capture, encode and decode.
-An advancing frame counter alone cannot distinguish black pixels from a
-visible desktop.
-
-Every trial creates a new `target/sunrise-trials/trial-*.jsonl` under the
-host's working directory before opening a private endpoint. The directory
-must be writable. Normal launches do not create a report. Keep the report
-until you have checked the run. Do not save or forward the host console,
-which includes the private link.
-
-- Group records by `stream` within one file. `requested` identifies the selected
-  profile and transport. `rtc_connected` records a handshake. Only a non-null
-  `renderer` confirms that the connected browser reported frames advancing
-  on `canvas` or native `video`. The viewer sends this label on
-  its authenticated companion channel even with the panel closed.
-- Check `viewer_reason` for the browser's decision and the ICE state it saw
-  before closing the peer. If a connection never reaches the host or the
-  browser cannot report back, this information may only appear in the viewer.
-- For each interval, `fresh_fps` counts newly sampled textures, `encoded_fps`
-  includes repeats, and `submitted_fps` counts frames handed to the WebRTC
-  writer. Browser display rate is measured separately.
-  `mean_encode_us` only uses frames with encoder timing. File replay reports
-  null for capture and encoding. Counts survive intervals too short to show
-  a rate. For a session average, divide total counts by total measured time
-  using `duration_us`, including the final interval.
-- For WebRTC, `rtp_packets_sent` and `rtp_bytes_sent` count successful RTP
-  sends per interval, including retransmissions and excluding IP/UDP headers.
-  `peak_packets_ms` is the largest count in a fixed 1 ms bucket.
-  `max_picture_bytes` and `idrs` describe the encoded pictures offered to the
-  writer. `target_bps` is the latest requested encoder rate. The passive
-  `route` label may be unknown. `rx` holds the latest **cumulative**
-  video receiver counters reported during the interval (packets, packets lost,
-  frames received, frames decoded, frames dropped, decoded keyframes, PLI and
-  NACK counts). Compare successive reports for the same receiver. Do not sum
-  them. Missing feedback is null. The counters travel over the authenticated
-  companion socket during a visible trial after playback starts, even with
-  the panel closed. A request logged as `refresh_requested` is not proof that
-  a new keyframe reached the decoder.
-- During a public game trial, opening the panel also enables `timings`.
-  Each entry pairs the same passive marker's `ws_us`, optional `rtc_us`,
-  first arrival at the host (`first`) and the matching frame's `probe_us`.
-  `wait_us`, `capture_us`, `encode_us`, `queue_us` and `render_us` describe
-  that picture. `ice_us` and `heartbeat_us` are nearby independent readings.
-  The browser reports a completed sample on the next panel tick. Compare
-  durations within a sample. The journal drops the marker ID.
-- Rows are written about once a second and when a session ends. Force-killing
-  the host can lose the last interval. The report contains no URLs, IP
-  addresses, session keys, SDP, input events or media.
-
 ## Game mode
 
 For a dedicated Sunrise display, see [native VDD setup and loopback
@@ -758,14 +567,13 @@ hitting the edge of the browser. **Esc**, losing pointer lock or focus,
 and disconnecting all release control. Re-enable it after reconnecting.
 For menus and strategy games, leave the pointer unlocked. Mouse lock needs
 browser Pointer Lock support. Windows receives relative SendInput motion,
-which is subject to OS settings and the game's input policy. A pinned Parsec
-display keeps absolute input so motion cannot cross onto another display.
+which is subject to OS settings and the game's input policy.
 Selecting game mode never grants input or sound.
 
 - The local native path polls DXGI at the frame deadline on the requested
   monitor (primary by default). An idle initial DXGI timeout or an 8-bit
   format other than BGRA8 selects WGC on that same monitor. The RDP, FFmpeg
-  desktop and pinned Parsec paths also use WGC. Each fresh BGRA image is
+  desktop paths also use WGC. Each fresh BGRA image is
   copied once on the GPU to keep the capture surface lifetime independent of
   the encoder. HDR and 10-bit DXGI use the existing GPU conversion into BGRA.
   NVENC reads the persistently registered BGRA texture directly. No raw pixel
@@ -773,7 +581,7 @@ Selecting game mode never grants input or sound.
   The WGC device must support NVIDIA hardware encoding. An existing
   `ffmpeg-nvenc` host still validates its configured executable at startup
   for the other presets. A disconnected or minimized RDP session can still
-  interrupt capture. The usual Parsec session and binding checks still apply.
+  interrupt capture.
 - Web SDR capture through WGC or DXGI uses the [quality-tested encoder](media-engine.md#paired-game-quality-test)
   with H.264 P3 at 60 fps or P2 at 120 fps. This includes the default adaptive
   resolution desktop. Direct IddCx capture retains the installed driver's
@@ -1027,9 +835,9 @@ viewer so you can paste a newly generated link.
 
 When automatic recovery is on, after 1.5 seconds without a new displayed frame
 on a connected WebRTC peer the viewer releases input and resumes a paused video
-element. In a game trial it also requests a keyframe over the companion socket.
+element. On a VDD session it also requests a keyframe over the companion socket.
 The automatic attempt runs once per stall. The host accepts at most one extra
-request per two seconds per stream. This does not extend the trial or reset
+request per two seconds per stream. This does not reset
 the watchdog. Enable input again only after the picture recovers.
 
 With automatic recovery enabled, a closed or failed peer or a visible
@@ -1086,7 +894,7 @@ direction and a callback gap of at least 350 ms in the same sample or
 within the following 2.2 seconds indicate a possible clock-related pause.
 With a retry available, recovery enabled and the game companion
 connected, the viewer releases held input and requests a keyframe on
-resume. A non-trial VDD game lease accepts at most one such request every
+resume. A VDD game lease accepts at most one such request every
 two seconds after streaming starts. The viewer allows 300 ms for playback
 to resume before a stall retry. After a pause shorter than 1.2 seconds,
 one more gap of at least 350 ms ending within 1.2 seconds can renew this
@@ -1115,127 +923,6 @@ the same desktop with your Windows account. Return to the original browser tab
 and choose **重新连接**. A restart generates a new private link. The viewer
 cannot sign in, unlock the PC or switch sessions. Keep physical access to the
 active desktop private.
-
-## On-demand Parsec virtual display
-
-Experimental Windows mode for a host with **Parsec VDD 0.45** already installed.
-Run it from your own unlocked local console. It works without an RDP client.
-It cannot activate a disconnected session, log in, unlock Windows or switch
-desktops. The Rust host uses the
-[community-documented VDD interface](https://github.com/nomi-san/parsec-vdd/blob/main/docs/PARSEC_VDD_RE.md).
-It never installs, resets or updates the driver.
-
-Use this mode only when the adapter is idle. Check for other display managers
-such as ParsecVDisplay before starting. Sunrise requires exclusive device access
-and checks for existing Parsec screens, including present but inactive monitors.
-For an existing extended screen use [the capture-only mode below](#viewing-an-existing-parsec-virtual-display).
-Adding or removing a monitor can briefly blank a screen or rearrange windows.
-The other screens can stay visible to people nearby. Sunrise leaves monitor
-power, primary display selection and app placement to Windows.
-
-Run the preflight first. It checks the console, device and version without
-creating a display or capturing video.
-
-```powershell
-$web = '.\target\release\sunrise-web.exe'
-& $web --check-managed-parsec
-```
-
-After it passes, run a single local test when it is safe to change the layout.
-This creates one output, samples 20 WGC frames in memory, reports visibility
-and timestamp counts, then releases the output and checks removal. Neither
-command opens a listener, creates a link, needs FFmpeg or saves images.
-
-```powershell
-& $web --probe-managed-parsec
-```
-
-For regular viewing, build the full Web host as above. Use a trusted FFmpeg
-with H.264 NVENC and leave `SUNRISE_VIDEO_SOURCE` unset or set to
-`ffmpeg-nvenc`. Omit `--tailscale` to run on loopback.
-
-```powershell
-$env:SUNRISE_FFMPEG = (Get-Command ffmpeg.exe -CommandType Application).Source
-& $web --manage-parsec --tailscale
-```
-
-The host starts idle. An authenticated video session creates one screen.
-Windows must expose it as a single active, unmirrored output within five
-seconds of creation. Sunrise pins capture to the returned target and removes
-only the slot allocated to this session. A missing or ambiguous output stops
-capture without falling back to another screen. The viewer shows **按需虚拟屏**.
-Sound and control remain off by default. If granted, they apply to the entire
-user session.
-
-To allow mouse, keyboard and touch gestures without audio, start the full
-host with the following flags instead. Only share the full link with a
-trusted viewer. Anyone who can reach this host and has the link can control
-the signed-in desktop.
-
-```powershell
-& $web --manage-parsec --allow-input --tailscale
-```
-
-Choose **启用控制** once you see **按需虚拟屏**. Click your target app to
-focus it before typing. The host checks the captured display again when
-enabling control. It maps pointer positions to that display, including
-negative desktop coordinates. Windows still sends keys to the foreground
-app, which could be on another monitor. Press **Esc** to release control.
-After a reconnect, explicitly enable control again.
-
-An explicit stop received for the active session starts cleanup after capture
-ends. A quality change or lost video connection allows up to
-15 seconds after capture ends to reuse the screen. After that Sunrise removes
-the output. Driver operations can take several seconds. Ctrl+C requests cleanup
-even during the reconnect interval. If removal cannot be verified, check the
-local display state before retrying.
-
-## Viewing an existing Parsec virtual display
-
-Use this mode for a Windows desktop that already has a single active, extended
-Parsec VDD screen. Run Sunrise in your signed-in local console session. Once
-started there, Sunrise can stream that screen without an RDP client. It leaves
-the display layout, power state and Windows sign-in unchanged. Windows and apps
-on any other screen stay on that screen. Place the app you want to see on the
-virtual screen first.
-
-The two checks below run locally without opening a port or generating a link.
-The first checks the session, adapter and display path using metadata alone.
-The second opens Windows Graphics Capture (WGC) and samples brightness in
-memory for about one second. It reports counts and saves no images. A static
-desktop can have one distinct timestamp. If all samples are near black, try a
-bright window on the virtual display before repeating the probe.
-
-```powershell
-$web = '.\target\release\sunrise-web.exe'
-& $web --check-parsec
-& $web --probe-parsec
-```
-
-After both checks pass, use a trusted local FFmpeg build with H.264 NVENC.
-The command below starts a silent, view-only session on the private tailnet.
-Omit `--tailscale` to test on loopback.
-
-```powershell
-$env:SUNRISE_FFMPEG = (Get-Command ffmpeg.exe -CommandType Application).Source
-& $web --parsec --tailscale
-```
-
-The display selection limits video capture. If you explicitly enable audio or
-control, those permissions still apply to the Windows session as a whole.
-The host pins WGC to the verified monitor handle and uses FFmpeg/NVENC. This
-mode overrides numeric monitor and capture backend preferences. Leave
-`SUNRISE_VIDEO_SOURCE` unset or set it to `ffmpeg-nvenc`. The initial encoder
-feed allows up to eight frames by default. The usual quality profiles apply.
-
-The host refuses to start if the adapter is missing or ambiguous, the
-selected source is cloned, or the host runs inside RDP. It checks the
-binding again when a viewer connects, when capture starts and once per
-second during streaming. Losing the selected display stops the stream.
-Reconnects require the same binding. If Windows reassigns the display, run
-the checks again and restart the host to receive a fresh link. No physical
-display fallback is attempted. This mode does not install or activate a
-virtual display, hide the physical monitor, unlock Windows or switch sessions.
 
 ## Capture
 
@@ -1363,7 +1050,7 @@ it as a test video. File mode never activates on desktop failure.
 
 Rust owns the native host, browser logic and viewer lifecycle. wasm-bindgen provides
 JavaScript bindings. Chrome or Edge performs H.264 decoding. SDP offers contain one
-receive-only video track. The IPv6 trial and local game benchmark
+receive-only video track. The IPv6 desktop and local game benchmark
 also accept one optional SCTP section for passive markers. A lossy, unordered
 data channel can carry a copy of the numeric marker. The first arrival arms
 one measurement. The authenticated WebSocket collects the exact frame ID
