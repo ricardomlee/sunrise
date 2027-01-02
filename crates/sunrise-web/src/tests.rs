@@ -10,7 +10,7 @@ fn package_accepts_normal_modes_and_rejects_fixture_switches() {
     for args in [
         &["--bench-iddcx-worker", "123"][..],
         &["--ipv6-desktop", "::1", "--rtc-immediate"],
-        &["--ipv6-desktop", "::1", "--tailscale"],
+        &["--ipv6-desktop", "::1", "--tailscale", "--native-vdd"],
         &["--desktop-worker", "123", "--game-pid", "123"],
     ] {
         assert!(!desktop_command(args));
@@ -18,6 +18,7 @@ fn package_accepts_normal_modes_and_rejects_fixture_switches() {
     for args in [
         &[][..],
         &["--tailscale"],
+        &["--ipv6-desktop", "2408:abcd::12", "--tailscale"],
         &["--allow-input", "--audio"],
         &[
             "--ipv6-desktop",
@@ -83,7 +84,6 @@ fn dedicated_desktop_has_explicit_grants() {
     assert!(parse(&["--allow-input", "--admin-input"]).is_err());
     for flag in [
         "--admin-input",
-        "--tailscale",
         "--loopback-v6",
         "--native-vdd",
         "--gamepad",
@@ -272,9 +272,10 @@ fn windows_launcher_dispatch() -> Result<()> {
         "--admin-input",
         "--gamepad",
         "--audio",
+        "--tailscale",
     ];
     assert!(
-        matches!(parse(&public)?,Command::Serve(o) if o.mode.public_ip().is_some() && o.input && o.admin_input && o.audio && o.gamepad)
+        matches!(parse(&public)?,Command::Serve(o) if o.share_tailnet && o.mode.public_ip().is_some() && o.input && o.admin_input && o.audio && o.gamepad)
     );
     assert!(matches!(
         parse(&["--desktop-worker", "42"])?,
@@ -308,9 +309,52 @@ fn windows_launcher_dispatch() -> Result<()> {
         &["--bench-iddcx-worker", "42"],
         &["--bench-gpu"],
         &["--bench-network"],
-        &["--ipv6-desktop", "2408:abcd::12", "--tailscale"],
+        &[
+            "--ipv6-desktop",
+            "2408:abcd::12",
+            "--tailscale",
+            "--loopback-v6",
+        ],
     ] {
         assert!(parse(invalid).is_err());
     }
     Ok(())
+}
+
+#[test]
+fn shared_tailnet_desktop_keeps_media_and_input_options_without_public_peer_pinning() {
+    let primary = Options::parse(
+        [
+            "--ipv6-desktop",
+            "2408:abcd::12",
+            "--tailscale",
+            "--audio",
+            "--allow-input",
+            "--gamepad",
+            "--admin-input",
+        ]
+        .into_iter()
+        .map(String::from),
+    )
+    .unwrap();
+    assert!(primary.share_tailnet && primary.mode.public_ip().is_some());
+    let private = primary.tailnet_desktop();
+    assert!(!private.share_tailnet && private.mode.public_ip().is_none());
+    assert!(private.mode.desktop() && private.mode.paired_probe() && private.mode.remote());
+    assert!(
+        private.input
+            && private.audio
+            && private.admin_input
+            && private.gamepad
+            && private.rtc_immediate
+    );
+    assert!(!Mode::Tailscale { native: false }.desktop());
+    assert!(
+        Options::parse(
+            ["--ipv6-desktop", "::1", "--tailscale"]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_err()
+    );
 }

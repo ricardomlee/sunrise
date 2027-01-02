@@ -5,10 +5,8 @@ use sunrise_media_engine::modes::Mode;
 
 pub(crate) fn select_mode(desired: Mode) -> Result<VddTarget> {
     let link = LINK.get().context("missing worker")?;
-    let mut file = link
-        .pipe
-        .lock()
-        .map_err(|_| anyhow::anyhow!("capture pipe failed"))?;
+    let mut file = link.acquire()?;
+    file.pending = true;
     request(
         &mut file,
         SELECT_MODE,
@@ -24,6 +22,7 @@ pub(crate) fn select_mode(desired: Mode) -> Result<VddTarget> {
         );
         *word = u32::from_le_bytes(bytes);
     }
+    file.pending = false;
     let [lo, hi, id, actual] = words;
     let mode = Mode::from_id(actual).context("host rejected display mode")?;
     let output = VddTarget::bind_sole_output([lo, hi, id])?;
@@ -82,7 +81,7 @@ impl Lease {
     }
     pub(super) fn check(&self, output: VddTarget) -> Result<()> {
         ensure!(
-            self.applied.is_none_or(|t| t == output),
+            self.applied.is_none_or(|t| t.same_path(output)),
             "Sunrise display changed after mode selection"
         );
         Ok(())

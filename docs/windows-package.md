@@ -9,7 +9,7 @@
 - **版本与验证范围**　主机和 VDD 0.3.0.2 面向 Windows 10 2004 x64（内部版本 19041）及更新系统。已通过离线检查，Win10 真机安装和串流仍待验证。已实测的组合是 Windows 11 x64、RTX 4060 Ti 和 VDD 0.3.0.1。旧版 0.3.0.1 安装包仍要求内部版本 22621 起。
 - **浏览器客户端**需要能解码 H.264 的 Chrome 或 Edge，无需安装虚拟屏驱动，也不受主机的 Windows 版本要求限制。
 - 主机需要 [Microsoft Visual C++ v14 x64 运行库](https://learn.microsoft.com/zh-cn/cpp/windows/latest-supported-vc-redist)和标准安装位置的 PowerShell 7.4 或更高版本（x64）。公网进程以当前用户普通权限运行。采集和可选的管理员输入进程在同一会话单独运行，启动时需在主机确认 UAC。
-- 主机和客户端需要可直连的 IPv6。域名的 AAAA 记录直接指向主机本地的公网 IPv6。网络须允许该地址的 TCP 和 UDP 48443。启动器不会修改防火墙、安装服务或设置开机启动。
+- 使用公网入口时，主机和客户端需要可直连的 IPv6。域名的 AAAA 记录直接指向主机本地的公网 IPv6。网络须允许该地址的 TCP 和 UDP 48443。启动器不会修改防火墙、安装服务或设置开机启动。
 - 从可信来源核对整个 ZIP 的 SHA-256，解压到仅可信用户能修改的目录。包内校验用于发现损坏。请勿在来源不明的脚本上确认 UAC。参阅 [签名政策](code-signing.md) 了解签名、隐私和卸载说明。
 - **如果包内有 UNSIGNED.md**，主程序、安装工具和驱动均未签名。请先阅读该文件。仅在已有兼容驱动时使用桌面功能，跳过安装步骤。没有驱动时，可按[项目首页](https://github.com/ricardomlee/sunrise)从源码构建开发版，用现有显示器在本机试播。
 
@@ -57,6 +57,30 @@ $ip = Read-Host '输入本机公网 IPv6 地址'
 在另一个普通权限 PowerShell 窗口中，运行 `.\scripts\pair-device.ps1 -Domain desk.example.com`。客户端打开 `https://desk.example.com:48443/`，选择 **配对新设备**，在 10 分钟内输入本机显示的一次性配对码，然后设置通行密钥。示例域名请换成自己的域名。
 
 键鼠默认可用，须在页面点击启用。加 `-ViewOnly` 可限制为观看。已安装兼容 ViGEmBus 的主机可加 `-Gamepad`，将浏览器手柄映射为 Xbox 手柄。按 Ctrl+C 停止本次服务。升级或回退时先停止进程，再从另一份解压目录启动整套程序。请勿混用不同版本的网页和本机进程。
+
+## 同时使用 Tailscale
+
+主机仍需配置上面的公网入口。在已登录同一 tailnet、已启用 MagicDNS 和 HTTPS 的环境下，给启动命令加上 `-Tailscale`。此时客户端可通过 Tailscale IPv4 连接。按需加上 `-Gamepad` 和 `-AdminInput`，两个入口使用相同的开关。
+
+```powershell
+.\Start-Sunrise.ps1 -Domain $domain -IPv6 $ip -Audio -Tailscale
+```
+
+在主机的另一个窗口运行以下命令。客户端打开打印出的 HTTPS 地址，使用为该域名生成的配对码。浏览器按域名保存通行密钥，已在公网域名配对的设备也需要在此入口配对一次。查看或撤销设备时请指定对应的域名。
+
+```powershell
+$name = (tailscale.exe status --json | ConvertFrom-Json).Self.DNSName.TrimEnd('.').ToLowerInvariant()
+"https://${name}:8444/"
+.\scripts\pair-device.ps1 -Domain $name -Port 8444
+```
+
+Tailscale Serve 在 tailnet 内提供 HTTPS 8444，转发到本机回环地址 127.0.0.1 的 18091 端口。WebRTC 使用主机 Tailscale IPv4 的 UDP 48443。检查 tailnet 访问规则和防火墙是否允许这些端口。启动器不会更改访问规则或启用 Funnel。端口被占用或 Tailscale 暂时离线时，公网入口保持运行，主机定期重试 Tailscale。两个入口共用一个串流名额，换入口前请先结束当前串流。
+
+## 全屏游戏与采集恢复
+
+游戏切换到同一块 Sunrise 屏的其他受支持模式后，主机会跟随新的实际尺寸重建画面并请求关键帧。游戏可能覆盖客户端选择的分辨率。需要固定尺寸时，可将游戏设为无边框窗口，并匹配虚拟屏尺寸。
+
+使用启动器时，采集进程退出后会自动重启。浏览器连接仍在时，主机会尝试原地恢复。若 Windows 已锁屏、切到 RDP、接入其他屏幕或更换了显示路径，请先恢复原来的独占虚拟屏和本机控制台，再重新连接。主机不会自动改采其他屏幕。
 
 ## 可选的管理员输入
 

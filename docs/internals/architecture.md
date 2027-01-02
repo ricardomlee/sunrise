@@ -70,6 +70,7 @@ The operation determines which component owns each resource.
 | `--audio` | Permit the viewer to request system audio |
 | `--gamepad` | Prepare an Xbox target for an input-enabled IPv6 desktop |
 | `--admin-input` | Permit local broker grants on an input-enabled IPv6 desktop |
+| `--ipv6-desktop ADDRESS --tailscale` | Add a second Passkey origin for the same desktop, with tailnet UDP 48443 |
 | `--desktop-worker PID` | Serve the named local host's display requests |
 | `--desktop-input-worker PID` | Run the local input worker, optionally with `--password-file PATH` |
 | `--set-admin-password PATH` | Set the local verifier through the host dialog |
@@ -185,6 +186,13 @@ Commands select a mode, pin a display, open a source, read or close it.
 Read requests have bounded payloads and deadlines.
 The IPC header carries frame size, timestamps and stage timings.
 Both peers must agree on the header layout before interpreting a frame.
+
+A mode change on the same sole target and source can reopen capture inside the current RTC session.
+Recheck the device, session and display path before publishing the new geometry and requesting an IDR.
+Do not reapply the client's initial preference over an exclusive fullscreen game.
+The launcher supervises the capture process with bounded backoff. A replacement must pass a fresh pipe handshake.
+Discard incomplete replies and clear the picture event before reusing the pipe.
+The web host, its device logins and the optional input worker keep independent lifetimes.
 
 An ordinary disconnect starts a short grace period.
 Reconnect within about ten seconds to keep the selected mode.

@@ -21,11 +21,67 @@ pub(super) const NORMAL: Ports = Ports {
     udp: 48124,
 };
 
-struct Foreground(Child);
+struct Foreground {
+    child: Child,
+    #[cfg(all(windows, feature = "capture-windows"))]
+    _job: Option<std::os::windows::io::OwnedHandle>,
+}
+
+impl Foreground {
+    fn launch(ports: Ports) -> Result<Self> {
+        let mut command = Command::new(cli()?);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        let child = command
+            .args([
+                "serve",
+                &format!("--https={}", ports.https),
+                &format!("http://{}", ports.local),
+            ])
+            .stdin(Stdio::null())
+            .spawn()
+            .context("cannot start foreground Tailscale Serve")?;
+        let process = Self {
+            child,
+            #[cfg(all(windows, feature = "capture-windows"))]
+            _job: None,
+        };
+        #[cfg(all(windows, feature = "capture-windows"))]
+        let process = process.bind_lifetime()?;
+        Ok(process)
+    }
+
+    // The package launcher can stop the host without running destructors.
+    // Never leave a foreground HTTPS proxy pointing at a reusable local port.
+    #[cfg(all(windows, feature = "capture-windows"))]
+    fn bind_lifetime(mut self) -> Result<Self> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows::Win32::{Foundation::HANDLE, System::JobObjects::*};
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: private, non-inheritable job, owned until the child exits.
+        unsafe {
+            let job = CreateJobObjectW(None, None)?;
+            self._job = Some(OwnedHandle::from_raw_handle(job.0));
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                size_of_val(&info) as u32,
+            )?;
+            AssignProcessToJobObject(job, HANDLE(self.child.as_raw_handle()))?;
+        }
+        Ok(self)
+    }
+}
+
 impl Drop for Foreground {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -118,17 +174,7 @@ impl Endpoint {
             "Tailscale port {} is already in use. Existing settings were left intact.",
             ports.https
         );
-        let child = Foreground(
-            Command::new(cli()?)
-                .args([
-                    "serve",
-                    &format!("--https={}", ports.https),
-                    &format!("http://{}", ports.local),
-                ])
-                .stdin(Stdio::null())
-                .spawn()
-                .context("cannot start foreground Tailscale Serve")?,
-        );
+        let child = Foreground::launch(ports)?;
         std::thread::sleep(Duration::from_millis(650));
         let mut endpoint = Self {
             origin,
@@ -142,7 +188,7 @@ impl Endpoint {
     fn check(&mut self) -> Result<()> {
         if let Some(child) = self.child.as_mut() {
             ensure!(
-                child.0.try_wait()?.is_none(),
+                child.child.try_wait()?.is_none(),
                 "Tailscale Serve stopped. Check HTTPS and the port on this machine."
             );
         }

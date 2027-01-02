@@ -481,6 +481,7 @@ pub fn produce(
     kind: Kind,
     fps: u32,
     bitrate: u32,
+    negotiated: Option<VddTarget>,
 ) -> Result<CaptureEnd> {
     let offscreen = kind.offscreen();
     let _schedule = if offscreen {
@@ -499,9 +500,11 @@ pub fn produce(
     if let Some(output) = target {
         output.position()?;
         ensure!(
-            stats.display.set(Target::Vdd(output)).is_ok(),
-            "VDD target changed"
+            negotiated.is_none_or(|t| t == output),
+            "VDD changed after selection"
         );
+        stats.desktop_fallback.store(false, Ordering::Relaxed);
+        stats.set_display(Some(Target::Vdd(output)))?;
     }
     let interval = Duration::from_secs_f64(1.0 / fps as f64);
     let mut next = Instant::now();

@@ -142,8 +142,8 @@ async fn offer(
     } else {
         None
     };
-    let socket = if pinned.is_some() {
-        // The public desktop has exactly one authorized media port.
+    let socket = if pinned.is_some() || host.options.mode == crate::Mode::TailnetDesktop {
+        // Same port, distinct local addresses. Only public IPv6 uses peer pinning.
         UdpSocket::bind(SocketAddr::new(host.media_ip, public_v6::PORT)).await
     } else {
         media_socket(host.media_ip, port).await

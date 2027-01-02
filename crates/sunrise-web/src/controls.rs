@@ -392,7 +392,7 @@ pub fn device(
     host: &crate::Host,
 ) -> Result<impl FnMut(Action) -> Result<()> + Send + use<>> {
     mapped_device(
-        stats.display.get().copied(),
+        stats.display(),
         host.options.mode.desktop(),
         #[cfg(feature = "native-nvenc")]
         Some(host),
@@ -445,8 +445,23 @@ fn mapped_device(
         _ => bail!("no display selected"),
     };
     let handle = monitor.as_raw_hmonitor() as usize;
+    #[cfg(feature = "native-nvenc")]
+    let (mut target, mut handle) = (target, handle);
     let mut pointer = Pointer::default();
     Ok(move |action| {
+        #[cfg(feature = "native-nvenc")]
+        if dedicated
+            && !matches!(action, Action::Toggle(_, false))
+            && !matches!(action, Action::Pad(report) if report == Default::default())
+            && let Some(Target::Vdd(previous)) = target
+        {
+            let current = previous.current_sole()?;
+            if current != previous {
+                handle = vdd_monitor(current, None)?.as_raw_hmonitor() as usize;
+                target = Some(Target::Vdd(current));
+                pointer = Pointer::default();
+            }
+        }
         #[cfg(feature = "native-nvenc")]
         if let Action::Pad(report) = action {
             ensure!(dedicated, "controller requires a dedicated desktop");
@@ -466,9 +481,7 @@ fn mapped_device(
             match target {
                 #[cfg(feature = "native-nvenc")]
                 Some(Target::Vdd(output)) => ensure!(
-                    (!dedicated || output.is_only_output())
-                        && vdd_monitor(output, checks.as_mut())?.as_raw_hmonitor() as usize
-                            == handle,
+                    vdd_monitor(output, checks.as_mut())?.as_raw_hmonitor() as usize == handle,
                     "VDD changed during control"
                 ),
                 _ => {}

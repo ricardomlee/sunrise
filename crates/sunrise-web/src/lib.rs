@@ -225,22 +225,23 @@ async fn run_web(options: Options) -> Result<()> {
     });
     str0m::crypto::from_feature_flags().install_process_default();
     let named = site.is_some();
+    if options.share_tailnet {
+        ensure!(named, "sharing a desktop requires a Passkey domain");
+        let primary = host.clone();
+        tokio::spawn(async move {
+            loop {
+                match tailnet_desktop(&primary).await {
+                    Ok(()) => break,
+                    Err(e) => warn!("Tailscale desktop unavailable, retrying in 15s: {e:#}"),
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            }
+        });
+    }
     let app = app::router(host.clone());
     if named {
         println!("Sunrise Passkey {origin}/");
-        let weak = Arc::downgrade(&host);
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                let Some(host) = weak.upgrade() else { break };
-                if tokio::task::spawn_blocking(move || host.expire_revoked())
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
+        watch_devices(&host);
     } else {
         // Private console only. Do not put this link in tracing or access logs.
         println!(
@@ -273,4 +274,77 @@ async fn run_web(options: Options) -> Result<()> {
     }
     drop(host.active.lock().unwrap().take());
     Ok(())
+}
+
+fn watch_devices(host: &Arc<Host>) {
+    let weak = Arc::downgrade(host);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let Some(host) = weak.upgrade() else { break };
+            if tokio::task::spawn_blocking(move || host.expire_revoked())
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+}
+
+// Share hardware and the one viewer permit, never cookies, device stores,
+// active session handles, or the public listener’s peer/UDP policy.
+async fn tailnet_desktop(primary: &Host) -> Result<()> {
+    let ports = serve::NORMAL;
+    let listener = TcpListener::bind(ports.local).await?;
+    let endpoint = tokio::task::spawn_blocking(move || serve::Endpoint::new(true, ports)).await??;
+    validate_endpoint(&endpoint.origin, endpoint.ip, ports)?;
+    ensure!(tailnet(endpoint.ip), "missing private interface");
+    let uri = endpoint.origin.parse::<axum::http::Uri>()?;
+    let authority = uri
+        .authority()
+        .context("missing Tailscale authority")?
+        .clone();
+    let site = identity::Site::new(authority.host())?;
+    let host = Arc::new(Host {
+        auth: Some(auth::Auth::new(site, &endpoint.origin)?),
+        admin_password: primary.admin_password,
+        #[cfg(all(windows, feature = "native-nvenc"))]
+        pad: primary.pad.clone(),
+        origin: endpoint.origin.clone(),
+        bearer: String::new(),
+        media_ip: endpoint.ip.into(),
+        slot: primary.slot.clone(),
+        active: Mutex::new(None),
+        source: primary.source,
+        options: primary.options.tailnet_desktop(),
+    });
+    watch_devices(&host);
+    // Serve terminates TLS. Treat its loopback backend as one rate-limit
+    // bucket. Never infer login or public ICE permissions from proxy headers.
+    let app = app::router(host.clone())
+        .layer(axum::Extension(public_v6::Peer(Ipv4Addr::LOCALHOST.into())))
+        .layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                use axum::http::{StatusCode, header::HOST};
+                let valid = req.headers().get_all(HOST).iter().count() == 1
+                    && req
+                        .headers()
+                        .get(HOST)
+                        .is_some_and(|h| h.as_bytes() == authority.as_str().as_bytes());
+                async move {
+                    if !valid {
+                        return Err(StatusCode::FORBIDDEN);
+                    }
+                    Ok(next.run(req).await)
+                }
+            },
+        ));
+    println!("Sunrise Passkey {}/", host.origin);
+    let result = tokio::select! {
+        r = axum::serve(listener.tap_io(|tcp| { let _ = tcp.set_nodelay(true); }), app) => r.map_err(Into::into),
+        r = endpoint.wait() => r,
+    };
+    drop(host.active.lock().unwrap().take());
+    result
 }

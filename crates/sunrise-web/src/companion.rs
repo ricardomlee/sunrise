@@ -151,7 +151,7 @@ async fn run(host: Arc<Host>, mut ws: WebSocket, browser: Option<crate::auth::Br
     let mut next_grant = Instant::now();
     let mut budget_sent = 0;
     #[cfg(all(windows, feature = "native-nvenc"))]
-    let mut mode_sent = false;
+    let mut mode_sent = None;
     let mut fallback_sent = false;
     let mut sent_status = None;
     let mut foreground: controls::Foreground = Default::default();
@@ -406,10 +406,10 @@ async fn run(host: Arc<Host>, mut ws: WebSocket, browser: Option<crate::auth::Br
                                         if !send(&mut ws,Message::Text(format!("stats {stamp} {count}").into())).await{break;}
                                         let target=stats.bitrate.load(Ordering::Relaxed);
                                         #[cfg(all(windows,feature="native-nvenc"))]
-                                        if desktop && !mode_sent && let Some(controls::Target::Vdd(output))=stats.display.get(){
+                                        if desktop && let Some(controls::Target::Vdd(output))=stats.display() && mode_sent != Some(output.mode()){
                                             let m=output.mode();
                                             if !send(&mut ws,Message::Text(format!("display {}x{} {}",m.size.0,m.size.1,m.hz).into())).await{break;}
-                                            mode_sent=true;
+                                            mode_sent=Some(m);
                                         }
                                         if desktop && target!=budget_sent {
                                             budget_sent=target;

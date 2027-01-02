@@ -12,6 +12,7 @@ pub(crate) enum Mode {
     Tailscale {
         native: bool,
     },
+    TailnetDesktop,
     // Only the private test harness may create a desktop without a public bind.
     Ipv6Desktop(Option<Ipv6Addr>),
     #[cfg(feature = "bench")]
@@ -24,7 +25,7 @@ impl Default for Mode {
 }
 impl Mode {
     pub fn desktop(self) -> bool {
-        matches!(self, Self::Ipv6Desktop(_))
+        matches!(self, Self::Ipv6Desktop(_) | Self::TailnetDesktop)
     }
     pub fn public_ip(self) -> Option<Ipv6Addr> {
         if let Self::Ipv6Desktop(ip) = self {
@@ -34,7 +35,7 @@ impl Mode {
         }
     }
     pub fn remote(self) -> bool {
-        matches!(self, Self::Tailscale { .. })
+        matches!(self, Self::Tailscale { .. } | Self::TailnetDesktop)
     }
     pub fn native(self) -> bool {
         matches!(
@@ -74,6 +75,7 @@ impl Mode {
 pub(crate) struct Options {
     #[cfg(feature = "bench")]
     pub(crate) network_fixture: bool,
+    pub(crate) share_tailnet: bool,
     pub(crate) loopback_v6: bool,
     pub(crate) audio: bool,
     pub(crate) input: bool,
@@ -84,6 +86,14 @@ pub(crate) struct Options {
 }
 
 impl Options {
+    pub(crate) fn tailnet_desktop(self) -> Self {
+        Self {
+            mode: Mode::TailnetDesktop,
+            share_tailnet: false,
+            ..self
+        }
+    }
+
     pub(crate) fn parse(args: impl Iterator<Item = String>) -> Result<Self> {
         let mut opts = Self::default();
 
@@ -118,9 +128,10 @@ impl Options {
 
         opts.mode = if let Some(ip) = address {
             ensure!(
-                !remote && !native && !opts.loopback_v6,
+                !native && !opts.loopback_v6,
                 "select a single desktop interface"
             );
+            opts.share_tailnet = remote;
             Mode::Ipv6Desktop(Some(ip))
         } else if remote {
             ensure!(
@@ -147,7 +158,7 @@ impl Options {
 
 pub(crate) const DESKTOP_HELP: &str = "Sunrise for Windows
   sunrise-web [--tailscale] [--allow-input] [--audio]
-  sunrise-web --ipv6-desktop ADDRESS [--allow-input [--admin-input] [--gamepad]] [--audio]
+  sunrise-web --ipv6-desktop ADDRESS [--tailscale] [--allow-input [--admin-input] [--gamepad]] [--audio]
   sunrise-web --desktop-worker PID
   sunrise-web --desktop-input-worker PID [--password-file PATH]
   sunrise-web --set-admin-password PATH
@@ -169,7 +180,7 @@ pub(crate) fn desktop_command(args: &[&str]) -> bool {
         ["--ipv6-desktop", _, options @ ..] => options.iter().all(|arg| {
             matches!(
                 *arg,
-                "--allow-input" | "--admin-input" | "--gamepad" | "--audio"
+                "--allow-input" | "--admin-input" | "--gamepad" | "--audio" | "--tailscale"
             )
         }),
         [

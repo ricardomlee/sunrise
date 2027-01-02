@@ -8,6 +8,7 @@ param(
     [Parameter(ParameterSetName='Host')][switch]$ViewOnly,
     [Parameter(ParameterSetName='Host')][switch]$Gamepad,
     [Parameter(ParameterSetName='Host')][switch]$Audio,
+    [Parameter(ParameterSetName='Host')][switch]$Tailscale,
     [switch]$AdminInput,
     [Parameter(Mandatory,ParameterSetName='Workers')][int]$WorkersFor,
     [Parameter(Mandatory,ParameterSetName='Workers')][long]$Started,
@@ -69,8 +70,19 @@ if($PSCmdlet.ParameterSetName -eq 'Workers'){
     }
     $capture=Start-SunriseWorker '--desktop-worker' 'Capture'
     if($AdminInput){$inputWorker=Start-SunriseWorker '--desktop-input-worker' 'Input'}
-    while(!$owner.WaitForExit(500)){
-        if($capture.HasExited -or ($AdminInput -and $inputWorker.HasExited)){throw 'A local worker exited.'}
+    # Keep one elevated supervisor for the lifetime of the exact host.
+    # Only capture is restartable. Never replay input grants or request UAC again.
+    $backoff=150
+    $uptime=[Diagnostics.Stopwatch]::StartNew()
+    while(!$owner.WaitForExit(150)){
+        if($AdminInput -and $inputWorker.HasExited){throw 'Local input worker exited.'}
+        if(!$capture.HasExited){continue}
+        if($uptime.Elapsed.TotalSeconds -ge 10){$backoff=150}
+        $capture.Dispose()
+        if($owner.WaitForExit($backoff)){break}
+        $capture=Start-SunriseWorker '--desktop-worker' 'Capture'
+        $uptime.Restart()
+        $backoff=[Math]::Min(5000,2*$backoff)
     }
     return
 }
@@ -90,6 +102,7 @@ if(!$ViewOnly){$info.ArgumentList.Add('--allow-input')}
 if($AdminInput){$info.ArgumentList.Add('--admin-input')}
 if($Gamepad){$info.ArgumentList.Add('--gamepad')}
 if($Audio){$info.ArgumentList.Add('--audio')}
+if($Tailscale){$info.ArgumentList.Add('--tailscale')}
 $web=[Diagnostics.Process]::Start($info)
 try{
     $shell=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PowerShell\7\pwsh.exe'

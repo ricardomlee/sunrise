@@ -148,7 +148,7 @@ impl Foreground {
         let Some(app) = self.take(current, Instant::now()) else {
             return false;
         };
-        if !matches!(stats.display.get(), Some(Target::Vdd(v)) if v.is_only_output())
+        if !matches!(stats.display(), Some(Target::Vdd(v)) if v.is_only_output())
             || crate::session::ready().is_err()
             || current.and_then(Window::admin) != Some(true)
             || current.is_some_and(Window::menu_active)

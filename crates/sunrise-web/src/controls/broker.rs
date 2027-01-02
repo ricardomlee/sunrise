@@ -144,7 +144,7 @@ impl Lease {
         self.binding
     }
     pub fn open(stats: &Stats, request: Proof<'_>) -> Result<Self, GrantError> {
-        let Some(Target::Vdd(output)) = stats.display.get() else {
+        let Some(Target::Vdd(output)) = stats.display() else {
             return Err(GrantError::Device);
         };
         if !output.is_only_output() {
@@ -159,7 +159,7 @@ impl Lease {
             return Err(GrantError::Mismatch);
         }
         let mut proof = Zeroizing::new(Vec::with_capacity(44 + code.len()));
-        proof.extend_from_slice(&identity(*output));
+        proof.extend_from_slice(&identity(output));
         if let Some(id) = binding {
             proof.extend_from_slice(&id);
         }
@@ -317,8 +317,7 @@ impl Worker {
     fn activate(&mut self) -> Result<()> {
         // A new capture lease may have changed geometry. Rebind only the
         // original device ID, while held devices retain their pinned layout.
-        self.output =
-            VddTarget::bind_sole_output(self.output.identity()).map_err(|_| GrantError::Device)?;
+        self.output = self.output.current_sole().map_err(|_| GrantError::Device)?;
         pipe::check_foreground().map_err(|_| GrantError::Foreground)?;
         let device = super::mapped_device(Some(Target::Vdd(self.output)), true, None)
             .map_err(|_| GrantError::Device)?;
@@ -395,7 +394,7 @@ impl Worker {
                 let active = self.active.as_mut().context("no active input")?;
                 ensure!(self.credential.unchanged(), "grant changed");
                 crate::session::ready()?;
-                ensure!(self.output.is_only_output(), "desktop changed");
+                self.output = self.output.current_sole()?;
                 pipe::check_foreground()?;
                 active.until = Instant::now() + TTL;
             }
@@ -438,7 +437,7 @@ pub fn worker(pid: u32, path: Option<PathBuf>) -> Result<()> {
         if let Some(until) = worker.paused_until
             && (Instant::now() >= until
                 || crate::session::ready().is_err()
-                || !worker.output.is_only_output())
+                || worker.output.current_sole().is_err())
         {
             worker.revoke();
         }

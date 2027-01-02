@@ -54,10 +54,105 @@ fn micros(begin: u64, end: u64) -> u32 {
     (end.saturating_sub(begin) / 10).min(u64::from(u32::MAX)) as u32
 }
 struct Link {
-    pipe: Mutex<File>,
+    pipe: Mutex<Channel>,
     picture: OwnedHandle,
     _game: Option<Game>,
 }
+// All state, including handshake and resynchronization, is protected by
+// the same exclusive lock as OPEN through CLOSE. Never parse a late reply
+// as a new lease or reuse the previous worker's picture event.
+struct Channel {
+    file: File,
+    ready: bool,
+    pending: bool,
+}
+impl std::ops::Deref for Channel {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.file
+    }
+}
+impl std::ops::DerefMut for Channel {
+    fn deref_mut(&mut self) -> &mut File {
+        &mut self.file
+    }
+}
+
+impl Link {
+    fn acquire(&self) -> Result<MutexGuard<'_, Channel>> {
+        let file = self
+            .pipe
+            .lock()
+            .map_err(|_| anyhow::anyhow!("capture pipe failed"))?;
+        ensure!(
+            file.ready && !file.pending,
+            "waiting for desktop capture worker"
+        );
+        Ok(file)
+    }
+
+    fn listen(&self) {
+        loop {
+            if let Ok(mut channel) = self.pipe.try_lock() {
+                let h = HANDLE(channel.as_raw_handle());
+                let connected = channel.ready && !channel.pending && pipe_alive(h);
+                if !connected {
+                    if channel.ready {
+                        tracing::warn!("capture worker disconnected, awaiting replacement");
+                        channel.ready = false;
+                        channel.pending = false;
+                        unsafe {
+                            let _ = DisconnectNamedPipe(h);
+                        }
+                    }
+                    match accept_desktop(&mut channel.file, HANDLE(self.picture.as_raw_handle())) {
+                        Ok(false) => (),
+                        Ok(true) => {
+                            channel.ready = true;
+                            tracing::info!("desktop capture worker ready");
+                        }
+                        Err(err) => {
+                            tracing::warn!("capture handshake failed: {err:#}");
+                            unsafe {
+                                let _ = DisconnectNamedPipe(h);
+                            }
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(75));
+        }
+    }
+}
+
+fn pipe_alive(h: HANDLE) -> bool {
+    unsafe { PeekNamedPipe(h, None, 0, None, None, None).is_ok() }
+}
+
+fn accept_desktop(file: &mut File, signal: HANDLE) -> Result<bool> {
+    let h = HANDLE(file.as_raw_handle());
+    match unsafe { ConnectNamedPipe(h, None) } {
+        // A nonblocking pipe can also report success on entering listen state.
+        Ok(()) if !pipe_alive(h) => return Ok(false),
+        Ok(()) => (),
+        Err(e) if e.code() == ERROR_PIPE_LISTENING.to_hresult() => return Ok(false),
+        Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => (),
+        Err(e) => return Err(e.into()),
+    }
+    let mut pid = 0;
+    unsafe { GetNamedPipeClientProcessId(h, &mut pid)? };
+    let _owner = peer(pid)?;
+    let mut magic = [0; 4];
+    ensure!(
+        read(file, &mut magic, Instant::now() + Duration::from_secs(2))? && magic == DESKTOP_MAGIC,
+        "invalid desktop worker"
+    );
+    unsafe {
+        ResetEvent(signal)?;
+    }
+    Ok(true)
+}
+
 static LINK: OnceLock<Link> = OnceLock::new();
 
 fn signal_name(pid: u32) -> HSTRING {
@@ -203,6 +298,27 @@ pub fn prepare(game: bool, desktop: bool) -> Result<()> {
         "Waiting for local capture worker. Host PID {}",
         std::process::id()
     );
+    if desktop {
+        // Publish the listener independently of worker availability. The
+        // input broker and authenticated web service have their own lifetimes.
+        ensure!(
+            LINK.set(Link {
+                pipe: Mutex::new(Channel {
+                    file,
+                    ready: false,
+                    pending: false
+                }),
+                picture,
+                _game: None,
+            })
+            .is_ok(),
+            "duplicate desktop worker"
+        );
+        thread::Builder::new()
+            .name("sunrise-capture-link".into())
+            .spawn(|| LINK.get().unwrap().listen())?;
+        return Ok(());
+    }
     let until = Instant::now() + Duration::from_secs(35);
     loop {
         ensure!(Instant::now() < until, "no local IddCx worker");
@@ -223,14 +339,7 @@ pub fn prepare(game: bool, desktop: bool) -> Result<()> {
     let mut handshake = [0; 4];
     ensure!(
         read(&mut file, &mut handshake, until)?
-            && handshake
-                == if desktop {
-                    DESKTOP_MAGIC
-                } else if game {
-                    GAME_MAGIC
-                } else {
-                    MAGIC
-                },
+            && handshake == if game { GAME_MAGIC } else { MAGIC },
         "IddCx preflight failed (check vdd-status and confirm the console display is awake)"
     );
     let pinned = if game {
@@ -242,7 +351,11 @@ pub fn prepare(game: bool, desktop: bool) -> Result<()> {
     };
     ensure!(
         LINK.set(Link {
-            pipe: Mutex::new(file),
+            pipe: Mutex::new(Channel {
+                file,
+                ready: true,
+                pending: false
+            }),
             picture,
             _game: pinned,
         })
@@ -261,7 +374,7 @@ fn request(f: &mut File, op: u32, value: u32) -> Result<()> {
 pub struct Reader {
     pub(crate) output: Option<VddTarget>,
     first_desktop_frame: bool,
-    file: MutexGuard<'static, File>,
+    file: MutexGuard<'static, Channel>,
     picture: &'static OwnedHandle,
     clock: CaptureClock,
     preflight: super::DevicePacer,
@@ -299,11 +412,9 @@ impl Reader {
     }
     fn acquire(op: u32, value: u32, desktop: bool) -> Result<Self> {
         let link = LINK.get().context("missing worker")?;
-        let mut file = link
-            .pipe
-            .lock()
-            .map_err(|_| anyhow::anyhow!("capture pipe failed"))?;
+        let mut file = link.acquire()?;
         let clock = CaptureClock::new()?;
+        file.pending = desktop;
         request(&mut file, op, value)?;
         let mut reader = Self {
             output: None,
@@ -329,11 +440,24 @@ impl Reader {
                 );
                 *value = u32::from_le_bytes(bytes);
             }
+            reader.file.pending = false;
             ensure!(fields != [u32::MAX; 3], "desktop worker refused capture");
             reader.output = Some(VddTarget::bind_sole_output(fields)?);
         }
         Ok(reader)
     }
+    pub fn check_pin(&self) -> Result<()> {
+        ensure!(
+            pipe_alive(HANDLE(self.file.as_raw_handle())),
+            "display pin worker exited"
+        );
+        ensure!(
+            self.output.is_some_and(VddTarget::is_only_output),
+            "pinned display changed"
+        );
+        Ok(())
+    }
+
     pub fn read_frame(&mut self, bps: u32, idr: bool) -> Result<Option<VddFrame>> {
         #[cfg(feature = "bench")]
         let checking = self.clock.now();
@@ -355,19 +479,30 @@ impl Reader {
         // Arm at most one check for the *next* request. Never hold up
         // this one to hit an estimate or speculate across a lease.
         self.preflight.before_read(idr, true)?;
+        self.file.pending = true;
         request(&mut self.file, if idr { REFRESH } else { NEXT }, bps)?;
         let until = Instant::now() + Duration::from_secs(4);
         use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
         let signal = HANDLE(self.picture.as_raw_handle());
         let first = std::mem::take(&mut self.first_desktop_frame);
-        let mut status = unsafe {
-            WaitForSingleObject(signal, if first { super::FIRST_FRAME_MS } else { 4000 })
+        let mut repaint = first;
+        let status = loop {
+            let status = unsafe {
+                WaitForSingleObject(signal, if repaint { super::FIRST_FRAME_MS } else { 100 })
+            };
+            if status != WAIT_TIMEOUT || Instant::now() >= until {
+                break status;
+            }
+            ensure!(
+                pipe_alive(HANDLE(self.file.as_raw_handle())),
+                "capture worker exited"
+            );
+            if repaint {
+                crate::session::still_ready(session)?;
+                super::request_initial_repaint();
+                repaint = false;
+            }
         };
-        if first && status == WAIT_TIMEOUT {
-            crate::session::still_ready(session)?;
-            super::request_initial_repaint();
-            status = unsafe { WaitForSingleObject(signal, 3900) };
-        }
         ensure!(status == WAIT_OBJECT_0, "capture worker timed out");
         let mut header = [0u8; HEADER];
         ensure!(
@@ -375,6 +510,7 @@ impl Reader {
             "IddCx worker exited"
         );
         if self.output.is_some() && header == NO_PICTURE {
+            self.file.pending = false;
             self.preflight.verify(0, false, &self.clock)?;
             crate::session::still_ready(session)?;
             return Ok(None);
@@ -387,6 +523,7 @@ impl Reader {
             read(&mut self.file, &mut data, until)?,
             "incomplete picture"
         );
+        self.file.pending = false;
         let sampled_qpc = u64::from_le_bytes(header[4..12].try_into().unwrap());
         #[cfg(feature = "bench")]
         if let Some(out) = self.timing.as_mut() {
@@ -452,7 +589,9 @@ impl Reader {
 }
 impl Drop for Reader {
     fn drop(&mut self) {
-        let _ = request(&mut self.file, CLOSE, 0);
+        if !self.file.pending && request(&mut self.file, CLOSE, 0).is_err() {
+            self.file.pending = true;
+        }
     }
 }
 
@@ -549,11 +688,11 @@ pub fn worker(pid: u32, game_pid: Option<u32>, desktop: bool) -> Result<()> {
         let h = OpenEventW(EVENT_MODIFY_STATE, false, &signal_name(pid))?;
         OwnedHandle::from_raw_handle(h.0)
     };
-    if desktop {
-        VddSource::wake_sole_output()?;
-        crate::session::ready()?;
+    // Desktop validation belongs to SELECT/OPEN. A temporary unassign
+    // during a game's mode switch must not prevent a replacement handshake.
+    if !desktop {
+        VddSource::check_device()?;
     }
-    VddSource::check_device()?;
     // A desktop worker can outlive many streams. Release its Games
     // registration while waiting for a viewer, including after a retry.
     let mut _schedule = None;
@@ -730,11 +869,22 @@ pub fn worker(pid: u32, game_pid: Option<u32>, desktop: bool) -> Result<()> {
                         let begin = clock.now();
                         crate::session::ready()?;
                         let target = src.target().context("no VDD")?;
-                        target.position()?;
-                        ensure!(
-                            (!desktop && game.is_none()) || target.is_only_output(),
-                            "game display changed"
-                        );
+                        if desktop && !target.is_only_output() {
+                            // Complete this transaction without emitting a stale
+                            // picture. The host revalidates before the next OPEN.
+                            file.write_all(&NO_PICTURE)?;
+                            unsafe {
+                                SetEvent(HANDLE(picture.as_raw_handle()))?;
+                            }
+                            continue 'commands;
+                        }
+                        if !desktop {
+                            target.position()?;
+                            ensure!(
+                                game.is_none() || target.is_only_output(),
+                                "game display changed"
+                            );
+                        }
                         verify = Instant::now() + Duration::from_millis(500);
                         display_us = display_us.saturating_add(micros(begin, clock.now()));
                     }
@@ -742,16 +892,13 @@ pub fn worker(pid: u32, game_pid: Option<u32>, desktop: bool) -> Result<()> {
                     let begin = clock.now();
                     let next = match src.poll(value, refresh) {
                         Ok(frame) => frame,
-                        Err(e) if desktop && device_not_ready(&e) => {
-                            // IddCx can unassign the swap chain while a read
-                            // is pending. Never reuse a partial reply. Permit
-                            // a fresh WGC pin only for the exact same desktop.
-                            let target = src.target().context("missing desktop")?;
-                            ensure!(
-                                target.is_only_output() && target.position()? == (0, 0),
-                                "changed desktop"
-                            );
-                            modes.check(target)?;
+                        Err(e)
+                            if desktop
+                                && (device_not_ready(&e)
+                                    || src.target().is_some_and(|t| !t.is_only_output())) =>
+                        {
+                            // Unassign may race the device read. Only reply with
+                            // an empty header; the host independently checks the path.
                             pacer.verify(0, false, &clock)?;
                             tracing::warn!("IddCx no longer ready: {e:#}");
                             file.write_all(&NO_PICTURE)?;

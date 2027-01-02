@@ -2,6 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Domain,
+    [ValidateRange(1,65535)][int]$Port = 48443,
     [string]$Executable = (Join-Path $PSScriptRoot '..\target\release\sunrise-web.exe')
 )
 $ErrorActionPreference = 'Stop'
@@ -27,7 +28,7 @@ $null = $stack.Children.Add($title)
 $info = [Windows.Controls.TextBlock]::new()
 $info.Margin = '0,12,0,14'
 $info.TextWrapping = 'Wrap'
-$info.Text = "在新设备上用浏览器打开 https://$Domain" + ':48443/，选择「配对新设备」。生成新码会使旧码失效。请勿将配对码交给其他人。'
+$info.Text = "在新设备上用浏览器打开 https://$Domain" + ":$Port" + '/，选择「配对新设备」。生成新码会使旧码失效。请勿将配对码交给其他人。'
 $null = $stack.Children.Add($info)
 $code = [Windows.Controls.TextBox]::new()
 $code.IsReadOnly = $true

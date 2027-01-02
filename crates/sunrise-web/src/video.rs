@@ -121,11 +121,24 @@ pub struct Stats {
     pub clock_hold: AtomicBool,
     pub(crate) vdd_refresh: Option<std::sync::Mutex<Option<Instant>>>,
     #[cfg(all(windows, feature = "capture-windows"))]
-    pub display: std::sync::OnceLock<crate::controls::Target>,
+    pub display: std::sync::RwLock<Option<crate::controls::Target>>,
     pub finish: AtomicBool,
 }
 
 impl Stats {
+    #[cfg(all(windows, feature = "capture-windows"))]
+    pub(crate) fn display(&self) -> Option<crate::controls::Target> {
+        *self.display.read().ok()?
+    }
+    #[cfg(all(windows, feature = "capture-windows"))]
+    pub(crate) fn set_display(&self, value: Option<crate::controls::Target>) -> Result<()> {
+        *self
+            .display
+            .write()
+            .map_err(|_| anyhow::anyhow!("display lock failed"))? = value;
+        Ok(())
+    }
+
     pub fn companion_refresh(&self) -> bool {
         if !self.game {
             return false;
@@ -279,7 +292,7 @@ impl Source {
                     super::Mode::Bench(Workload::IddCx) => Kind::Pattern,
                     #[cfg(feature = "bench")]
                     super::Mode::Bench(Workload::Split) => Kind::Split,
-                    super::Mode::Ipv6Desktop(_) => Kind::Desktop,
+                    super::Mode::Ipv6Desktop(_) | super::Mode::TailnetDesktop => Kind::Desktop,
                     #[cfg(feature = "bench")]
                     super::Mode::Bench(Workload::Game) => Kind::Game,
                     _ => Kind::Native,
@@ -430,76 +443,121 @@ fn produce(stream: Stream, tx: &mpsc::Sender<Result<Frame>>) -> Result<()> {
     }
     #[cfg(all(windows, feature = "native-nvenc"))]
     if let Source::Vdd(kind) = stream.source {
-        ensure!(stream.quality.game(), "VDD requires a game profile");
-        let (fps, _) = stream.quality.settings().context("missing game rate")?;
-        let bitrate = stream.stats.bitrate.load(Ordering::Relaxed);
-        // Runs on the dedicated capture thread only after a verified media
-        // connection, before opening either capture path or granting input.
-        let negotiated = if let Quality::Native { mode, .. } = stream.quality {
-            ensure!(
-                kind == crate::vdd::Kind::Desktop,
-                "dedicated desktop required"
-            );
-            Some(crate::vdd::split::select_mode(mode)?)
-        } else {
-            None
-        };
-        // A 165 Hz IddCx producer otherwise pushes 165 pictures into a
-        // 120 fps stream. Pace the latest raw texture on the verified output
-        // instead of dropping already encoded references or queueing frames.
-        let sampled = negotiated.filter(|out| out.mode().needs_sampling(fps));
-        let (size, original) = if let Some(size) = stream
-            .quality
-            .detail_size()
-            .or_else(|| sampled.map(|out| out.mode().size))
-        {
-            let size = negotiated.map_or(size, |out| out.mode().size);
-            (size, None)
-        } else {
-            match crate::vdd::produce(&stream.stats, tx, kind, fps, bitrate)? {
-                crate::vdd::CaptureEnd::Closed => return Ok(()),
-                crate::vdd::CaptureEnd::EmptyDesktop(output) => (output.mode().size, Some(output)),
+        let mut pin = None;
+        let mut failures = 0u32;
+        let mut retry_since = Instant::now();
+        while !tx.is_closed() {
+            let bytes = stream.stats.bytes.load(Ordering::Relaxed);
+            let err = match produce_vdd(&stream, tx, kind, &mut pin) {
+                Ok(()) => return Ok(()),
+                Err(err) if kind == crate::vdd::Kind::Desktop => err,
+                Err(err) => return Err(err),
+            };
+            stream.stats.set_display(None)?;
+            if tx.is_closed() {
+                break;
             }
-        };
-        if tx.is_closed() {
-            return Ok(());
+            crate::session::ready()?;
+            if failures == 0 || stream.stats.bytes.load(Ordering::Relaxed) != bytes {
+                failures = 0;
+                retry_since = Instant::now();
+            }
+            if retry_since.elapsed() >= Duration::from_secs(7) {
+                return Err(err.context("desktop recovery timed out"));
+            }
+            if failures == 0 || failures.is_power_of_two() {
+                tracing::warn!(
+                    "reopening desktop capture (attempt {}): {err:#}",
+                    failures + 1
+                );
+            }
+            thread::sleep(Duration::from_millis(40 << failures.min(3)));
+            failures += 1;
+            stream.stats.request_idr.store(true, Ordering::Release);
         }
+        return Ok(());
+    }
+    capture(&stream, stream.source, tx)
+}
+
+#[cfg(all(windows, feature = "native-nvenc"))]
+fn produce_vdd(
+    stream: &Stream,
+    tx: &mpsc::Sender<Result<Frame>>,
+    kind: crate::vdd::Kind,
+    pin: &mut Option<sunrise_media_engine::VddTarget>,
+) -> Result<()> {
+    ensure!(stream.quality.game(), "VDD requires a game profile");
+    let (fps, _) = stream.quality.settings().context("missing game rate")?;
+    let bitrate = stream.stats.bitrate.load(Ordering::Relaxed);
+    // Negotiate once. Reopening must follow the game's current mode, not
+    // fight exclusive fullscreen by reapplying the browser's preference.
+    let negotiated = if let Quality::Native { mode, .. } = stream.quality {
         ensure!(
             kind == crate::vdd::Kind::Desktop,
             "dedicated desktop required"
         );
-        crate::session::ready()?;
-        let _schedule = crate::vdd::schedule_media_thread();
-        let lease = crate::vdd::split::Reader::pin_desktop()?;
-        let out = lease.output.context("missing desktop identity")?;
-        if let Some(expected) = negotiated {
-            ensure!(out == expected, "desktop changed after negotiation");
+        let output = match *pin {
+            None => crate::vdd::split::select_mode(mode)?,
+            Some(original) => original.current_sole()?,
+        };
+        if *pin != Some(output) {
+            tracing::info!("desktop capture mode {:?}", output.mode());
         }
-        if let Some(original) = original {
-            ensure!(original == out && original.is_only_output(), "VDD changed");
-            tracing::warn!("no IddCx picture, using WGC on the same dedicated VDD");
+        *pin = Some(output);
+        Some(output)
+    } else {
+        None
+    };
+    // A 165 Hz IddCx producer otherwise pushes 165 pictures into a
+    // 120 fps stream. Pace the latest raw texture on the verified output
+    // instead of dropping already encoded references or queueing frames.
+    let sampled = negotiated.filter(|out| out.mode().needs_sampling(fps));
+    let (size, original) = if let Some(size) = stream
+        .quality
+        .detail_size()
+        .or_else(|| sampled.map(|out| out.mode().size))
+    {
+        let size = negotiated.map_or(size, |out| out.mode().size);
+        (size, None)
+    } else {
+        match crate::vdd::produce(&stream.stats, tx, kind, fps, bitrate, negotiated)? {
+            crate::vdd::CaptureEnd::Closed => return Ok(()),
+            crate::vdd::CaptureEnd::EmptyDesktop(output) => (output.mode().size, Some(output)),
         }
-        let monitor = crate::controls::vdd_monitor(out, None)?;
-        let bps = stream.stats.bitrate.load(Ordering::Relaxed);
-        let camera = crate::game::desktop_wgc(monitor, size, fps, bps)?;
-        ensure!(out.is_only_output(), "virtual desktop changed");
-        if original.is_some() {
-            stream.stats.desktop_fallback.store(true, Ordering::Relaxed);
-            stream.stats.request_idr.store(true, Ordering::Relaxed);
-        } else {
-            ensure!(
-                stream
-                    .stats
-                    .display
-                    .set(crate::controls::Target::Vdd(out))
-                    .is_ok(),
-                "VDD changed"
-            );
-        }
-        // Keep the verified identity pinned until WGC and NVENC close.
-        return pump(&stream, stream.source, tx, camera);
+    };
+    if tx.is_closed() {
+        return Ok(());
     }
-    capture(&stream, stream.source, tx)
+    ensure!(
+        kind == crate::vdd::Kind::Desktop,
+        "dedicated desktop required"
+    );
+    crate::session::ready()?;
+    let _schedule = crate::vdd::schedule_media_thread();
+    let lease = crate::vdd::split::Reader::pin_desktop()?;
+    let out = lease.output.context("missing desktop identity")?;
+    if let Some(expected) = negotiated {
+        ensure!(out == expected, "desktop changed after negotiation");
+    }
+    if let Some(original) = original {
+        ensure!(original == out && original.is_only_output(), "VDD changed");
+        tracing::warn!("no IddCx picture, using WGC on the same dedicated VDD");
+    }
+    let monitor = crate::controls::vdd_monitor(out, None)?;
+    let bps = stream.stats.bitrate.load(Ordering::Relaxed);
+    let camera = crate::game::desktop_wgc(monitor, size, fps, bps)?;
+    ensure!(out.is_only_output(), "virtual desktop changed");
+    stream
+        .stats
+        .desktop_fallback
+        .store(original.is_some(), Ordering::Relaxed);
+    stream.stats.request_idr.store(true, Ordering::Relaxed);
+    stream
+        .stats
+        .set_display(Some(crate::controls::Target::Vdd(out)))?;
+    // Keep the verified identity pinned until WGC and NVENC close.
+    pump(stream, stream.source, tx, camera, || lease.check_pin())
 }
 
 fn capture(stream: &Stream, source: Source, tx: &mpsc::Sender<Result<Frame>>) -> Result<()> {
@@ -528,12 +586,9 @@ fn capture(stream: &Stream, source: Source, tx: &mpsc::Sender<Result<Frame>>) ->
         // Record the verified WGC binding before making the first frame
         // available. A DISPLAY number alone can be recycled after hotplug.
         let target = Target::Desktop(camera.display_number().unwrap_or_default());
-        ensure!(
-            stream.stats.display.set(target).is_ok(),
-            "capture target changed"
-        );
+        stream.stats.set_display(Some(target))?;
     }
-    pump(stream, source, tx, camera)
+    pump(stream, source, tx, camera, || Ok(()))
 }
 
 fn pump(
@@ -541,6 +596,7 @@ fn pump(
     source: Source,
     tx: &mpsc::Sender<Result<Frame>>,
     mut camera: Box<dyn VideoSource>,
+    check_pin: impl Fn() -> Result<()>,
 ) -> Result<()> {
     tracing::info!(source = camera.description(), quality=?stream.quality, "capture opened");
     let interval = if source.is_file() {
@@ -550,7 +606,12 @@ fn pump(
     };
     let mut next = Instant::now();
     let mut bitrate = 0;
-    let mut session_check = next + Duration::from_secs(1);
+    let interval_check = if stream.detail() {
+        Duration::from_millis(200)
+    } else {
+        Duration::from_secs(1)
+    };
+    let mut session_check = next + interval_check;
     let mut last = next;
     loop {
         thread::sleep(next.saturating_duration_since(Instant::now()));
@@ -560,7 +621,8 @@ fn pump(
         if Instant::now() >= session_check {
             ensure!(!source.disconnected(), "Windows session disconnected");
             source.verify_display()?;
-            session_check = Instant::now() + Duration::from_secs(1);
+            check_pin()?;
+            session_check = Instant::now() + interval_check;
         }
         if stream.detail()
             && stream.stats.clock_hold.load(Ordering::Relaxed)
@@ -606,7 +668,7 @@ fn pump(
             // Validate after acquisition and before releasing each picture.
             crate::session::ready()?;
             ensure!(
-                matches!(stream.stats.display.get(), Some(crate::controls::Target::Vdd(v))
+                matches!(stream.stats.display(), Some(crate::controls::Target::Vdd(v))
                 if v.is_only_output()),
                 "dedicated virtual desktop changed"
             );

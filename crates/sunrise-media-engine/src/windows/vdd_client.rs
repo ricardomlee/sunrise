@@ -87,6 +87,21 @@ impl VddTarget {
         Ok(Self(target, pos))
     }
 
+    /// A game may replace the swap chain or change the signal. The
+    /// adapter, target, source path, origin and sole-output policy stay fixed.
+    pub fn current_sole(self) -> Result<Self> {
+        let current = Self::bind_sole_output(self.identity())?;
+        ensure!(self.same_path(current), "Sunrise display path changed");
+        Ok(current)
+    }
+
+    pub fn same_path(self, other: Self) -> bool {
+        self.0 == other.0
+            && self.1.source == other.1.source
+            && self.1.pos == (0, 0)
+            && other.1.pos == (0, 0)
+    }
+
     pub fn is_only_output(self) -> bool {
         validated_location(self.0, true).is_ok_and(|pos| pos == self.1)
     }
@@ -483,4 +498,42 @@ pub fn benchmark() -> Result<()> {
             _ => bail!("monitor no longer assigned"),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn fullscreen_rebind_only_allows_mode_changes_on_the_same_path() {
+    let layout = Layout {
+        pos: (0, 0),
+        source: Target(5, 6, 1),
+        mode: NativeMode::from_id(0).unwrap(),
+    };
+    let original = VddTarget(Target(2, 3, 4), layout);
+    let fullscreen = VddTarget(
+        original.0,
+        Layout {
+            mode: NativeMode {
+                size: (1280, 720),
+                hz: 60,
+            },
+            ..layout
+        },
+    );
+    assert_ne!(original, fullscreen);
+    assert!(original.same_path(fullscreen) && fullscreen.same_path(original));
+    assert!(!original.same_path(VddTarget(Target(2, 3, 7), layout)));
+    assert!(!original.same_path(VddTarget(
+        original.0,
+        Layout {
+            source: Target(5, 6, 2),
+            ..layout
+        }
+    )));
+    assert!(!original.same_path(VddTarget(
+        original.0,
+        Layout {
+            pos: (1, 0),
+            ..layout
+        }
+    )));
 }
