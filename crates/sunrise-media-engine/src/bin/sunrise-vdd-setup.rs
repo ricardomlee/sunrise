@@ -173,6 +173,68 @@ mod setup {
         Ok(())
     }
 
+    #[cfg(test)]
+    fn install_section(build: u32, arch: u16) -> windows::core::Result<String> {
+        let path = HSTRING::from(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../drivers/sunrise-vdd/SunriseVdd.inf"
+            )
+            .replace('/', "\\"),
+        );
+        let platform = SP_ALTPLATFORM_INFO_V3 {
+            cbSize: size_of::<SP_ALTPLATFORM_INFO_V3>() as u32,
+            Platform: 2, // VER_PLATFORM_WIN32_NT
+            MajorVersion: 10,
+            ProcessorArchitecture: arch,
+            BuildNumber: build,
+            ..Default::default()
+        };
+        // SAFETY: SetupAPI opens the project INF read-only. All contexts
+        // refer to this handle and are discarded before it is closed.
+        unsafe {
+            let inf = SetupOpenInfFileW(&path, PCWSTR::null(), INF_STYLE_WIN4, None);
+            if inf as isize == -1 {
+                return Err(windows::core::Error::from_thread());
+            }
+            let selected = (|| {
+                let mut manufacturer = INFCONTEXT::default();
+                SetupFindFirstLineW(inf, w!("Manufacturer"), PCWSTR::null(), &mut manufacturer)?;
+                let mut section = [0u16; 128];
+                // windows-rs declares the older prefix type. SetupAPI uses
+                // cbSize to read the V3 build number from the same buffer.
+                SetupDiGetActualModelsSectionW(
+                    &manufacturer,
+                    Some(std::ptr::from_ref(&platform).cast()),
+                    Some(&mut section),
+                    None,
+                    None,
+                )?;
+                let mut model = INFCONTEXT::default();
+                SetupFindFirstLineW(inf, PCWSTR(section.as_ptr()), PCWSTR::null(), &mut model)?;
+                let mut name = [0u16; 128];
+                let mut len = 0;
+                SetupGetStringFieldW(&model, 1, Some(&mut name), Some(&mut len))?;
+                Ok(String::from_utf16_lossy(&name[..len as usize - 1]))
+            })();
+            SetupCloseInfFile(inf);
+            selected
+        }
+    }
+
+    #[test]
+    fn setupapi_selects_the_reflector_for_each_target_build() {
+        const X64: u16 = 9;
+        for build in [19041, 19045] {
+            assert_eq!(install_section(build, X64).unwrap(), "DisplayDevice10");
+        }
+        for build in [22000, 22621, 26100] {
+            assert_eq!(install_section(build, X64).unwrap(), "DisplayDevice");
+        }
+        assert!(install_section(18363, X64).is_err());
+        assert!(install_section(19041, 0).is_err()); // x86
+    }
+
     #[test]
     fn matches_only_complete_hardware_ids() {
         let encode = |s: &str| {

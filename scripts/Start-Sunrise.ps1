@@ -15,7 +15,9 @@ param(
     [Parameter(Mandatory,ParameterSetName='Check')][switch]$CheckOnly
 )
 $ErrorActionPreference='Stop'
-if(!$IsWindows -or ![Environment]::Is64BitProcess){throw 'Use PowerShell 7 x64 on Windows.'}
+if(!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64' -or
+    [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64' -or
+    [Environment]::OSVersion.Version.Build -lt 19041){throw 'Use Windows 10 2004 (build 19041) or later, x64 OS and PowerShell.'}
 $exe=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'sunrise-web.exe')).Path
 $hash=(Get-FileHash -LiteralPath $exe).Hash
 $admin=([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)

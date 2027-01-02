@@ -75,11 +75,15 @@ Tailnet routing and access policy remain under Tailscale.
 ### Direct IPv6 desktop on Windows
 
 This shares the **entire unlocked Windows console**, including visible
-notifications. Use one dedicated Sunrise VDD 0.3.0.1 with no other active
-display. Pair only devices you trust with desktop control. The listener has no trial timer and runs
+notifications. Use one dedicated Sunrise VDD with no other active display.
+See [which host and driver combinations have been tested](../README.en.md#windows-host-compatibility).
+Pair only devices you trust with desktop control. The listener has no trial timer and runs
 until stopped. It does not install a service or start at Windows login.
 
-The default **屏幕采集 · WGC** profile streams at 60 fps. Open **设置** to
+The default **屏幕采集 · WGC** profile streams at 60 fps. The host requests
+borderless capture and a short update interval only when Windows reports
+each option is available. Windows 10 2004 retains the system capture
+border. Open **设置** to
 adjust **虚拟屏分辨率**, **虚拟屏刷新率**, **串流帧率** or **采集方式**. Click
 **应用并重连** to apply the pending settings. **信息** shows the estimated
 screen size, actual Windows mode and decoded picture. **管理** handles

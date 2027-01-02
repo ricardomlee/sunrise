@@ -3,8 +3,9 @@
 [CmdletBinding()]
 param([switch]$Install)
 $ErrorActionPreference='Stop'
-if(!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64' -or
-    [Environment]::OSVersion.Version.Build -lt 22621){throw 'Use Windows 11 build 22621 or later, PowerShell x64.'}
+if(!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64' -or
+    [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64' -or
+    [Environment]::OSVersion.Version.Build -lt 19041){throw 'Use Windows 10 2004 (build 19041) or later, x64 OS and PowerShell.'}
 $driver=Join-Path $PSScriptRoot driver
 $index=Get-Content -LiteralPath (Join-Path $PSScriptRoot SHA256SUMS)
 foreach($name in 'SunriseVdd.inf','SunriseVdd.dll','SunriseVdd.cat','sunrise-vdd-setup.exe'){

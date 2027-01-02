@@ -8,8 +8,13 @@ Set-StrictMode -Version Latest
 $root = Split-Path -Parent $PSScriptRoot
 $out = Join-Path $root 'target\native-vdd'
 $kit = '10.0.26100.0'
+$umdfMinor = 31  # Windows 10 2004. Keep the header, stub and INF in sync.
+$umdf = "2.$umdfMinor"
 $version = '10.0.26100.6584'
 $hash = 'C393D03DFB640B5C92F546B32F6770EF68CD3AAF691956E7D66D8E2C28A1B55E'
+if ((Get-Content -LiteralPath "$root\drivers\sunrise-vdd\SunriseVdd.inf") -cnotcontains "UmdfLibraryVersion=$umdf.0") {
+    throw "The Sunrise VDD INF must match the UMDF $umdf headers and stub."
+}
 if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64') {throw 'Use a VS x64 Developer PowerShell'}
 if (-not (Get-Command cl.exe -CommandType Application)) { throw 'Missing MSVC' }
 if (-not (Test-Path (Join-Path $env:WindowsSdkDir "Include\$kit\um\Windows.h"))) {
@@ -31,8 +36,8 @@ if ((Get-FileHash -Algorithm SHA256 -LiteralPath $WdkPackage).Hash -ne $hash) {
 # Extract just the four include/lib trees to a fresh private directory.
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $tmp = Join-Path $out ([guid]::NewGuid().ToString('N'))
-$folders = @("c/Include/$kit/um/iddcx/1.2/",'c/Include/wdf/umdf/2.33/',
-             "c/Lib/$kit/um/x64/iddcx/1.2/",'c/Lib/wdf/umdf/x64/2.33/')
+$folders = @("c/Include/$kit/um/iddcx/1.2/","c/Include/wdf/umdf/$umdf/",
+             "c/Lib/$kit/um/x64/iddcx/1.2/","c/Lib/wdf/umdf/x64/$umdf/")
 $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $WdkPackage).Path)
 try {
     foreach ($entry in $archive.Entries) {
@@ -77,12 +82,12 @@ try {
     $dll = Join-Path $tmp 'SunriseVdd.dll'
     $c = Join-Path $tmp 'c'
     $flags = @('/nologo','/std:c++17','/MD','/O2','/W3','/c','/guard:cf','/DUNICODE','/D_UNICODE',
-               '/DUMDF_DRIVER=2','/DUMDF_VERSION_MAJOR=2','/DUMDF_VERSION_MINOR=33','/DUMDF_MINIMUM_VERSION_REQUIRED=33',
+               '/DUMDF_DRIVER=2','/DUMDF_VERSION_MAJOR=2',"/DUMDF_VERSION_MINOR=$umdfMinor","/DUMDF_MINIMUM_VERSION_REQUIRED=$umdfMinor",
                '/DIDDCX_VERSION_MAJOR=1','/DIDDCX_VERSION_MINOR=2','/D_WIN32_WINNT=0x0A00',
-               "/I$c\Include\wdf\umdf\2.33","/I$c\Include\$kit\um\iddcx\1.2","/I$c\Include\$kit\shared","/Fo$obj")
+               "/I$c\Include\wdf\umdf\$umdf","/I$c\Include\$kit\um\iddcx\1.2","/I$c\Include\$kit\shared","/Fo$obj")
     cl.exe @flags "$src\Driver.cpp"
     if ($LASTEXITCODE) { throw 'WDK callback compilation failed' }
-    $libs = @("$c\Lib\wdf\umdf\x64\2.33\WdfDriverStubUm.lib","$c\Lib\$kit\um\x64\iddcx\1.2\IddCxStub.lib",
+    $libs = @("$c\Lib\wdf\umdf\x64\$umdf\WdfDriverStubUm.lib","$c\Lib\$kit\um\x64\iddcx\1.2\IddCxStub.lib",
               'ntdll.lib','kernel32.lib','avrt.lib','userenv.lib','ws2_32.lib','dbghelp.lib','advapi32.lib','ole32.lib',
               'user32.lib','gdi32.lib','d3d11.lib','d3dcompiler.lib','dxgi.lib','cfgmgr32.lib','runtimeobject.lib','powrprof.lib','dwmapi.lib')
     $versionResource=& "$PSScriptRoot\build-version.ps1" -FileName SunriseVdd.dll -OutputDirectory $tmp
@@ -102,7 +107,8 @@ try {
         $stage=Join-Path $tmp 'package'
         New-Item -ItemType Directory -Path $stage | Out-Null
         Copy-Item -LiteralPath "$out\SunriseVdd.inf","$out\SunriseVdd.dll" -Destination $stage
-        & "$tmp\Inf2Cat.exe" "/driver:$stage" /os:10_X64 /uselocaltime
+        # VB covers Windows 10 2004 through 22H2. Check the Windows 11 branch too.
+        & "$tmp\Inf2Cat.exe" "/driver:$stage" '/os:10_VB_X64,10_CO_X64,10_NI_X64,10_GE_X64' /uselocaltime
         if ($LASTEXITCODE -or !(Test-Path "$stage\SunriseVdd.cat")) {throw 'Inf2Cat failed'}
         Copy-Item -LiteralPath "$stage\SunriseVdd.cat" -Destination "$out\SunriseVdd.cat" -Force
     }

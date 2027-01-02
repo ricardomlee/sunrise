@@ -4,9 +4,11 @@
 
 ## Start the packaged host
 
+The host and setup tools require the [Microsoft Visual C++ v14 x64 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
+
 The [public preview](https://github.com/ricardomlee/sunrise/releases/tag/v0.1.0-preview.1) includes an unsigned Sunrise VDD 0.3.0.1. Setup blocks its installation. If you have no compatible display driver, [try the local build](../README.en.md#try-it-without-a-virtual-display).
 
-For the packaged virtual desktop, use Windows 11 22H2 or later on x64 (build 22621+), H.264 NVENC and PowerShell 7.4+ x64. Check the ZIP’s SHA-256 against the release page before extracting it. Run the following read-only checks from the extracted folder in an ordinary PowerShell window.
+For the original preview ZIP, use Windows 11 22H2 or later on x64 (build 22621+), H.264 NVENC and PowerShell 7.4+ x64. New builds with VDD 0.3.0.2 target Windows 10 2004 x64. See [what has been tested](../README.en.md#windows-host-compatibility). Check the ZIP’s SHA-256 against the release page before extracting it. Run the following read-only checks from the extracted folder in an ordinary PowerShell window.
 
 ```powershell
 .\Start-Sunrise.ps1 -CheckOnly

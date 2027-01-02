@@ -10,13 +10,22 @@ The Windows host encodes H.264 video with NVIDIA NVENC and sends it directly to 
 
 ## Choose a starting point
 
-> **v0.1.0-preview.1 is unsigned.** The ZIP includes the host, player, setup utility and Sunrise virtual display driver (VDD) 0.3.0.1. Setup refuses to install the unsigned driver. You can try streaming on an existing display by building from source.
+> **The public v0.1.0-preview.1 ZIP is unsigned.** Its Sunrise virtual display driver (VDD) 0.3.0.1 and setup utility still require Windows 11 22H2 x64 (build 22621) or newer. Setup refuses to install unsigned drivers. The Windows 10 changes are in the new source and are absent from that ZIP.
 
 | Use | Requirements |
 | --- | --- |
 | Browser client | Chrome or Edge with WebRTC and H.264 decoding. The client needs neither Windows 11 nor an NVIDIA GPU. |
-| Virtual desktop host | **Windows 11 22H2 or later (x64, build 22621+)**, an NVIDIA GPU with H.264 NVENC, PowerShell 7.4+ and an existing compatible Sunrise VDD installation. The [current VDD](docs/native-vdd.md) does not support Windows 10. |
+| Virtual desktop host | An NVIDIA GPU with H.264 NVENC, PowerShell 7.4+ x64 and an installed compatible Sunrise VDD. See the Windows matrix below. |
 | Local preview | A Windows x64 development environment, an existing display and an NVENC-capable NVIDIA GPU. Tested on Windows 11. No VDD, domain or public port required. |
+
+### Windows host compatibility
+
+| Evidence | Coverage |
+| --- | --- |
+| Tested on hardware | Windows 11 x64 (build 26340), RTX 4060 Ti and the installed VDD 0.3.0.1. Capture, NVENC, browser playback and reconnects have been exercised together. |
+| Compatibility target | The updated host and **VDD 0.3.0.2** target **Windows 10 2004 x64 (build 19041)** and later. Build and offline setup checks passed. Windows 10 installation and streaming still need a hardware test. The new VDD has not yet run on a live system. |
+
+Windows Graphics Capture keeps the system's default border when the OS lacks border control. [Driver compatibility and test procedure](docs/native-vdd.md#windows-compatibility)
 
 ### Try it without a virtual display
 

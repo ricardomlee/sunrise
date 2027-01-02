@@ -17,8 +17,8 @@ use windows_capture::{
     graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl},
     monitor::Monitor,
     settings::{
-        ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
-        GraphicsCaptureItemType, MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+        ColorFormat, CursorCaptureSettings, DirtyRegionSettings, GraphicsCaptureItemType,
+        MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
     },
 };
 
@@ -342,7 +342,7 @@ fn wgc<T: TryInto<GraphicsCaptureItemType> + Send + 'static>(
     let settings = Settings::new(
         target,
         cursor,
-        DrawBorderSettings::WithoutBorder,
+        crate::capture::wgc_border(),
         SecondaryWindowSettings::Default,
         interval,
         DirtyRegionSettings::Default,

@@ -10,13 +10,22 @@ Sunrise 的 Windows 主机用 NVIDIA NVENC 编码 H.264 视频，通过 WebRTC �
 
 ## 从哪里开始
 
-> **v0.1.0-preview.1 尚未签名。** ZIP 内含主机、播放器、安装工具和 Sunrise 虚拟显示驱动（VDD）0.3.0.1。安装工具会拒绝安装未签名的驱动。没有 VDD 也可以从源码在本机试播。
+> **公开下载的 v0.1.0-preview.1 未签名。** 其中的 Sunrise 虚拟显示驱动（VDD）0.3.0.1 和安装工具仍要求 Windows 11 22H2 x64（内部版本 22621）起。安装工具会拒绝未签名驱动。Win10 适配在新版源码中，尚未包含在这个 ZIP 里。
 
 | 使用方式 | 需要什么 |
 | --- | --- |
 | 浏览器观看和操作 | 支持 WebRTC 和 H.264 解码的 Chrome 或 Edge。客户端无需 Windows 11 或 NVIDIA 显卡。 |
-| 公网虚拟桌面主机 | **Windows 11 22H2 或更新版本（x64，内部版本 22621 起）**、支持 H.264 NVENC 的 NVIDIA 显卡、PowerShell 7.4+ 和已安装的兼容 Sunrise VDD。[当前 VDD](docs/native-vdd.md) 不支持 Windows 10。 |
+| 公网虚拟桌面主机 | 支持 H.264 NVENC 的 NVIDIA 显卡、PowerShell 7.4+ x64 和已安装的兼容 Sunrise VDD。系统版本见下表。 |
 | 本机试播 | Windows x64 开发环境、现有显示器和支持 NVENC 的 NVIDIA 显卡。无需虚拟屏、域名或公网端口。已在 Windows 11 上验证。 |
+
+### Windows 主机兼容性
+
+| 验证范围 | 结果 |
+| --- | --- |
+| 真机串流 | Windows 11 x64（内部版本 26340）、RTX 4060 Ti 和已安装的 VDD 0.3.0.1 已验证采集、NVENC 编码、浏览器播放和重连。 |
+| 理论兼容 | 新版主机和 **VDD 0.3.0.2** 的最低目标是 **Windows 10 2004 x64（内部版本 19041）**。已完成构建和离线安装路径检查，尚未在 Win10 真机上验证安装与串流，新驱动也尚未上机。 |
+
+旧系统缺少关闭采集边框的接口时，屏幕采集将沿用系统默认边框。[驱动兼容性与测试方法](docs/native-vdd.md#windows-compatibility)
 
 ### 还没装虚拟屏
 

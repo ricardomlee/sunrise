@@ -6,13 +6,16 @@ ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 ClassVer=2.0
 Provider=%Vendor%
 PnpLockdown=1
-DriverVer=01/01/2026,0.3.0.1
+DriverVer=01/01/2026,0.3.0.2
 CatalogFile=SunriseVdd.cat
 
 [Manufacturer]
-%Vendor%=Models,NTamd64.10.0...22621
+%Vendor%=Models,NTamd64.10.0...19041,NTamd64.10.0...22000
 
-[Models.NTamd64.10.0...22621]
+[Models.NTamd64.10.0...19041]
+%Device%=DisplayDevice10,Root\SunriseVddBench
+
+[Models.NTamd64.10.0...22000]
 %Device%=DisplayDevice,Root\SunriseVddBench
 
 [DestinationDirs]
@@ -27,6 +30,29 @@ SunriseVdd.dll=1
 [Files]
 SunriseVdd.dll
 
+; Windows 10 ships the UMDF reflector but not WUDFRD.inf. Associate
+; the in-box service without overwriting its existing configuration.
+[DisplayDevice10.NT]
+CopyFiles=Files
+
+[DisplayDevice10.NT.HW]
+AddReg=Indirect
+
+[DisplayDevice10.NT.Services]
+AddService=WUDFRd,0x000001fa,Reflector
+
+[Reflector]
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\WUDFRd.sys
+
+[DisplayDevice10.NT.Wdf]
+UmdfService=SunriseVdd,Worker
+UmdfServiceOrder=SunriseVdd
+UmdfKernelModeClientPolicy=AllowKernelModeClients
+
+; Windows 11 supplies its own installation sections for the reflector.
 [DisplayDevice.NT]
 Include=WUDFRD.inf
 Needs=WUDFRD.NT
@@ -54,7 +80,7 @@ UmdfServiceOrder=SunriseVdd
 UmdfKernelModeClientPolicy=AllowKernelModeClients
 
 [Worker]
-UmdfLibraryVersion=2.33.0
+UmdfLibraryVersion=2.31.0
 ServiceBinary=%13%\SunriseVdd.dll
 UmdfExtensions=IddCx0102
 

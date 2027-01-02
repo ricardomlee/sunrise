@@ -10,10 +10,10 @@ mod latest_frame;
 #[allow(unused_imports)]
 pub(crate) use windows_capture_impl::WindowsCaptureSource;
 #[cfg(all(target_os = "windows", feature = "native-nvenc"))]
-#[allow(unused_imports)]
-pub(crate) use windows_capture_impl::capture_cursor_from_env;
-#[cfg(all(target_os = "windows", feature = "native-nvenc"))]
 pub(crate) use windows_capture_impl::capture_one_wgc_frame;
+#[cfg(all(target_os = "windows", feature = "native-nvenc"))]
+#[allow(unused_imports)]
+pub(crate) use windows_capture_impl::{capture_cursor_from_env, wgc_border};
 
 #[derive(Debug, Clone)]
 pub(crate) struct CaptureSourceOptions {
@@ -150,7 +150,7 @@ mod windows_capture_impl {
         capture::{Context as CaptureContext, GraphicsCaptureApiHandler},
         dxgi_duplication_api::{DxgiDuplicationApi, DxgiDuplicationFormat},
         frame::Frame,
-        graphics_capture_api::InternalCaptureControl,
+        graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl},
         monitor::Monitor,
         settings::{
             ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
@@ -818,6 +818,21 @@ mod windows_capture_impl {
         frame
     }
 
+    // Windows 10 2004 supports capture but not IsBorderRequired. Asking
+    // windows-capture for a non-default border there aborts session creation.
+    // Query once when opening the source, never on the frame delivery path.
+    pub(crate) fn wgc_border() -> DrawBorderSettings {
+        border_for(GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false))
+    }
+
+    fn border_for(can_configure: bool) -> DrawBorderSettings {
+        if can_configure {
+            DrawBorderSettings::WithoutBorder
+        } else {
+            DrawBorderSettings::Default
+        }
+    }
+
     fn start_wgc_capture(
         monitor: Monitor,
         stop_after_first: bool,
@@ -834,7 +849,7 @@ mod windows_capture_impl {
         let settings = Settings::new(
             monitor,
             cursor,
-            DrawBorderSettings::WithoutBorder,
+            wgc_border(),
             SecondaryWindowSettings::Default,
             MinimumUpdateIntervalSettings::Default,
             DirtyRegionSettings::Default,
@@ -1069,6 +1084,12 @@ mod windows_capture_impl {
         use anyhow::Result;
 
         use super::*;
+
+        #[test]
+        fn borderless_capture_requires_the_optional_wgc_property() {
+            assert_eq!(border_for(false), DrawBorderSettings::Default);
+            assert_eq!(border_for(true), DrawBorderSettings::WithoutBorder);
+        }
 
         #[test]
         fn writes_top_down_bgra_bmp() -> Result<()> {

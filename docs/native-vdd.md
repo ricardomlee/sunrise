@@ -1,17 +1,38 @@
 # Sunrise native virtual display
 
-Sunrise VDD 0.3.0.1 exposes one SDR display with 16 sizes and six refresh
+Sunrise VDD 0.3.0.2 exposes one SDR display with 16 sizes and six refresh
 rates. 1920×1080 at 120 Hz remains the preferred mode and the reference
 for the older fixed-size benchmarks. The [Windows desktop package](windows-package.md)
 includes the driver files and a separate offline installer. The public
 [v0.1.0-preview.1](https://github.com/ricardomlee/sunrise/releases/tag/v0.1.0-preview.1)
 is unsigned. Setup will only stage a driver with a trusted catalog.
 
-The [VDD INF](../drivers/sunrise-vdd/SunriseVdd.inf) and
-[installer](../scripts/Install-SunriseVdd.ps1) require Windows 11 22H2
-or later on x64 (build 22621+). This minimum applies to the virtual
-display host. A [local preview on an existing display](../README.en.md#try-it-without-a-virtual-display)
-does not install the VDD.
+## Windows compatibility
+
+The [VDD INF](../drivers/sunrise-vdd/SunriseVdd.inf) and [desktop installer](../scripts/Install-SunriseVdd.ps1)
+target Windows 10 2004 x64 (build 19041) or later. The Windows 11 hardware
+test used 0.3.0.1. Its original build 22621 minimum still applies to the
+published preview. A [local preview on an existing display](../README.en.md#try-it-without-a-virtual-display)
+does not install a VDD.
+
+The driver uses [UMDF 2.31](https://learn.microsoft.com/en-us/windows-hardware/drivers/wdf/umdf-version-history)
+and [IddCx 1.2](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/iddcx-versions).
+On Windows 10, SetupAPI associates the built-in WUDFRd service with the
+device. On Windows 11, it uses the [system reflector INF](https://learn.microsoft.com/en-us/windows-hardware/drivers/wdf/adding-the-reflector).
+Both paths use the same display DLL, hardware ID, access controls and frame protocol.
+
+Run `cargo test --locked -p sunrise-media-engine --bin sunrise-vdd-setup`
+on Windows to ask SetupAPI to select the model for alternate build numbers.
+The test checks 19041, 19045, 22000, 22621 and 26100, and rejects 18363
+and x86. It does not install a device or execute the driver.
+
+Before claiming Windows 10 hardware support, test a trusted build on an
+isolated 19041 x64 system with an NVENC GPU. Verify device start, mode
+switches, WGC and direct IddCx capture, browser playback at 60 and 120 fps,
+reconnect, return to the previous mode and rollback. Repeat on Windows 11
+before replacing the previously tested driver.
+
+## Capture and encoding tests
 
 The following media-engine commands run without a network listener.
 The [Web host](#stream-the-sunrise-display) can also consume the driver's
@@ -869,7 +890,7 @@ Review the script and the Microsoft WDK package terms for your environment.
 The script accepts an existing Microsoft.Windows.WDK.x64 10.0.26100.6584
 NuGet archive. The optional restore downloads that exact package from
 NuGet into the project build directory. Both paths check the pinned SHA-256
-and use the UMDF 2.33 and IddCx 1.2 headers and stub libraries privately.
+and use the UMDF 2.31 and IddCx 1.2 headers and stub libraries privately.
 
 ```powershell
 .\scripts\build-native-vdd.ps1 -RestoreWdk -VerifyInf -Catalog
@@ -881,8 +902,9 @@ The optional `-VerifyInf` runs the pinned WDK's InfVerif with `/w` against
 the lab descriptor. It does not install the device.
 The build links the Rust static library and the WDK callback translation
 unit into `target\native-vdd\SunriseVdd.dll` and checks the UMDF
-`FxDriverEntryUm` export. `-Catalog` runs Inf2Cat on an isolated directory
-containing only the matching DLL and INF. This build does not sign or
+`FxDriverEntryUm` export. `-Catalog` runs Inf2Cat for Windows 10 VB and
+Windows 11 CO, NI and GE x64 in an isolated directory containing only
+the matching DLL and INF. This build does not sign or
 install files. If you sign the DLL separately, regenerate the catalog
 against the signed DLL before signing the catalog.
 
