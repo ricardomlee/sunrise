@@ -508,7 +508,7 @@ mod rtc_smoke {
         crate::session::ready()?;
         sunrise_media_engine::VddSource::wake_sole_output()?;
         crate::session::ready()?;
-        let source = Source::configured(crate::Mode::NativeVdd)?;
+        let source = Source::configured(crate::Mode::LocalDev { native: true })?;
         str0m::crypto::from_feature_flags().install_process_default();
         round_trip(source, true, true).await
     }
@@ -516,7 +516,7 @@ mod rtc_smoke {
     async fn round_trip(source: Source, immediate: bool, supports_delay: bool) -> Result<()> {
         let occupied = UdpSocket::bind("127.0.0.1:0").await?;
         let host =
-            crate::media_socket(std::net::Ipv4Addr::LOCALHOST, occupied.local_addr()?.port())
+            crate::app::media_socket(std::net::Ipv4Addr::LOCALHOST, occupied.local_addr()?.port())
                 .await?;
         assert_ne!(host.local_addr()?, occupied.local_addr()?);
         let viewer = UdpSocket::bind("127.0.0.1:0").await?;

@@ -48,7 +48,7 @@ pub fn run(kind: Workload, immediate: bool, ipv6: bool, config: Config) -> Resul
     }
     super::run_web(Options {
         mode: if network {
-            Mode::PublicDesktop
+            Mode::Ipv6Desktop(None)
         } else {
             Mode::Bench(kind)
         },

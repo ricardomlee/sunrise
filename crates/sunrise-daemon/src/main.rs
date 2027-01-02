@@ -687,7 +687,7 @@ where
 {
     let mut options = parse_encode_smoke(args)?;
     options.encoder = "h264_qsv".to_string();
-    if options.output_path == PathBuf::from("target/capture-smoke/capture.h264") {
+    if options.output_path == std::path::Path::new("target/capture-smoke/capture.h264") {
         options.output_path = PathBuf::from("target/capture-smoke/qsv.h264");
     }
     Ok(options)

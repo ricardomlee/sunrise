@@ -223,6 +223,7 @@ impl Source {
             Self::File => 30,
             #[cfg(feature = "bench")]
             Self::BenchReplay if _quality.game() => _quality.settings().context("game rate")?.0,
+            #[cfg(any(feature = "bench", all(windows, feature = "native-nvenc")))]
             _ => anyhow::bail!("expected a replay rate"),
         };
         Ok(Duration::from_secs_f64(1.0 / f64::from(fps)))
@@ -258,7 +259,8 @@ impl Source {
     pub fn configured(mode: super::Mode) -> Result<Self> {
         #[cfg(feature = "bench")]
         use crate::benchmark::Workload;
-        if matches!(mode, super::Mode::NativeVdd | super::Mode::PublicDesktop)
+        if mode.native()
+            || mode.desktop()
             || mode.display_fixture()
             || mode.benchmark() && mode.paired_probe()
         {
@@ -277,7 +279,7 @@ impl Source {
                     super::Mode::Bench(Workload::IddCx) => Kind::Pattern,
                     #[cfg(feature = "bench")]
                     super::Mode::Bench(Workload::Split) => Kind::Split,
-                    super::Mode::PublicDesktop => Kind::Desktop,
+                    super::Mode::Ipv6Desktop(_) => Kind::Desktop,
                     #[cfg(feature = "bench")]
                     super::Mode::Bench(Workload::Game) => Kind::Game,
                     _ => Kind::Native,

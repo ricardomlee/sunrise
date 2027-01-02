@@ -86,7 +86,7 @@ async fn run(host: Arc<Host>, mut ws: WebSocket, browser: Option<crate::auth::Br
     let Some((session_id, owner)) = hello.split_once(' ') else {
         return;
     };
-    let desktop = host.options.mode == crate::Mode::PublicDesktop;
+    let desktop = host.options.mode.desktop();
     let fast_release = desktop;
     let caps = format!(
         "ready {} {}",
@@ -497,7 +497,7 @@ async fn run(host: Arc<Host>, mut ws: WebSocket, browser: Option<crate::auth::Br
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Options, Session, video::Source};
+    use crate::{Options, app::Session, video::Source};
     #[test]
     fn remembered_authorization_never_accepts_a_viewer_supplied_binding() {
         use controls::Proof;

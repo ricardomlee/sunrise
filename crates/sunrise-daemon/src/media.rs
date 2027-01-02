@@ -22,8 +22,11 @@ const VIDEO_MAGIC: &[u8; 8] = b"\x017charss";
 const VIDEO_SSRC: u32 = 0x5253_5650;
 const AUDIO_SSRC: u32 = 0x5253_4150;
 const VIDEO_CLOCK_RATE: u32 = 90_000;
+#[cfg(any(test, all(windows, feature = "audio-windows")))]
 pub(crate) const AUDIO_SAMPLE_RATE: u32 = 48_000;
+#[cfg(any(test, all(windows, feature = "audio-windows")))]
 pub(crate) const AUDIO_CHANNELS: u16 = 2;
+#[cfg(any(test, all(windows, feature = "audio-windows")))]
 pub(crate) const AUDIO_FRAME_SAMPLES_PER_CHANNEL: usize = 960;
 #[cfg(feature = "audio-windows")]
 const AUDIO_MAX_OPUS_PACKET_BYTES: usize = 1275;
@@ -34,14 +37,18 @@ pub(crate) struct EncodedVideoFrame {
     pub(crate) timestamp_90khz: u32,
 }
 
+#[cfg(any(test, all(windows, feature = "audio-windows")))]
 #[cfg(all(windows, feature = "wasapi"))]
 pub(crate) use sunrise_media_engine::speakers::WasapiLoopbackCapture;
+#[cfg(any(test, all(windows, feature = "audio-windows")))]
+use sunrise_types::PcmAudioFrame;
 #[cfg(test)]
 use sunrise_types::annex_b::split_annex_b_units;
 pub(crate) use sunrise_types::{
-    FrameTiming, PcmAudioFrame,
+    FrameTiming,
     annex_b::{H264AnnexBInspectReport, inspect_h264_annex_b, split_annex_b_access_units},
 };
+#[cfg(any(test, all(windows, feature = "audio-windows")))]
 #[cfg(all(windows, feature = "wasapi"))]
 impl PcmAudioCapture for WasapiLoopbackCapture {
     fn description(&self) -> &str {
@@ -411,9 +418,10 @@ pub(crate) fn run_audio_smoke(options: AudioSmokeOptions) -> Result<AudioSmokeRe
 }
 
 #[cfg(not(all(target_os = "windows", feature = "audio-windows")))]
-pub(crate) fn run_audio_smoke(_options: AudioSmokeOptions) -> Result<AudioSmokeReport> {
+pub(crate) fn run_audio_smoke(options: AudioSmokeOptions) -> Result<AudioSmokeReport> {
     anyhow::bail!(
-        "audio-smoke requires Windows and the audio-windows feature; run: cargo run -p sunrise-daemon --features audio-windows -- audio-smoke"
+        "audio-smoke ({} packets) requires Windows and the audio-windows feature; run: cargo run -p sunrise-daemon --features audio-windows -- audio-smoke",
+        options.packet_count
     )
 }
 
@@ -423,11 +431,13 @@ pub(crate) trait AudioSource: Send {
     fn next_packet(&mut self) -> Result<EncodedAudioPacket>;
 }
 
+#[cfg(any(test, all(windows, feature = "audio-windows")))]
 pub(crate) trait PcmAudioCapture: Send {
     fn description(&self) -> &str;
     fn next_frame(&mut self) -> Result<PcmAudioFrame>;
 }
 
+#[cfg(any(test, all(windows, feature = "audio-windows")))]
 pub(crate) trait OpusFrameEncoder: Send {
     fn encode_float(&mut self, samples: &[f32]) -> Result<Vec<u8>>;
 }
@@ -461,6 +471,7 @@ impl AudioSource for OpusSilenceSource {
     }
 }
 
+#[cfg(any(test, all(windows, feature = "audio-windows")))]
 pub(crate) struct CapturedOpusSource<C, E> {
     capture: C,
     encoder: E,
@@ -468,6 +479,7 @@ pub(crate) struct CapturedOpusSource<C, E> {
     description: String,
 }
 
+#[cfg(any(test, all(windows, feature = "audio-windows")))]
 impl<C, E> CapturedOpusSource<C, E>
 where
     C: PcmAudioCapture,
@@ -484,6 +496,7 @@ where
     }
 }
 
+#[cfg(any(test, all(windows, feature = "audio-windows")))]
 impl<C, E> AudioSource for CapturedOpusSource<C, E>
 where
     C: PcmAudioCapture,
@@ -510,6 +523,7 @@ where
     }
 }
 
+#[cfg(any(test, all(windows, feature = "audio-windows")))]
 fn validate_opus_frame(frame: &PcmAudioFrame) -> Result<()> {
     if frame.sample_rate != AUDIO_SAMPLE_RATE {
         anyhow::bail!(
@@ -958,10 +972,8 @@ mod tests {
             timestamp_90khz: 6000,
         });
 
-        let mut index = 0;
-        for packet in first_frame.iter().chain(second_frame.iter()) {
+        for (index, packet) in first_frame.iter().chain(second_frame.iter()).enumerate() {
             std::fs::write(dir.path().join(format!("video-{index:06}.rtp")), packet).unwrap();
-            index += 1;
         }
 
         let report = inspect_video_rtp_dump(dir.path()).unwrap();

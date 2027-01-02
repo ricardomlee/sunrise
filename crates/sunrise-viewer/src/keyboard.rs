@@ -179,7 +179,7 @@ fn capture(remote: Rc<Remote>) {
             return;
         }
         k.pending.set(false);
-        if !remote.controlling.get() || !fullscreen() || doc().hidden() {
+        if !remote.controlling() || !fullscreen() || doc().hidden() {
             if success {
                 unlock();
             }
@@ -211,7 +211,7 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
     ] {
         let r = app.remote.clone();
         event(&element(id), "click", move || {
-            if !r.controlling.get() || !r.desktop.get() || doc().hidden() || r.locked.get() {
+            if !r.controlling() || !r.desktop.get() || doc().hidden() || r.locked() {
                 return;
             }
             focus();

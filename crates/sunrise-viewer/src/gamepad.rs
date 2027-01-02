@@ -232,7 +232,7 @@ impl Remote {
     }
 
     fn poll_pad(&self) {
-        if !self.pad.enabled.get() || !self.controlling.get() || doc().hidden() {
+        if !self.pad.enabled.get() || !self.controlling() || doc().hidden() {
             return;
         }
         if self.pad.overlay.get() {
@@ -283,7 +283,7 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
     for id in ["pad-toggle", "full-pad-toggle"] {
         let r = app.remote.clone();
         event(&element(id), "click", move || {
-            if !r.pad.enabled.get() || !r.controlling.get() {
+            if !r.pad.enabled.get() || !r.controlling() {
                 return;
             }
             let overlay = !r.pad.overlay.get();
@@ -308,7 +308,7 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
             let b = button.clone();
             let r = app.remote.clone();
             controls::listen(&button, name, move |ev| {
-                if !r.pad.overlay.get() || !r.controlling.get() {
+                if !r.pad.overlay.get() || !r.controlling() {
                     return;
                 }
                 let e: PointerEvent = ev.unchecked_into();
@@ -349,10 +349,8 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
                     if control >= 16 {
                         let rect = b.get_bounding_client_rect();
                         let radius = rect.width().max(1.) * 0.35;
-                        let x =
-                            (f64::from(e.client_x()) - rect.left() - rect.width() / 2.) / radius;
-                        let y =
-                            (f64::from(e.client_y()) - rect.top() - rect.height() / 2.) / radius;
+                        let x = (e.client_x() - rect.left() - rect.width() / 2.) / radius;
+                        let y = (e.client_y() - rect.top() - rect.height() / 2.) / radius;
                         let length = x.hypot(y).max(1.);
                         t.x = x / length;
                         t.y = y / length;

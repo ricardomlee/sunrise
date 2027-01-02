@@ -13,6 +13,7 @@ pub trait VideoSource: Send {
         FrameTiming::default()
     }
     // The DISPLAY number of the monitor actually opened, including fallback.
+    #[cfg(all(windows, feature = "capture-windows"))]
     fn display_number(&self) -> Option<usize> {
         None
     }

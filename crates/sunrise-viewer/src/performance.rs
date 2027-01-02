@@ -644,7 +644,7 @@ impl Remote {
         let active = self.monitor.epoch.borrow();
         let sample = active
             .as_ref()
-            .filter(|_| self.controlling.get())
+            .filter(|_| self.controlling())
             .map(|s| (s, now()));
         self.send(message);
         if let Some((s, t)) = sample {
@@ -668,8 +668,7 @@ impl Remote {
             let (Some(remote), Some(s)) = (remote.upgrade(), epoch.upgrade()) else {
                 return;
             };
-            if remote.ready.get() && !remote.controlling.get() && !s.input.get() && !doc().hidden()
-            {
+            if remote.ready.get() && !remote.controlling() && !s.input.get() && !doc().hidden() {
                 // Start the clock at dispatch, never at timer creation.
                 remote.probe(&s, now());
             }
@@ -744,7 +743,7 @@ impl Remote {
             "perf-rtt",
             &element("rtt").text_content().unwrap_or_default(),
         );
-        s.mode(self.controlling.get());
+        s.mode(self.controlling());
         let row = s.probes.borrow().recent(t);
         trace(row);
         if let Some(row) = row
@@ -785,7 +784,7 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
             } else {
                 m.reset();
             }
-            if a.remote.controlling.get() {
+            if a.remote.controlling() {
                 let _ = element("stage")
                     .unchecked_ref::<web_sys::HtmlElement>()
                     .focus();

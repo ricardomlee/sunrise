@@ -265,13 +265,14 @@ def test_session_errors(browser, link):
             if r.url.endswith(("/offer", "/frames")) else None)
     page.goto(ORIGIN)
     page.locator("#key").fill(link)
-    for status, message in [(423, "Windows 会话已断开"),
-                            (503, "无法绑定 UDP 端口"), (422, "拒绝了视频协商")]:
+    cases = [(423, "Windows 会话已断开"),
+             (503, "无法绑定 UDP 端口"), (422, "拒绝了视频协商")]
+    for status, message in cases:
         page.route("**/offer", lambda route: route.fulfill(status=status), times=1)
         page.locator("#connect").click()
         page.locator("#hint", has_text=message).wait_for(timeout=6000)
         assert page.locator("#key").is_hidden()
-    assert attempts == ["offer"] * 4, attempts
+    assert attempts == ["offer"] * len(cases), attempts
     page.close()
     assert not errors, errors
     print("PASS terminal session and negotiation errors without a second transport")
@@ -907,6 +908,7 @@ def test_devices(browser, link, control_only=False, xbox=False, desktop=False):
         assert page.evaluate("window.pcm") == [48000, 960, 0.5, -0.5]
         page.set_viewport_size({"width": 844, "height": 390})
         page.locator("#control").click()
+        page.locator("#pad-toggle").click(timeout=4000)
         page.locator("#xpad").wait_for(timeout=4000)
         assert page.locator("#lock").is_hidden()
         page.screenshot(path=str(OUT / "gamepad.png"))

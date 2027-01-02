@@ -711,7 +711,7 @@ fn legacy_control_nonce_candidates(sequence: u32) -> [LegacyNonceCandidate; 2] {
 }
 
 fn should_log_control_packet(sequence: u32) -> bool {
-    sequence < 3 || sequence.is_multiple_of(300)
+    sequence < 3 || sequence % 300 == 0
 }
 
 fn parse_encrypted_control_packet(data: &[u8]) -> Result<EncryptedControlPacket<'_>> {

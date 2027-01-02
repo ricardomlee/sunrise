@@ -9,6 +9,10 @@ rust-version.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[[test]]
+name = "control_state"
+path = "src/control_state.rs"
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "=0.2.121"
 wasm-bindgen-futures = "=0.4.71"

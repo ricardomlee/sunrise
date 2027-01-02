@@ -16,6 +16,7 @@ use web_sys::{
 
 mod auth;
 mod companion;
+mod control_state;
 mod controls;
 mod display;
 mod gamepad;

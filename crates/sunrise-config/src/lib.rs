@@ -30,7 +30,7 @@ pub enum ConfigError {
     Parse {
         path: PathBuf,
         #[source]
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
     #[error("failed to serialize generated config: {0}")]
     Serialize(#[from] toml::ser::Error),
@@ -87,7 +87,7 @@ impl SunriseConfig {
         })?;
         toml::from_str(&raw).map_err(|source| ConfigError::Parse {
             path: path.to_path_buf(),
-            source,
+            source: Box::new(source),
         })
     }
 

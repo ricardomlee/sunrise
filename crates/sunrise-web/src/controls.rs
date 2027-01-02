@@ -393,7 +393,7 @@ pub fn device(
 ) -> Result<impl FnMut(Action) -> Result<()> + Send + use<>> {
     mapped_device(
         stats.display.get().copied(),
-        host.options.mode == crate::Mode::PublicDesktop,
+        host.options.mode.desktop(),
         #[cfg(feature = "native-nvenc")]
         Some(host),
     )

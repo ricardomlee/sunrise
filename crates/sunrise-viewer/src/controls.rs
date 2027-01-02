@@ -65,7 +65,7 @@ fn install_lock(app: &Rc<App>) -> JsResult<()> {
     let a = app.clone();
     event(&element("lock"), "click", move || {
         let r = &a.remote;
-        if !r.controlling.get() || !r.allow_lock.get() || doc().hidden() {
+        if !r.controlling() || !r.allow_lock.get() || doc().hidden() {
             return;
         }
         let stage = element("stage");
@@ -88,7 +88,7 @@ fn install_lock(app: &Rc<App>) -> JsResult<()> {
     })?;
     let a = app.clone();
     event(&doc(), "pointerlockerror", move || {
-        if a.remote.controlling.get() {
+        if a.remote.controlling() {
             a.remote.notify("未能锁定鼠标，请稍后再试。");
         }
     })?;
@@ -96,11 +96,11 @@ fn install_lock(app: &Rc<App>) -> JsResult<()> {
     event(&doc(), "pointerlockchange", move || {
         let r = &a.remote;
         if doc().pointer_lock_element() == Some(element("stage")) {
-            if !r.controlling.get() || !r.allow_lock.get() || doc().hidden() {
+            if !r.controlling() || !r.allow_lock.get() || doc().hidden() {
                 doc().exit_pointer_lock();
                 return;
             }
-            r.locked.set(true);
+            r.lock_pointer();
             show("lock", false);
             element("stage").set_class_name("controlling locked");
             r.notify(if r.keyboard.captured() {
@@ -110,7 +110,7 @@ fn install_lock(app: &Rc<App>) -> JsResult<()> {
             } else {
                 "已锁定鼠标 · 按 Esc 释放控制"
             });
-        } else if r.locked.get() {
+        } else if r.locked() {
             r.pause();
         }
     })?;
@@ -121,7 +121,7 @@ fn install_lock(app: &Rc<App>) -> JsResult<()> {
         let a = app.clone();
         listen(&element("stage"), name, move |evt| {
             let r = &a.remote;
-            if !r.locked.get() || doc().pointer_lock_element() != Some(element("stage")) {
+            if !r.locked() || doc().pointer_lock_element() != Some(element("stage")) {
                 return;
             }
             let e: MouseEvent = evt.unchecked_into();
@@ -164,7 +164,7 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
         let gesture = gesture.clone();
         listen(&stage, name, move |evt| {
             let r = &a.remote;
-            if !r.controlling.get() || r.locked.get() {
+            if !r.controlling() || r.locked() {
                 return;
             }
             let e: PointerEvent = evt.unchecked_into();
@@ -263,21 +263,21 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
     }
     let a = app.clone();
     listen(&stage, "contextmenu", move |e| {
-        if a.remote.controlling.get() {
+        if a.remote.controlling() {
             e.prevent_default();
         }
     })?;
     let a = app.clone();
     listen(&stage, "wheel", move |evt| {
         let r = &a.remote;
-        if !r.controlling.get() {
+        if !r.controlling() {
             return;
         }
         let e: WheelEvent = evt.unchecked_into();
-        if !r.locked.get() && e.target() != Some(element("stage").into()) {
+        if !r.locked() && e.target() != Some(element("stage").into()) {
             return;
         }
-        let target = if r.locked.get() {
+        let target = if r.locked() {
             None
         } else if let Some(point) = position(
             e.client_x().round() as i32,
@@ -306,7 +306,7 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
         let a = app.clone();
         listen(&doc(), name, move |evt| {
             let r = &a.remote;
-            if !r.controlling.get() {
+            if !r.controlling() {
                 return;
             }
             let e: KeyboardEvent = evt.unchecked_into();

@@ -75,13 +75,7 @@ impl Drop for Wire {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Pause {
-    #[default]
-    None,
-    Settings,
-    Away,
-}
+use crate::control_state::{ControlState, Grant, Pause};
 
 #[derive(Default)]
 pub(super) struct Remote {
@@ -90,19 +84,14 @@ pub(super) struct Remote {
     pub(super) rtt: Cell<Option<f64>>,
     wire: RefCell<Option<Wire>>,
     player: RefCell<Option<Player>>,
-    pub(super) controlling: Cell<bool>,
+    state: Cell<ControlState>,
     pub(super) desktop: Cell<bool>,
     pub(super) keyboard: keyboard::Keyboard,
     pub(super) pad: gamepad::Pad,
     pub(super) allow_lock: Cell<bool>,
-    pub(super) locked: Cell<bool>,
-    requested: Cell<bool>,
-    paused: Cell<Pause>,
-    resuming: Cell<bool>,
     admin_available: Cell<bool>,
     admin_password: Cell<bool>,
     trusted_input: Cell<bool>,
-    admin_requested: Cell<bool>,
     retry_admin_at: Cell<f64>,
     pub(super) ready: Cell<bool>,
     next_try: Cell<f64>,
@@ -131,6 +120,26 @@ fn stage() -> HtmlElement {
 }
 
 impl Remote {
+    pub(super) fn controlling(&self) -> bool {
+        self.state.get().controlling()
+    }
+    pub(super) fn locked(&self) -> bool {
+        matches!(self.state.get(), ControlState::Locked(_))
+    }
+    pub(super) fn lock_pointer(&self) {
+        self.state.set(self.state.get().lock());
+    }
+    fn admin_requested(&self) -> bool {
+        self.state.get().grant() == Some(Grant::Admin)
+    }
+    fn ack(&self, mode: &str) -> ControlState {
+        self.state.get().acknowledge(if mode == "admin" {
+            Grant::Admin
+        } else {
+            Grant::Standard
+        })
+    }
+
     pub(super) fn media_advanced_since(&self, since: f64, t: f64) -> bool {
         self.ready.get()
             && self
@@ -146,7 +155,7 @@ impl Remote {
     }
     fn grant_denied(&self, reason: &str) {
         // Ignore late replies after a cancellation or a change of mode.
-        if !self.admin_requested.get() || self.controlling.get() {
+        if !self.admin_requested() || self.controlling() {
             return;
         }
         self.release();
@@ -183,7 +192,7 @@ impl Remote {
                 },
             );
         }
-        if !self.requested.get() && !self.controlling.get() {
+        if !self.state.get().requested() {
             toggle(
                 "control",
                 false,
@@ -235,9 +244,7 @@ impl Remote {
         }
     }
     fn stop_devices(&self) {
-        self.controlling.set(false);
         self.keyboard.stop();
-        self.locked.set(false);
         show("lock", false);
         if doc().pointer_lock_element() == Some(element("stage")) {
             doc().exit_pointer_lock();
@@ -247,11 +254,8 @@ impl Remote {
     }
     pub(super) fn release(&self) {
         self.clear_return();
-        self.admin_requested.set(false);
-        self.paused.set(Pause::None);
-        self.resuming.set(false);
         show("resume-control", false);
-        if self.requested.replace(false) || self.controlling.get() {
+        if self.state.replace(ControlState::Idle).requested() {
             show("notice", false);
             self.send("input off");
         }
@@ -274,28 +278,23 @@ impl Remote {
             self.release();
             return;
         }
-        if self.controlling.get() {
+        let previous = self.state.get();
+        let next = previous.suspend(reason);
+        if next == ControlState::Idle {
+            self.release();
+            return;
+        }
+        self.state.set(next);
+        if previous.controlling() {
             self.stop_devices();
             show("notice", false);
             self.send("input pause");
-            self.paused.set(reason);
-        } else if self.paused.get() != Pause::None {
-            // Blur during settings must require a deliberate return to the picture.
-            if reason == Pause::Away {
-                self.paused.set(reason);
-            }
-        } else if self.resuming.get() {
-            // No devices are active locally. Keep the new pause intent until
-            // the outstanding resume is acknowledged, even on a slow link.
-            self.paused.set(reason);
-        } else {
-            if self.requested.get() {
-                self.release();
-            }
-            return;
         }
         element("stage").set_class_name("paused");
-        show("resume-control", self.paused.get() == Pause::Away);
+        show(
+            "resume-control",
+            self.state.get().paused() == Some(Pause::Away),
+        );
     }
     pub(super) fn pause(&self) {
         self.suspend(Pause::Away);
@@ -306,37 +305,38 @@ impl Remote {
             panel(true);
         } else {
             panel(false);
-            if self.paused.get() == Pause::Settings {
+            if self.state.get().paused() == Some(Pause::Settings) {
                 self.resume();
             }
         }
     }
     pub(super) fn fullscreen_changed(&self) {
-        if self.controlling.get() {
+        if self.controlling() {
             self.suspend(Pause::Settings);
         }
         self.settings(false);
     }
     pub(super) fn returned(&self) {
-        if self.paused.get() != Pause::None && self.ready.get() {
+        if self.state.get().paused().is_some() && self.ready.get() {
             // Hidden tabs may not run the heartbeat timer. Probe the same socket.
             self.last_response.set(now());
             self.send(&format!("ping {}", (now() * 1000.).round() as u64));
         }
     }
     pub(super) fn resume(&self) {
-        if self.paused.get() == Pause::None || !self.ready.get() {
+        if self.state.get().paused().is_none() || !self.ready.get() {
             return;
         }
         if doc().hidden() || !doc().has_focus().unwrap_or(false) {
             self.pause();
             return;
         }
-        self.paused.set(Pause::None);
+        let previous = self.state.get();
+        self.state.set(previous.resume());
         panel(false);
         show("resume-control", false);
         element("stage").set_class_name("");
-        if !self.resuming.replace(true) {
+        if !previous.resuming() {
             self.send("input resume");
         }
     }
@@ -502,12 +502,12 @@ impl Remote {
                 };
                 text("access", &format!("{controls}{speakers}"));
             }
-            ["display", size, hz] if element("app").has_attribute("data-desktop") => {
-                if display::actual(size, hz) {
-                    self.notify(
-                        "虚拟屏未能切换，已沿用主机当前模式。可在「信息」查看实际分辨率和刷新率。",
-                    );
-                }
+            ["display", size, hz]
+                if element("app").has_attribute("data-desktop") && display::actual(size, hz) =>
+            {
+                self.notify(
+                    "虚拟屏未能切换，已沿用主机当前模式。可在「信息」查看实际分辨率和刷新率。",
+                );
             }
             ["capture", "wgc"] if element("app").has_attribute("data-desktop") => {
                 text("source", "Sunrise 桌面 · WGC");
@@ -552,13 +552,12 @@ impl Remote {
             ["input", "paused", mode @ ("on" | "admin")]
                 if auth::enabled()
                     && self.desktop.get()
-                    && !self.requested.get()
+                    && !self.state.get().requested()
                     && (*mode == "on" || self.admin_password.get()) =>
             {
                 let admin = *mode == "admin";
-                self.admin_requested.set(admin);
-                self.requested.set(true);
-                self.paused.set(Pause::Away);
+                let grant = if admin { Grant::Admin } else { Grant::Standard };
+                self.state.set(ControlState::Paused(grant, Pause::Away));
                 element("stage").set_class_name("paused");
                 toggle(
                     "control",
@@ -580,23 +579,18 @@ impl Remote {
                 show("resume-control", true);
             }
             ["input", mode @ ("on" | "admin")]
-                if self.resuming.get()
-                    && self.paused.get() != Pause::None
-                    && (*mode == "admin") == self.admin_requested.get() =>
+                if matches!(self.ack(mode), ControlState::Paused(..)) =>
             {
                 // Settings reopened or focus was lost during this round trip.
                 // Do not focus the stage or start polling a gamepad, even briefly.
-                self.resuming.set(false);
+                self.state.set(self.ack(mode));
                 self.send("input pause");
             }
             ["input", mode @ ("on" | "admin")]
-                if self.requested.get()
-                    && self.paused.get() == Pause::None
-                    && !doc().hidden()
-                    && (*mode == "admin") == self.admin_requested.get() =>
+                if !doc().hidden() && self.ack(mode).controlling() =>
             {
-                self.controlling.set(true);
                 let admin = *mode == "admin";
+                let previous = self.state.replace(self.ack(mode));
                 text(
                     "resume-control",
                     if admin {
@@ -621,7 +615,7 @@ impl Remote {
                 }
                 show("lock", self.allow_lock.get() && controls::can_lock());
                 let _ = stage().focus();
-                if self.resuming.replace(false) {
+                if previous.resuming() {
                     return;
                 }
                 self.notify(if admin {
@@ -656,7 +650,7 @@ impl Remote {
                     }
                 }
             }
-            ["input", "untrusted"] if self.admin_requested.get() => {
+            ["input", "untrusted"] if self.admin_requested() => {
                 self.input_memory(true, false);
                 self.grant_denied("授权已失效。请重新输入本机口令。");
             }
@@ -675,9 +669,9 @@ impl Remote {
             ["input", "protected", "menu"] if self.desktop.get() => {
                 let help =
                     "主机上的受保护菜单占用了鼠标。请在主机键盘按 Esc 收起菜单，再启用控制。";
-                if self.admin_requested.get() && !self.controlling.get() && !self.resuming.get() {
+                if self.state.get() == ControlState::Requesting(Grant::Admin) {
                     self.grant_denied(help);
-                } else if self.requested.get() || self.controlling.get() {
+                } else if self.state.get().requested() {
                     self.release();
                     self.notify(help);
                     self.notice_until.set(now() + 10_000.);
@@ -704,7 +698,7 @@ impl Remote {
                     "管理员窗口的菜单占着前台。请在主机收起菜单，切回普通窗口后再启用控制。"
                 });
             }
-            ["input", "elevated", "return"] if self.desktop.get() && self.controlling.get() => {
+            ["input", "elevated", "return"] if self.desktop.get() && self.controlling() => {
                 self.release();
                 self.notify(if self.admin_available.get() {
                     "前台窗口有管理员权限。可切回上一窗口，或在「设置 → 管理」启用管理员控制。"
@@ -722,7 +716,7 @@ impl Remote {
                     "主机前台窗口有管理员权限。请在主机切回普通窗口，再点「启用控制」。"
                 });
             }
-            ["return", status] if self.desktop.get() && !self.requested.get() => {
+            ["return", status] if self.desktop.get() && !self.state.get().requested() => {
                 self.notify(if *status == "ok" {
                     "已切回普通窗口。确认画面后，再点「启用控制」。"
                 } else {
@@ -770,7 +764,7 @@ impl App {
         let closed = Closure::wrap(Box::new(move || {
             if let Some(a) = weak.upgrade() {
                 let r = &a.remote;
-                let active = r.controlling.get();
+                let active = r.controlling();
                 r.unavailable();
                 if active {
                     r.notify("控制连接中断，已释放键鼠。");
@@ -844,7 +838,7 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
             } else {
                 r.notify("浏览器未允许播放声音。");
             }
-            if r.controlling.get() {
+            if r.controlling() {
                 let _ = stage().focus();
             }
         })?;
@@ -854,7 +848,12 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
         let r = &a.remote;
         let fresh = now() < r.return_until.get();
         r.clear_return();
-        if fresh && r.ready.get() && r.desktop.get() && !r.requested.get() && !doc().hidden() {
+        if fresh
+            && r.ready.get()
+            && r.desktop.get()
+            && !r.state.get().requested()
+            && !doc().hidden()
+        {
             r.send("input return");
         }
     })?;
@@ -913,8 +912,7 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
                 .checked();
         r.release();
         panel(false);
-        r.admin_requested.set(true);
-        r.requested.set(true);
+        r.state.set(ControlState::Requesting(Grant::Admin));
         let operation = if remember { "remember" } else { "admin" };
         r.send(&format!("input {operation} {code}"));
     })?;
@@ -923,14 +921,15 @@ pub(super) fn install(app: &Rc<App>) -> JsResult<()> {
         event(&element(id), "click", move || {
             let r = &a.remote;
             r.clear_return();
-            if r.requested.replace(true) {
+            if r.state.get().requested() {
                 r.release();
             } else {
                 panel(false);
                 if r.trusted_input.get() {
-                    r.admin_requested.set(true);
+                    r.state.set(ControlState::Requesting(Grant::Admin));
                     r.send("input trusted");
                 } else {
+                    r.state.set(ControlState::Requesting(Grant::Standard));
                     r.send("input on");
                 }
             }
