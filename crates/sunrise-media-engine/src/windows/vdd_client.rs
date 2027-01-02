@@ -189,7 +189,7 @@ impl Device {
         ];
         // Negotiate only on START. Never replay a failed read or change
         // the ABI after a successful start or a malformed response.
-        let mut timed = self.timing.is_some() || (action == START && ticket.fps == 120);
+        let mut timed = self.timing.is_some() || action == START;
         loop {
             let prefix = if timed { PREFIX } else { 0 };
             let mut n = 0;
@@ -418,7 +418,29 @@ pub(super) fn wake() -> Result<bool> {
     };
     let file = open()?;
     let mut buf = [0; SIZE];
-    let initial = Reply::for_wake(request_bytes(&file, QUERY, &mut buf)?)?;
+    // During a fullscreen switch the old chain is gone while Windows
+    // prepares the new one. Wait on this same device instead of rebuilding
+    // the entire worker lease (including the idle pipe poll) on every retry.
+    let until = Instant::now() + Duration::from_millis(320);
+    let mut lost = None;
+    let initial = loop {
+        let raw = request_bytes(&file, QUERY, &mut buf)?;
+        if let Some(id) = Reply::lost_chain(raw) {
+            ensure!(
+                lost.get_or_insert(id) == &id,
+                "VDD changed during reassignment"
+            );
+            ensure!(Instant::now() < until, "VDD swap chain still unavailable");
+            thread::sleep(Duration::from_millis(4));
+            continue;
+        }
+        let status = Reply::for_wake(raw)?;
+        ensure!(
+            lost.is_none_or(|id| id == status.target && status.phase != 0),
+            "VDD unavailable after reassignment"
+        );
+        break status;
+    };
     let target = initial.target;
     let pos = validated_location(target, true)?;
     ensure!(matches!(initial.phase, 0 | 1 | 4 | 5), "Sunrise VDD busy");

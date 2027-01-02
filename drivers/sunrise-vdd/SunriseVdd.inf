@@ -6,7 +6,7 @@ ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 ClassVer=2.0
 Provider=%Vendor%
 PnpLockdown=1
-DriverVer=01/01/2026,0.3.0.4
+DriverVer=01/01/2026,0.3.0.5
 CatalogFile=SunriseVdd.cat
 
 [Manufacturer]

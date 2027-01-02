@@ -161,6 +161,18 @@ Store automatic choices separately from the resolved offer. Resolve the fps
 before codec selection. The requested display Hz always equals stream fps.
 If the game replaces the swap chain, follow the actual mode on that same
 output and keep the encoder target. A display switch may pause delivery.
+During DXGI_ERROR_ACCESS_LOST, poll status on the same device handle for
+up to 320 ms. Only a complete response for the original target can resume
+normal topology and session validation. VDD 0.3.0.5 keeps one DXGI device
+reference for up to 750 ms between assignments on the same render adapter.
+It releases that reference on replacement, timeout or teardown. Each new
+chain gets a fresh device, bridge and encoder.
+
+Both stream rates negotiate the timed read on START. A 60 fps frame can
+span two 12 ms device waits. Schedule the session check from the original
+acquisition time and join it before delivery. The short console pin remains
+exclusive to 120 fps. Legacy drivers retain nonblocking reads.
+
 A stream at 60 fps can sample a display running at 120 Hz.
 A 144 Hz display feeding 120 fps has no integer sampling ratio.
 With VDD 0.3.0.4 or later the producer uses the nearest display arrival to each

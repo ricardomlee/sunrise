@@ -424,6 +424,7 @@ fn request(f: &mut File, op: u32, value: u32) -> Result<()> {
 pub struct Reader {
     pub(crate) output: Option<VddTarget>,
     first_desktop_frame: bool,
+    fps: u32,
     file: MutexGuard<'static, Channel>,
     picture: &'static OwnedHandle,
     clock: CaptureClock,
@@ -455,12 +456,12 @@ impl Reader {
         } else {
             fps
         };
-        Self::acquire(OPEN, value, desktop)
+        Self::acquire(OPEN, value, desktop, fps)
     }
     pub fn pin_desktop() -> Result<Self> {
-        Self::acquire(PIN_DISPLAY, 0, true)
+        Self::acquire(PIN_DISPLAY, 0, true, 0)
     }
-    fn acquire(op: u32, value: u32, desktop: bool) -> Result<Self> {
+    fn acquire(op: u32, value: u32, desktop: bool, fps: u32) -> Result<Self> {
         let link = LINK.get().context("missing worker")?;
         let mut file = link.acquire()?;
         let clock = CaptureClock::new()?;
@@ -469,6 +470,7 @@ impl Reader {
         let mut reader = Self {
             output: None,
             first_desktop_frame: desktop,
+            fps,
             file,
             clock,
             preflight: super::DevicePacer::default(),
@@ -503,7 +505,9 @@ impl Reader {
         // pipe. Overlap its own WTS preflight with the previous picture.
         // A result must postdate that picture's acquisition and pass
         // the same freshness test as the independent device-side check.
-        let timed = self.preflight.predicted.is_some();
+        // At 60 fps overlap WTS with encoding, but still join the fresh
+        // check. Only the original 120 fps path can use a short console pin.
+        let timed = self.fps == 120 && self.preflight.predicted.is_some();
         let check = self
             .preflight
             .verify(self.last_sample, timed, &self.clock)?;
@@ -620,10 +624,9 @@ impl Reader {
             encode: Duration::from_micros(word(16) as u64),
         };
         self.last_sample = sampled_qpc;
-        // The timed ABI is negotiated only on 120 Hz sessions. Legacy
-        // and 60 Hz frames have zeroes in all five timing fields.
+        // A timed reply does not imply an 8.33 ms frame period.
         if header[68..HEADER].iter().any(|&byte| byte != 0) {
-            self.preflight.observe(&frame, 120, true);
+            self.preflight.observe(&frame, self.fps, true);
         } else {
             // Keep any pending result so an error cannot be discarded.
             self.preflight.predicted = None;

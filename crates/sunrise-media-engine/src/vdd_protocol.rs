@@ -24,6 +24,20 @@ impl<'a> Reply<'a> {
         Self::decode(bytes, true)
     }
 
+    // Status-only QUERY during a display change. This never authorizes
+    // a frame or a display-on command. Accept only a complete v1 reply
+    // for an identified output with DXGI_ERROR_ACCESS_LOST.
+    pub fn lost_chain(bytes: &[u8]) -> Option<Target> {
+        let header: &[u8; 32] = bytes.try_into().ok()?;
+        let get = |i: usize| u32::from_le_bytes(header[i * 4..][..4].try_into().unwrap());
+        (get(0) == 1
+            && get(1) == 0
+            && get(6) == 0
+            && get(7) == 0x887a_0026
+            && (get(2) != 0 || get(3) != 0))
+            .then(|| Target(get(2), get(3) as i32, get(4)))
+    }
+
     fn decode(bytes: &'a [u8], allow_dormant: bool) -> Result<Self> {
         ensure!((32..=SIZE).contains(&bytes.len()), "bad driver reply size");
         let get = |i: usize| u32::from_le_bytes(bytes[(i * 4)..(i * 4 + 4)].try_into().unwrap());
@@ -76,6 +90,28 @@ mod tests {
         msg[24] = 1;
         assert!(Reply::for_wake(&msg).is_err());
     }
+    #[test]
+    fn only_an_identified_lost_chain_is_retryable() {
+        let header: Vec<_> = [1u32, 0, 3, 8, 17, 9, 0, 0x887a_0026]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        assert_eq!(Reply::lost_chain(&header), Some(Target(3, 8, 17)));
+        assert!(Reply::for_wake(&header).is_err());
+        assert!(Reply::parse(&header).is_err());
+        for n in 0..header.len() {
+            assert!(Reply::lost_chain(&header[..n]).is_none());
+        }
+        for (i, val) in [(0, 2), (1, 1), (6, 1), (7, 0), (7, 0x887a_0005u32)] {
+            let mut bad = header.clone();
+            bad[i * 4..][..4].copy_from_slice(&val.to_le_bytes());
+            assert!(Reply::lost_chain(&bad).is_none());
+        }
+        let mut missing = header;
+        missing[8..16].fill(0);
+        assert!(Reply::lost_chain(&missing).is_none());
+    }
+
     #[test]
     fn reject_truncation_reassignment_and_offline() {
         let mut msg = [0u8; 34];

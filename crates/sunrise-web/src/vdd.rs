@@ -240,17 +240,25 @@ impl DevicePacer {
 
     fn observe(&mut self, picture: &VddFrame, fps: u32, waiting: bool) {
         let work = picture.capture + picture.encode;
-        let anchor = picture.sampled.filter(|_| fps == 120);
-        // A delayed encode can outlive the 3 ms prediction budget.
+        // The blocking read can span two driver waits at 60 fps. Predict
+        // against the acquisition time, never against an empty response.
+        let interval = match (fps, waiting) {
+            (120, _) => Some(Duration::from_nanos(8_333_333)),
+            (60, true) => Some(Duration::from_nanos(16_666_667)),
+            _ => None,
+        };
+        let anchor = picture.sampled.zip(interval);
+        // A delayed encode can outlive the prediction budget.
         // With a posted read only the WTS helper depends on the estimate.
         // Carry one normal duration across an isolated slow encode, always
         // anchored to the new acquisition. Never reuse a session result.
-        let fast = (anchor.is_some() && work <= Duration::from_millis(3)).then_some(work);
+        let budget = Duration::from_millis(if fps == 60 { 4 } else { 3 });
+        let fast = (anchor.is_some() && work <= budget).then_some(work);
         let estimate = fast.or(self.last_fast_work);
         self.last_fast_work = if waiting { fast } else { None };
         self.predicted = anchor
             .zip(if waiting { estimate } else { fast })
-            .and_then(|(t, duration)| t.checked_add(duration + Duration::from_nanos(8_333_333)));
+            .and_then(|((t, interval), duration)| t.checked_add(duration + interval));
         self.retries = 12;
     }
 
@@ -738,7 +746,7 @@ mod tests {
         p.observe(&pic, 120, true);
         assert!(p.predicted.is_none());
         for (fps, sampled, waiting) in [
-            (60, Some(next), true),
+            (60, Some(next), false),
             (120, None, true),
             (120, Some(next), false),
         ] {
@@ -751,6 +759,31 @@ mod tests {
             assert!(p.predicted.is_none());
             assert!(p.last_fast_work.is_none());
         }
+    }
+
+    #[test]
+    fn posted_sixty_uses_the_whole_frame_period() {
+        let now = Instant::now();
+        let mut p = DevicePacer::default();
+        let mut pic = VddFrame {
+            data: vec![],
+            sampled: Some(now),
+            sampled_qpc: 1,
+            capture: Duration::ZERO,
+            encode: Duration::from_micros(3400),
+        };
+        p.observe(&pic, 60, true);
+        assert_eq!(p.predicted, Some(now + Duration::from_nanos(20_066_667)));
+        assert_eq!(
+            p.check_in(now + Duration::from_millis(12)),
+            Some(Duration::from_nanos(6_466_667))
+        );
+        pic.sampled = None;
+        p.observe(&pic, 60, true);
+        assert!(p.predicted.is_none());
+        pic.sampled = Some(now);
+        p.observe(&pic, 60, false);
+        assert!(p.predicted.is_none());
     }
 
     #[test]

@@ -77,8 +77,8 @@ cargo install wasm-bindgen-cli --version 0.2.121 --locked
 
 | 范围 | 状态 |
 | --- | --- |
-| 真机实测 | Windows 11 x64、RTX 4060 Ti、Sunrise VDD 0.3.0.1、0.3.0.3 和 0.3.0.4 已验证桌面串流。0.3.0.3 的 AV1 直出已在 Edge 验证，HEVC 直出已用独立 WebRTC 接收端解码验证 |
-| 当前源码 | 主机与 VDD 0.3.0.4 以 Windows 10 2004 x64（19041）为最低目标，已通过构建和离线检查，尚待 Win10 真机验证 |
+| 真机实测 | Windows 11 x64、RTX 4060 Ti、Sunrise VDD 0.3.0.1、0.3.0.3、0.3.0.4 和 0.3.0.5 已验证桌面串流。0.3.0.3 的 AV1 直出已在 Edge 验证，HEVC 直出已用独立 WebRTC 接收端解码验证 |
+| 当前源码 | 主机与 VDD 0.3.0.5 以 Windows 10 2004 x64（19041）为最低目标，已通过构建和离线检查，尚待 Win10 真机验证 |
 | 公开预览包 | v0.1.0-preview.1 附带旧版 VDD 0.3.0.1，安装工具要求 Windows 11 22H2 起 |
 | 客户端 | 支持 H.264 WebRTC 的 Chrome 或 Edge，实际帧率取决于主机、网络、客户端解码与屏幕刷新率 |
 

@@ -502,6 +502,9 @@ fn mapped_device(
                     Anonymous: INPUT_0 {
                         ki: KEYBDINPUT {
                             wVk: VIRTUAL_KEY(vk),
+                            // Games such as FIFA 23 also read the scan code.
+                            // Preserve VK semantics and the separate extended flag.
+                            wScan: unsafe { MapVirtualKeyW(vk.into(), MAPVK_VK_TO_VSC) } as u16,
                             dwFlags: flags,
                             ..Default::default()
                         },

@@ -55,6 +55,50 @@ struct Reply {
     BYTE json[4096];
 };
 static_assert(sizeof(Reply)==4128);
+// On a modeset, dropping the last DXGI device can unload the GPU runtime
+// just before the next Assign creates its device. Keep a COM reference for
+// that handoff only. The next worker ALWAYS creates a new device, bridge,
+// textures and encoder. No old device is handed to IddCx or used for I/O.
+// WDF zeroes the context. stop() joins the old thread before another run()
+// or cleanup, and clear() joins the only callback that touches the pointer.
+struct DeviceHandoff {
+    PTP_TIMER timer;
+    LUID adapter;
+    IUnknown* reference;
+
+    void release() {
+        if (reference) {
+            reference->Release();
+            reference=nullptr;
+        }
+    }
+    static void CALLBACK expire(PTP_CALLBACK_INSTANCE,void* ctx,PTP_TIMER) {
+        static_cast<DeviceHandoff*>(ctx)->release();
+    }
+    void clear() {
+        if (!timer) return;
+        SetThreadpoolTimer(timer,nullptr,0,0);
+        WaitForThreadpoolTimerCallbacks(timer,TRUE);
+        CloseThreadpoolTimer(timer);
+        timer=nullptr;
+        release();
+    }
+    void beforeOpen(LUID next) {
+        if (next.LowPart!=adapter.LowPart || next.HighPart!=adapter.HighPart)
+            clear();
+    }
+    void retain(LUID current,IUnknown* device) {
+        timer=CreateThreadpoolTimer(expire,this,nullptr);
+        if (!timer) return; // Cold start remains fully supported.
+        adapter=current;
+        device->AddRef();
+        reference=device;
+        LARGE_INTEGER delay{};
+        delay.QuadPart=-750LL*10000; // relative, in 100 ns units
+        FILETIME due{delay.LowPart,static_cast<DWORD>(delay.HighPart)};
+        SetThreadpoolTimer(timer,&due,0,0);
+    }
+};
 struct Device {
     SRWLOCK lock;  // WDF zero-initializes contexts.
     CONDITION_VARIABLE published;
@@ -68,6 +112,7 @@ struct Device {
     const void* bridge;
     WDFFILEOBJECT owner;
     ULONGLONG lastRead;
+    DeviceHandoff handoff;
 };
 struct Parent { Device* device; };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(Device, context);
@@ -187,7 +232,9 @@ DWORD WINAPI run(void* opaque) {
     Device* d=static_cast<Device*>(opaque);
     const auto chain=d->chain;
     IDARG_IN_SWAPCHAINSETDEVICE binding{};
+    d->handoff.beforeOpen(chain.RenderAdapterLuid);
     void* worker=sunrise_worker_open(chain.RenderAdapterLuid.LowPart,chain.RenderAdapterLuid.HighPart,&binding.pDevice);
+    d->handoff.clear();
     HRESULT hr=worker?IddCxSwapChainSetDevice(chain.hSwapChain,&binding):DXGI_ERROR_UNSUPPORTED;
     if (SUCCEEDED(hr)) {
         AcquireSRWLockExclusive(&d->lock);
@@ -199,6 +246,8 @@ DWORD WINAPI run(void* opaque) {
         ++d->reply.generation;
         ReleaseSRWLockExclusive(&d->lock);
         hr=pump(d,worker);
+        if (hr==S_OK || hr==DXGI_ERROR_ACCESS_LOST)
+            d->handoff.retain(chain.RenderAdapterLuid,binding.pDevice);
     }
     offline(d,hr);
     if (worker) sunrise_worker_close(worker);
@@ -231,7 +280,11 @@ NTSTATUS unassign(IDDCX_MONITOR monitor) {
     stop(parent(monitor)->device);
     return STATUS_SUCCESS;
 }
-void cleanup(WDFOBJECT obj) { stop(context(obj)); }
+void cleanup(WDFOBJECT obj) {
+    auto d=context(obj);
+    stop(d);
+    d->handoff.clear();
+}
 
 void liveIo(Device* d,WDFREQUEST request,size_t outSize,size_t inSize,bool timed) {
     Timing timing{};

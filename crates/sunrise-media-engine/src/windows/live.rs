@@ -345,7 +345,7 @@ impl VddSource {
             Input::Control(_) => None,
         }
     }
-    /// Timed 120 Hz IOCTL in microseconds, split into dispatch, first
+    /// Timed VDD IOCTL in microseconds, split into dispatch, first
     /// lock, wait including reacquisition, remaining driver work and return.
     pub fn read_timing(&self) -> Option<[u32; 5]> {
         match &self.input {
