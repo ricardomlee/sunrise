@@ -1,6 +1,7 @@
 [workspace]
 default-members = ["crates/sunrise-types", "crates/sunrise-media-engine", "crates/sunrise-viewer", "crates/sunrise-web"]
 members = [
+    "crates/sunrise-bench",
     "crates/sunrise-types",
     "crates/sunrise-config",
     "crates/sunrise-daemon",

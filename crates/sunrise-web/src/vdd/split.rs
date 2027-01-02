@@ -266,15 +266,17 @@ pub struct Reader {
     clock: CaptureClock,
     preflight: super::DevicePacer,
     last_sample: u64,
+    #[cfg(feature = "bench")]
     timing: Option<std::io::BufWriter<File>>,
 }
 
 // Same lease order as the sender trace. Only the unprivileged host
 // writes diagnostics, in relative microseconds. No system QPC values.
+#[cfg(feature = "bench")]
 fn trace_handoff() -> Option<std::io::BufWriter<File>> {
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT_ID: AtomicU32 = AtomicU32::new(0);
-    let dir = std::path::PathBuf::from(std::env::var_os("SUNRISE_BENCH_TRACE")?);
+    let dir = crate::benchmark::config().trace.as_ref()?;
     let i = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let mut out =
         std::io::BufWriter::new(File::create_new(dir.join(format!("handoff-{i}.csv"))).ok()?);
@@ -311,6 +313,7 @@ impl Reader {
             preflight: super::DevicePacer::default(),
             last_sample: 0,
             picture: &link.picture,
+            #[cfg(feature = "bench")]
             timing: trace_handoff(),
         };
         if desktop {
@@ -332,6 +335,7 @@ impl Reader {
         Ok(reader)
     }
     pub fn read_frame(&mut self, bps: u32, idr: bool) -> Result<Option<VddFrame>> {
+        #[cfg(feature = "bench")]
         let checking = self.clock.now();
         // The host still validates each request before writing to the
         // pipe. Overlap its own WTS preflight with the previous picture.
@@ -341,9 +345,12 @@ impl Reader {
         let check = self
             .preflight
             .verify(self.last_sample, timed, &self.clock)?;
+        #[cfg(feature = "bench")]
         let preflight_us = check.rpc_us;
+        #[cfg(feature = "bench")]
         let used_preflight = u32::from(check.used);
         let session = check.session;
+        #[cfg(feature = "bench")]
         let request_us = micros(checking, self.clock.now());
         // Arm at most one check for the *next* request. Never hold up
         // this one to hit an estimate or speculate across a lease.
@@ -381,6 +388,7 @@ impl Reader {
             "incomplete picture"
         );
         let sampled_qpc = u64::from_le_bytes(header[4..12].try_into().unwrap());
+        #[cfg(feature = "bench")]
         if let Some(out) = self.timing.as_mut() {
             let consumed = self.clock.now();
             let picked = u64::from_le_bytes(header[20..28].try_into().unwrap());
@@ -508,6 +516,8 @@ impl Game {
 }
 
 pub fn worker(pid: u32, game_pid: Option<u32>, desktop: bool) -> Result<()> {
+    #[cfg(not(feature = "bench"))]
+    ensure!(desktop && game_pid.is_none(), "desktop worker required");
     ensure!(
         !desktop || game_pid.is_none(),
         "desktop worker takes only a host PID"
@@ -655,6 +665,7 @@ pub fn worker(pid: u32, game_pid: Option<u32>, desktop: bool) -> Result<()> {
                     file.write_all(&field.to_le_bytes())?;
                 }
             }
+            #[cfg(feature = "bench")]
             OPEN if !desktop && source.is_none() => {
                 crate::session::ready()?;
                 let (value_fps, bps) = open_profile(value, false)?;

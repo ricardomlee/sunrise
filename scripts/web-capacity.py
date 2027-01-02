@@ -118,7 +118,7 @@ def run(page, link, relay, cap, preference, switch):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("test_host", type=Path)
+    parser.add_argument("--host", type=Path, default=Path("target/release/sunrise-bench.exe"))
     parser.add_argument("clip", type=Path, help="60 synthetic 1920x1080 BGRA frames")
     parser.add_argument("--chrome", required=True)
     parser.add_argument("--cap", type=int, choices=(5, 8, 12, 16, 20, 24, 30, 35, 40))
@@ -131,8 +131,7 @@ def main():
         parser.error("Expected 60 raw 1080p BGRA frames")
     env = {k: v for k, v in os.environ.items() if not k.startswith("SUNRISE_")}
     env["SUNRISE_TEST_BGRA"] = str(args.clip.resolve())
-    command = [args.test_host.resolve(), "--ignored", "--exact",
-               "tests::adaptive_video_loopback", "--nocapture"]
+    command = [args.host.resolve(strict=True), "--bench-network"]
     host = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, text=True, encoding="utf8")
     try:
         link = next((s.strip() for s in host.stdout if s.startswith(ORIGIN + "/#")), None)
@@ -144,7 +143,7 @@ def main():
             try:
                 page = browser.new_page(viewport={"width": 1920, "height": 1080})
                 page.set_default_timeout(10000)
-                with subprocess.Popen(["target/rtc-capacity.exe"], stdin=subprocess.PIPE,
+                with subprocess.Popen([args.host.with_name("rtc-capacity.exe").resolve(strict=True)], stdin=subprocess.PIPE,
                                       stdout=subprocess.PIPE, text=True) as relay:
                     run(page, link, relay, args.cap, args.preference, args.switch)
             finally:

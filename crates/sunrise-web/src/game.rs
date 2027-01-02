@@ -14,7 +14,9 @@ pub struct WebQuality {
     pub fps: u32,
     pub bitrate: u32,
 }
-use sunrise_media_engine::{BgraEncoder, CaptureClock, GpuReplay, ReplayWindow};
+use sunrise_media_engine::{BgraEncoder, CaptureClock};
+#[cfg(feature = "bench")]
+use sunrise_media_engine::{GpuReplay, ReplayWindow};
 use windows_capture::{
     capture::{CaptureControl, Context as CaptureContext, GraphicsCaptureApiHandler},
     frame::Frame,
@@ -112,6 +114,7 @@ impl Drop for Capture {
 enum Input {
     Wgc(Capture),
     Dxgi(Box<GameDesktop>),
+    #[cfg(feature = "bench")]
     Replay(GpuReplay),
 }
 
@@ -120,6 +123,7 @@ struct Game {
     clock: CaptureClock,
     input: Input,
     // Stop the WGC session before destroying its test window.
+    #[cfg(feature = "bench")]
     presenter: Option<ReplayWindow>,
     monitor: Option<usize>,
     fps: u32,
@@ -160,6 +164,7 @@ impl IdleFrames {
 
 // A single local summary for the private fixture. No window title,
 // absolute clock value or pixels are written to stdout.
+#[cfg(feature = "bench")]
 impl Drop for Game {
     fn drop(&mut self) {
         let (Some(presenter), Input::Wgc(Capture(Some(control)))) = (&self.presenter, &self.input)
@@ -241,6 +246,7 @@ pub fn desktop(q: WebQuality) -> Result<Box<dyn VideoSource>> {
         encoder,
         clock: CaptureClock::new()?,
         input: Input::Dxgi(Box::new(dxgi)),
+        #[cfg(feature = "bench")]
         presenter: None,
         monitor: Some(target.index()?),
         fps: q.fps,
@@ -253,20 +259,26 @@ pub fn desktop(q: WebQuality) -> Result<Box<dyn VideoSource>> {
 
 // Only the immutable item and its window descriptor cross threads. The
 // picker-specific guard in GraphicsCaptureItemType stays on the receiving side.
+#[cfg(feature = "bench")]
 struct TestItem(
     windows::Graphics::Capture::GraphicsCaptureItem,
     windows_capture::window::Window,
 );
+#[cfg(feature = "bench")]
 impl From<TestItem> for GraphicsCaptureItemType {
     fn from(TestItem(item, window): TestItem) -> Self {
         Self::Window((item, window))
     }
 }
 
+#[cfg(feature = "bench")]
 pub fn benchmark(q: WebQuality, window: bool) -> Result<Box<dyn VideoSource>> {
-    let file = std::path::PathBuf::from(std::env::var("SUNRISE_TEST_BGRA")?);
+    let file = crate::benchmark::config()
+        .clip
+        .as_ref()
+        .context("missing clip")?;
     if window {
-        let (owner, item) = ReplayWindow::open(&file, q.fps)?;
+        let (owner, item) = ReplayWindow::open(file, q.fps)?;
         let window = windows_capture::window::Window::from_raw_hwnd(owner.handle() as *mut _);
         let target = TestItem(item, window);
         return wgc(
@@ -278,7 +290,7 @@ pub fn benchmark(q: WebQuality, window: bool) -> Result<Box<dyn VideoSource>> {
             None,
         );
     }
-    let clip = GpuReplay::open(&file)?;
+    let clip = GpuReplay::open(file)?;
     let encoder = BgraEncoder::web_sdr(clip.texture(), q.fps, q.bitrate)?;
     Ok(Box::new(Game {
         encoder,
@@ -304,7 +316,15 @@ pub fn open(profile: WebQuality, pinned: Option<Monitor>) -> Result<Box<dyn Vide
     } else {
         CursorCaptureSettings::WithoutCursor
     };
-    wgc(profile, target, Some(target.index()?), None, cursor, None)
+    wgc(
+        profile,
+        target,
+        Some(target.index()?),
+        #[cfg(feature = "bench")]
+        None,
+        cursor,
+        None,
+    )
 }
 
 /// Dedicated desktop capture. Never consult a monitor override
@@ -319,6 +339,7 @@ pub(super) fn desktop_wgc(
         WebQuality { fps, bitrate },
         target,
         Some(target.index()?),
+        #[cfg(feature = "bench")]
         None,
         CursorCaptureSettings::WithCursor,
         Some(size),
@@ -329,7 +350,7 @@ fn wgc<T: TryInto<GraphicsCaptureItemType> + Send + 'static>(
     profile: WebQuality,
     target: T,
     number: Option<usize>,
-    presenter: Option<ReplayWindow>,
+    #[cfg(feature = "bench")] presenter: Option<ReplayWindow>,
     cursor: CursorCaptureSettings,
     size: Option<(u32, u32)>,
 ) -> Result<Box<dyn VideoSource>> {
@@ -369,6 +390,7 @@ fn wgc<T: TryInto<GraphicsCaptureItemType> + Send + 'static>(
         encoder,
         clock: CaptureClock::new()?,
         input: Input::Wgc(capture),
+        #[cfg(feature = "bench")]
         presenter,
         monitor: number,
         fps: profile.fps,
@@ -398,9 +420,11 @@ impl VideoSource for Game {
         match self.input {
             Input::Dxgi(_) if self.fps == 60 => "DXGI / BGRA / NVENC P3",
             Input::Wgc(_) if self.fps == 60 => "WGC / BGRA / NVENC P3",
+            #[cfg(feature = "bench")]
             Input::Replay(_) if self.fps == 60 => "offscreen GPU / BGRA / NVENC P3",
             Input::Dxgi(_) => "DXGI / BGRA / NVENC P2",
             Input::Wgc(_) => "WGC / BGRA / NVENC P2",
+            #[cfg(feature = "bench")]
             Input::Replay(_) => "offscreen GPU / BGRA / NVENC P2",
         }
     }
@@ -447,6 +471,7 @@ impl VideoSource for Game {
                     updated.and_then(|ticks| self.clock.captured(self.clock.timestamp(ticks)));
                 ("dxgi", sampled, Instant::now(), self.encoder.encode()?)
             }
+            #[cfg(feature = "bench")]
             Input::Replay(clip) => {
                 let at = Instant::now();
                 clip.draw(self.index);

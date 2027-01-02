@@ -22,11 +22,13 @@ static CAPTURE: Semaphore = Semaphore::const_new(1);
 #[derive(Debug, Clone, Copy)]
 pub enum Source {
     File,
+    #[cfg(feature = "bench")]
     BenchReplay,
     #[cfg(all(windows, feature = "native-nvenc"))]
     Desktop,
     #[cfg(all(windows, feature = "native-nvenc"))]
     Vdd(crate::vdd::Kind),
+    #[cfg(feature = "bench")]
     #[cfg(all(windows, feature = "native-nvenc"))]
     Benchmark {
         window: bool,
@@ -209,13 +211,18 @@ fn desktop_label() -> &'static str {
 
 impl Source {
     pub fn is_file(self) -> bool {
-        matches!(self, Self::File | Self::BenchReplay)
+        #[cfg(feature = "bench")]
+        if matches!(self, Self::BenchReplay) {
+            return true;
+        }
+        matches!(self, Self::File)
     }
 
-    fn replay_interval(self, quality: Quality) -> Result<Duration> {
+    fn replay_interval(self, _quality: Quality) -> Result<Duration> {
         let fps = match self {
             Self::File => 30,
-            Self::BenchReplay if quality.game() => quality.settings().context("game rate")?.0,
+            #[cfg(feature = "bench")]
+            Self::BenchReplay if _quality.game() => _quality.settings().context("game rate")?.0,
             _ => anyhow::bail!("expected a replay rate"),
         };
         Ok(Duration::from_secs_f64(1.0 / f64::from(fps)))
@@ -224,6 +231,7 @@ impl Source {
     pub fn disconnected(self) -> bool {
         #[cfg(all(windows, feature = "capture-windows"))]
         if !self.is_file() {
+            #[cfg(feature = "bench")]
             #[cfg(feature = "native-nvenc")]
             if matches!(
                 self,
@@ -238,30 +246,22 @@ impl Source {
 
     pub fn verify_display(self) -> Result<()> {
         #[cfg(all(windows, feature = "capture-windows"))]
-        match self {
-            #[cfg(feature = "native-nvenc")]
-            Self::Vdd(
-                crate::vdd::Kind::Native
-                | crate::vdd::Kind::Desktop
-                | crate::vdd::Kind::Pattern
-                | crate::vdd::Kind::Split
-                | crate::vdd::Kind::Game,
-            ) => crate::session::ready()?,
-            _ => {}
+        #[cfg(feature = "native-nvenc")]
+        if let Self::Vdd(kind) = self
+            && !kind.offscreen()
+        {
+            crate::session::ready()?;
         }
         Ok(())
     }
 
     pub fn configured(mode: super::Mode) -> Result<Self> {
-        if matches!(
-            mode,
-            super::Mode::NativeVdd
-                | super::Mode::PublicDesktop
-                | super::Mode::BenchVdd
-                | super::Mode::BenchIddCx
-                | super::Mode::BenchIddCxSplit
-                | super::Mode::BenchIddCxGame
-        ) {
+        #[cfg(feature = "bench")]
+        use crate::benchmark::Workload;
+        if matches!(mode, super::Mode::NativeVdd | super::Mode::PublicDesktop)
+            || mode.display_fixture()
+            || mode.benchmark() && mode.paired_probe()
+        {
             #[cfg(all(windows, feature = "native-nvenc"))]
             {
                 ensure!(
@@ -271,17 +271,21 @@ impl Source {
                 );
                 use crate::vdd::Kind;
                 let kind = match mode {
-                    super::Mode::BenchVdd => Kind::Offscreen,
-                    super::Mode::BenchIddCx => Kind::Pattern,
-                    super::Mode::BenchIddCxSplit => Kind::Split,
+                    #[cfg(feature = "bench")]
+                    super::Mode::Bench(Workload::Vdd) => Kind::Offscreen,
+                    #[cfg(feature = "bench")]
+                    super::Mode::Bench(Workload::IddCx) => Kind::Pattern,
+                    #[cfg(feature = "bench")]
+                    super::Mode::Bench(Workload::Split) => Kind::Split,
                     super::Mode::PublicDesktop => Kind::Desktop,
-                    super::Mode::BenchIddCxGame => Kind::Game,
+                    #[cfg(feature = "bench")]
+                    super::Mode::Bench(Workload::Game) => Kind::Game,
                     _ => Kind::Native,
                 };
-                if kind != Kind::Offscreen {
+                if !kind.offscreen() {
                     crate::session::ready()?;
-                    if matches!(kind, Kind::Split | Kind::Game | Kind::Desktop) {
-                        crate::vdd::split::prepare(kind == Kind::Game, kind == Kind::Desktop)?;
+                    if kind.worker() {
+                        crate::vdd::split::prepare(kind.game(), kind == Kind::Desktop)?;
                     } else {
                         sunrise_media_engine::VddSource::check_device()?;
                     }
@@ -291,7 +295,8 @@ impl Source {
             #[cfg(not(all(windows, feature = "native-nvenc")))]
             anyhow::bail!("VDD needs Windows native-nvenc");
         }
-        if mode == super::Mode::BenchReplay {
+        #[cfg(feature = "bench")]
+        if mode == super::Mode::Bench(Workload::Replay) {
             ensure!(
                 env::var_os("SUNRISE_VIDEO_SOURCE").is_none(),
                 "do not combine a replay test with a capture source"
@@ -300,6 +305,7 @@ impl Source {
             check_file(Path::new(&path))?;
             return Ok(Self::BenchReplay);
         }
+        #[cfg(feature = "bench")]
         if mode.benchmark() {
             #[cfg(all(windows, feature = "native-nvenc"))]
             {
@@ -307,13 +313,16 @@ impl Source {
                     env::var_os("SUNRISE_VIDEO_SOURCE").is_none(),
                     "do not combine a Web test with a capture source"
                 );
-                let path = env::var("SUNRISE_TEST_BGRA").context("missing 60-frame test clip")?;
+                let path = crate::benchmark::config()
+                    .clip
+                    .as_deref()
+                    .context("missing 60-frame test clip")?;
                 ensure!(
-                    Path::new(&path).is_absolute() && Path::new(&path).is_file(),
+                    path.is_absolute() && path.is_file(),
                     "expected an absolute clip path"
                 );
                 return Ok(Self::Benchmark {
-                    window: mode == super::Mode::BenchWindow,
+                    window: mode == super::Mode::Bench(Workload::Window),
                 });
             }
             #[cfg(not(all(windows, feature = "native-nvenc")))]
@@ -337,19 +346,26 @@ impl Source {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::File | Self::BenchReplay => "replay",
+            Self::File => "replay",
+            #[cfg(feature = "bench")]
+            Self::BenchReplay => "replay",
             #[cfg(all(windows, feature = "native-nvenc"))]
             Self::Desktop => desktop_label(),
+            #[cfg(feature = "bench")]
             #[cfg(all(windows, feature = "native-nvenc"))]
             Self::Benchmark { window: true } => "bench-window",
+            #[cfg(feature = "bench")]
             #[cfg(all(windows, feature = "native-nvenc"))]
             Self::Benchmark { window: false } => "bench-gpu",
+            #[cfg(feature = "bench")]
             #[cfg(all(windows, feature = "native-nvenc"))]
             Self::Vdd(crate::vdd::Kind::Offscreen) => "bench-vdd",
             #[cfg(all(windows, feature = "native-nvenc"))]
             Self::Vdd(crate::vdd::Kind::Native | crate::vdd::Kind::Desktop) => "native-vdd",
+            #[cfg(feature = "bench")]
             #[cfg(all(windows, feature = "native-nvenc"))]
             Self::Vdd(crate::vdd::Kind::Pattern | crate::vdd::Kind::Split) => "bench-iddcx",
+            #[cfg(feature = "bench")]
             #[cfg(all(windows, feature = "native-nvenc"))]
             Self::Vdd(crate::vdd::Kind::Game) => "bench-iddcx-game",
         }
@@ -362,11 +378,14 @@ impl Source {
             crate::game::WebQuality { fps, bitrate }
         };
         match self {
-            Self::File | Self::BenchReplay => Ok(Box::new(media::Replay::open()?)),
+            Self::File => Ok(Box::new(media::Replay::open()?)),
+            #[cfg(feature = "bench")]
+            Self::BenchReplay => Ok(Box::new(media::Replay::open()?)),
             #[cfg(all(windows, feature = "native-nvenc"))]
             Self::Desktop if session::rdp() => crate::game::open(q, None),
             #[cfg(all(windows, feature = "native-nvenc"))]
             Self::Desktop => crate::game::desktop(q),
+            #[cfg(feature = "bench")]
             #[cfg(all(windows, feature = "native-nvenc"))]
             Self::Benchmark { window } => crate::game::benchmark(q, window),
             #[cfg(all(windows, feature = "native-nvenc"))]
@@ -703,8 +722,9 @@ mod tests {
     #[test]
     fn replay_is_independent_of_the_desktop() {
         assert!(!Source::File.disconnected());
+        #[cfg(feature = "bench")]
         assert!(!Source::BenchReplay.disconnected());
-        for (q, rate) in [
+        for (q, _rate) in [
             (Quality::Local { fps: 60 }, 60.),
             (Quality::Local { fps: 120 }, 120.),
         ] {
@@ -712,11 +732,13 @@ mod tests {
                 Source::File.replay_interval(q).unwrap(),
                 Duration::from_secs_f64(1. / 30.)
             );
+            #[cfg(feature = "bench")]
             assert_eq!(
                 Source::BenchReplay.replay_interval(q).unwrap(),
-                Duration::from_secs_f64(1. / rate)
+                Duration::from_secs_f64(1. / _rate)
             );
         }
+        #[cfg(feature = "bench")]
         assert!(Source::BenchReplay.replay_interval(Quality::Host).is_err());
     }
     #[test]

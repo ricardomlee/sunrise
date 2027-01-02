@@ -75,10 +75,37 @@ impl Drop for DisplayRequest {
 pub enum Kind {
     Native,
     Desktop,
+    #[cfg(feature = "bench")]
     Pattern,
+    #[cfg(feature = "bench")]
     Split,
+    #[cfg(feature = "bench")]
     Game,
+    #[cfg(feature = "bench")]
     Offscreen,
+}
+
+impl Kind {
+    pub fn offscreen(self) -> bool {
+        #[cfg(feature = "bench")]
+        return self == Self::Offscreen;
+        #[cfg(not(feature = "bench"))]
+        false
+    }
+    pub fn game(self) -> bool {
+        #[cfg(feature = "bench")]
+        return self == Self::Game;
+        #[cfg(not(feature = "bench"))]
+        false
+    }
+    pub fn worker(self) -> bool {
+        #[cfg(feature = "bench")]
+        return matches!(self, Self::Game | Self::Split | Self::Desktop);
+        #[cfg(not(feature = "bench"))]
+        {
+            self == Self::Desktop
+        }
+    }
 }
 
 enum Source {
@@ -410,14 +437,16 @@ struct CheckTiming {
 
 impl Source {
     fn start(kind: Kind, fps: u32, bps: u32) -> Result<Self> {
-        if kind != Kind::Offscreen {
+        if !kind.offscreen() {
             crate::session::ready()?;
         }
         let source = match kind {
             Kind::Native => VddSource::open(fps, bps)?,
+            #[cfg(feature = "bench")]
             Kind::Pattern => VddSource::pattern(fps, bps)?,
+            #[cfg(feature = "bench")]
             Kind::Offscreen => VddSource::offscreen(fps, bps)?,
-            Kind::Split | Kind::Game | Kind::Desktop => {
+            _ => {
                 return Ok(Self::Worker(Box::new(split::Reader::open(
                     fps,
                     bps,
@@ -453,7 +482,7 @@ pub fn produce(
     fps: u32,
     bitrate: u32,
 ) -> Result<CaptureEnd> {
-    let offscreen = kind == Kind::Offscreen;
+    let offscreen = kind.offscreen();
     let _schedule = if offscreen {
         None
     } else {
@@ -565,7 +594,7 @@ pub fn produce(
         last = Instant::now();
         // Split readers do their own per-frame checks on both sides
         // of the pipe. In-process capture performs them here.
-        if matches!(kind, Kind::Native | Kind::Pattern) {
+        if !kind.worker() && !kind.offscreen() {
             pacer.received(&pic, fps, waiting, &clock)?;
         }
         let ready = pic

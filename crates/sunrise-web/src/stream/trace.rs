@@ -5,7 +5,6 @@ use std::{
     collections::VecDeque,
     fs::File,
     io::{BufWriter, Write},
-    path::PathBuf,
     sync::atomic::{AtomicU32, Ordering},
     time::Instant,
 };
@@ -61,7 +60,7 @@ impl Trace {
         if !matches!(label, "bench-iddcx" | "bench-iddcx-game" | "bench-vdd") {
             return None;
         }
-        let dir = PathBuf::from(std::env::var_os("SUNRISE_BENCH_TRACE")?);
+        let dir = crate::benchmark::config().trace.as_ref()?;
         let index = SESSION.fetch_add(1, Ordering::Relaxed);
         let file = File::create_new(dir.join(format!("sender-{index}.csv"))).ok()?;
         let mut out = BufWriter::new(file);
@@ -85,7 +84,7 @@ impl Trace {
             markers: 0,
             packets,
             pending: VecDeque::with_capacity(32),
-            rate_step: std::env::var_os("SUNRISE_BENCH_RATE_STEP").as_deref() == Some("1".as_ref()),
+            rate_step: crate::benchmark::config().rate_step,
         })
     }
 

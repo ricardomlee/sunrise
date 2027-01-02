@@ -1,12 +1,14 @@
 //! Pin all operations to the LUID and target returned by IddCx.
 //! Only the dedicated desktop may negotiate a temporary native mode.
+use super::clock::Clock;
+#[cfg(feature = "bench")]
 use super::{
-    clock::Clock,
     direct::{HEIGHT, WIDTH},
     window::{Pattern, Presenter},
 };
+#[cfg(feature = "bench")]
+use crate::Presentation;
 use crate::{
-    Presentation,
     modes::Mode as NativeMode,
     vdd_protocol::{Reply, SIZE, Target},
 };
@@ -33,6 +35,7 @@ mod modeset;
 const INTERFACE: GUID = GUID::from_u128(0x7478a052_35f7_4d35_85f4_7d4c7b706351);
 const MODES: u32 = 0x00226010;
 const QUERY: u32 = 0x00226000;
+#[cfg(feature = "bench")]
 const ARM: u32 = 0x0022e004;
 const LIVE: u32 = 0x0022e008;
 const LIVE_WAIT: u32 = 0x0022e00c;
@@ -262,6 +265,7 @@ fn request_bytes<'a>(file: &OwnedHandle, op: u32, buf: &'a mut [u8; SIZE]) -> Re
     }
     buf.get(..n as usize).context("oversize response")
 }
+#[cfg(feature = "bench")]
 fn location(target: Target) -> Result<(i32, i32)> {
     Ok(validated_location(target, false)?.pos)
 }
@@ -417,6 +421,7 @@ pub(super) fn wake() -> Result<bool> {
     bail!("no swap chain after display-on request")
 }
 
+#[cfg(feature = "bench")]
 pub fn benchmark() -> Result<()> {
     let file = open()?;
     let mut buf = [0; SIZE];
@@ -464,7 +469,7 @@ pub fn benchmark() -> Result<()> {
             4 => {
                 let counts = presenter.counts();
                 ensure!(counts.occluded == before.occluded, "test pattern occluded");
-                let mut result: serde_json::Value = serde_json::from_str(reply.text)?;
+                let mut result: serde_json::Value = serde_json::from_str(reply._text)?;
                 ensure!(
                     result["source"] == "iddcx" && result["display_hz"] == 120,
                     "unexpected driver report"
@@ -474,7 +479,7 @@ pub fn benchmark() -> Result<()> {
                 println!("{result}");
                 return Ok(());
             }
-            5 => bail!("IddCx benchmark failed: {}", reply.text),
+            5 => bail!("IddCx benchmark failed: {}", reply._text),
             _ => bail!("monitor no longer assigned"),
         }
     }

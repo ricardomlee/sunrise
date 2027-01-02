@@ -1,9 +1,13 @@
 //! Local QPC intervals in 100 ns units. Never count repeated desktop IDs.
 use anyhow::{Result, ensure};
+#[cfg(any(test, feature = "bench"))]
 pub const HZ: u64 = 120;
 pub const SECOND: u64 = 10_000_000;
+#[cfg(any(test, feature = "bench"))]
 pub const WINDOW: u64 = 6 * SECOND;
+#[cfg(any(test, feature = "bench"))]
 pub const WARMUP: u32 = 8;
+#[cfg(any(test, feature = "bench"))]
 pub const LIMIT: usize = 1200;
 
 #[derive(Default)]
@@ -29,12 +33,15 @@ impl Sequence {
 }
 
 // Integer deadlines avoid cumulative rounding. Missed periods are skipped.
+#[cfg(any(test, feature = "bench"))]
 pub fn tick(n: u64) -> u64 {
     n * SECOND / HZ
 }
+#[cfg(any(test, feature = "bench"))]
 pub fn next_tick(n: u64, elapsed: u64) -> u64 {
     (n + 1).max(((elapsed + 1) * HZ).div_ceil(SECOND))
 }
+#[cfg(any(test, feature = "bench"))]
 pub fn over_budget(ticks: u64) -> bool {
     ticks * HZ > SECOND
 }

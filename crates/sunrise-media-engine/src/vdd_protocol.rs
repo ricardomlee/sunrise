@@ -10,7 +10,7 @@ pub struct Reply<'a> {
     pub phase: u32,
     pub target: Target,
     pub generation: u32,
-    pub text: &'a str,
+    pub _text: &'a str,
 }
 
 impl<'a> Reply<'a> {
@@ -46,9 +46,10 @@ impl<'a> Reply<'a> {
             phase,
             target: Target(get(2), get(3) as i32, get(4)),
             generation: get(5),
-            text: std::str::from_utf8(&bytes[32..])?,
+            _text: std::str::from_utf8(&bytes[32..])?,
         })
     }
+    #[cfg(any(test, feature = "bench"))]
     pub fn matches(&self, target: Target, generation: u32) -> Result<()> {
         ensure!(
             target == self.target && generation == self.generation,
@@ -90,7 +91,7 @@ mod tests {
             assert!(Reply::parse(&msg[..n]).is_err());
         }
         let reply = Reply::parse(&msg).unwrap();
-        assert_eq!((reply.phase, reply.text), (4, "{}"));
+        assert_eq!((reply.phase, reply._text), (4, "{}"));
         assert!(reply.matches(Target(3, 0, 17), 8).is_ok());
         assert!(reply.matches(Target(3, 0, 17), 9).is_err());
         assert!(reply.matches(Target(3, 0, 18), 8).is_err());

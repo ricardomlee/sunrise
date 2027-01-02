@@ -1,7 +1,7 @@
 # Run in a VS x64 Developer PowerShell with Windows SDK 10.0.26100.
 # Build only. No system-wide WDK, device setup, certificate or boot changes.
 [CmdletBinding()]
-param([string]$WdkPackage, [switch]$RestoreWdk, [switch]$VerifyInf, [switch]$Catalog)
+param([string]$WdkPackage, [switch]$RestoreWdk, [switch]$VerifyInf, [switch]$Catalog, [switch]$Benchmark)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
@@ -35,6 +35,11 @@ if ((Get-FileHash -Algorithm SHA256 -LiteralPath $WdkPackage).Hash -ne $hash) {
 }
 # Extract just the four include/lib trees to a fresh private directory.
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+if ($Benchmark) {
+    # Never overwrite the DLL and catalog consumed by the desktop package.
+    $out = Join-Path $root 'target\bench-vdd'
+    New-Item -ItemType Directory -Force -Path $out | Out-Null
+}
 $tmp = Join-Path $out ([guid]::NewGuid().ToString('N'))
 $folders = @("c/Include/$kit/um/iddcx/1.2/","c/Include/wdf/umdf/$umdf/",
              "c/Lib/$kit/um/x64/iddcx/1.2/","c/Lib/wdf/umdf/x64/$umdf/")
@@ -74,7 +79,8 @@ try {
     $triple = 'x86_64-pc-windows-msvc'
     $target = Join-Path $root 'target\vdd-build'
     $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$env:USERPROFILE=/build","--remap-path-prefix=$root=/sunrise") -join [char]31
-    cargo rustc --release --locked --target $triple --target-dir $target -p sunrise-media-engine --features driver-allocator --lib --crate-type staticlib
+    $features = if ($Benchmark) { 'driver-allocator,bench' } else { 'driver-allocator' }
+    cargo rustc --release --locked --target $triple --target-dir $target -p sunrise-media-engine --features $features --lib --crate-type staticlib
     if ($LASTEXITCODE) {throw 'Rust static library build failed'}
     $rust = Join-Path $target "$triple\release\sunrise_media_engine.lib"
     $src = Join-Path $root 'drivers\sunrise-vdd'
@@ -85,6 +91,7 @@ try {
                '/DUMDF_DRIVER=2','/DUMDF_VERSION_MAJOR=2',"/DUMDF_VERSION_MINOR=$umdfMinor","/DUMDF_MINIMUM_VERSION_REQUIRED=$umdfMinor",
                '/DIDDCX_VERSION_MAJOR=1','/DIDDCX_VERSION_MINOR=2','/D_WIN32_WINNT=0x0A00',
                "/I$c\Include\wdf\umdf\$umdf","/I$c\Include\$kit\um\iddcx\1.2","/I$c\Include\$kit\shared","/Fo$obj")
+    if ($Benchmark) { $flags += '/DSUNRISE_BENCH' }
     cl.exe @flags "$src\Driver.cpp"
     if ($LASTEXITCODE) { throw 'WDK callback compilation failed' }
     $libs = @("$c\Lib\wdf\umdf\x64\$umdf\WdfDriverStubUm.lib","$c\Lib\$kit\um\x64\iddcx\1.2\IddCxStub.lib",

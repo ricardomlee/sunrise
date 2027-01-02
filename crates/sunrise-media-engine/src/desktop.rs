@@ -7,6 +7,7 @@ pub fn ticks_100ns(ticks: u64, hz: u64) -> u64 {
     }
 }
 
+#[cfg(any(test, feature = "bench"))]
 #[derive(Default, Clone, Copy, Debug)]
 pub struct DesktopUpdates {
     pub acquired: u64,
@@ -17,6 +18,7 @@ pub struct DesktopUpdates {
     pub timeouts: u64,
 }
 
+#[cfg(any(test, feature = "bench"))]
 impl DesktopUpdates {
     // A successful AcquireNextFrame can contain only a cursor update.
     // Count OS-side coalescing separately from images delivered to NVENC.

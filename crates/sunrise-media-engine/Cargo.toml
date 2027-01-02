@@ -7,7 +7,13 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[[bin]]
+name="sunrise-media-engine"
+path="src/main.rs"
+required-features=["bench"]
+
 [features]
+bench = []
 # Retain allocation diagnostics when built as a standalone WDK library.
 driver-allocator = []
 desktop-capture = ["dep:windows-capture"]

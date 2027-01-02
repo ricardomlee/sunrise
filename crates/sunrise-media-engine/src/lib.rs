@@ -1,6 +1,8 @@
 //! D3D11/NVENC primitives and local-only capture and encode benchmarks.
 //! The library never creates a listener or connects to a streaming server.
+#[cfg(feature = "bench")]
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(feature = "bench")]
 use std::path::PathBuf;
 
 mod bitstream;
@@ -8,33 +10,43 @@ mod bitstream;
 mod cadence;
 #[cfg(any(windows, test))]
 mod desktop;
+#[cfg(any(test, feature = "bench"))]
 mod metrics;
 pub use sunrise_types::modes;
 #[cfg(all(windows, feature = "desktop-capture"))]
 pub mod capture;
+#[cfg(feature = "bench")]
 #[cfg(any(windows, test))]
 mod pipeline;
+#[cfg(feature = "bench")]
 #[cfg(any(windows, test))]
 mod retirement;
 #[cfg(all(windows, feature = "speakers"))]
 pub mod speakers;
+#[cfg(feature = "bench")]
 #[cfg(any(windows, test))]
 mod trials;
 #[cfg(any(windows, test))]
 mod vdd_protocol;
 #[cfg(any(windows, test))]
 mod vdd_stream;
+#[cfg(feature = "bench")]
 #[cfg(any(windows, test))]
 mod verify;
 #[cfg(windows)]
 mod windows;
+#[cfg(any(test, feature = "bench"))]
 #[doc(hidden)]
 pub use metrics::CountingAllocator;
+#[cfg(all(feature = "driver-allocator", not(any(test, feature = "bench"))))]
+#[global_allocator]
+static DRIVER: std::alloc::System = std::alloc::System;
 #[cfg(windows)]
-pub use windows::{
-    BgraEncoder, CaptureClock, GpuReplay, ReplayWindow, VddFrame, VddSource, VddTarget,
-};
+pub use windows::{BgraEncoder, CaptureClock, VddFrame, VddSource, VddTarget};
+#[cfg(all(windows, feature = "bench"))]
+pub use windows::{GpuReplay, ReplayWindow};
 
+#[cfg(feature = "bench")]
 const USAGE: &str = "\
 sunrise-media-engine [--source gpu|window|monitor|dxgi|compare] [--mode serial|pooled|async|all]
     [--width 1920] [--height 1080] [--fps 120] [--mbps 24]
@@ -59,6 +71,7 @@ pipeline defaults to p3 and direct BGRA. nv12 adds one GPU video processor pass.
 --gpu-load compute runs a bounded, competing off-screen shader.
 --sample-gpu queries local NVML counters on a single-NVIDIA-GPU host.";
 
+#[cfg(feature = "bench")]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Source {
     Gpu,
@@ -67,6 +80,7 @@ enum Source {
     Dxgi,
     Compare,
 }
+#[cfg(feature = "bench")]
 impl Source {
     fn needs_display(self) -> bool {
         matches!(self, Self::Monitor | Self::Dxgi | Self::Compare)
@@ -82,6 +96,7 @@ impl Source {
         }
     }
 }
+#[cfg(feature = "bench")]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Presentation {
     Flip,
@@ -90,11 +105,13 @@ enum Presentation {
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Mode {
     Serial,
+    #[cfg(feature = "bench")]
     Pooled,
     Async,
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Preset {
+    #[cfg(feature = "bench")]
     P1,
     P2,
     #[default]
@@ -105,12 +122,15 @@ enum Preset {
 enum Input {
     #[default]
     Bgra,
+    #[cfg(feature = "bench")]
     Nv12,
 }
 
 #[derive(Debug, Clone)]
 struct Options {
+    #[cfg(feature = "bench")]
     source: Source,
+    #[cfg(feature = "bench")]
     modes: &'static [Mode],
     width: u32,
     height: u32,
@@ -120,21 +140,32 @@ struct Options {
     input: Input,
     #[cfg(windows)]
     web_sdr: bool,
+    #[cfg(feature = "bench")]
     warmup: usize,
+    #[cfg(feature = "bench")]
     frames: usize,
+    #[cfg(feature = "bench")]
     depth: usize,
+    #[cfg(feature = "bench")]
     replay: Option<PathBuf>,
+    #[cfg(feature = "bench")]
     verify: Option<PathBuf>,
+    #[cfg(feature = "bench")]
     window_ms: Option<u32>,
+    #[cfg(feature = "bench")]
     explicit_size: bool,
+    #[cfg(feature = "bench")]
     present_fps: Option<u32>,
+    #[cfg(feature = "bench")]
     presenter: Presentation,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "bench")]
             source: Source::Gpu,
+            #[cfg(feature = "bench")]
             modes: &[Mode::Serial, Mode::Pooled, Mode::Async],
             width: 1920,
             height: 1080,
@@ -144,19 +175,29 @@ impl Default for Options {
             input: Input::default(),
             #[cfg(windows)]
             web_sdr: false,
+            #[cfg(feature = "bench")]
             warmup: 60,
+            #[cfg(feature = "bench")]
             frames: 600,
+            #[cfg(feature = "bench")]
             depth: 2,
+            #[cfg(feature = "bench")]
             replay: None,
+            #[cfg(feature = "bench")]
             verify: None,
+            #[cfg(feature = "bench")]
             window_ms: None,
+            #[cfg(feature = "bench")]
             explicit_size: false,
+            #[cfg(feature = "bench")]
             present_fps: None,
+            #[cfg(feature = "bench")]
             presenter: Presentation::Flip,
         }
     }
 }
 
+#[cfg(feature = "bench")]
 impl Options {
     fn parse(mut args: impl Iterator<Item = String>) -> Result<Self> {
         let mut opt = Self::default();
@@ -279,6 +320,7 @@ impl Options {
     }
 }
 
+#[cfg(feature = "bench")]
 struct Trial {
     profile: &'static str,
     mode: &'static str,
@@ -288,6 +330,7 @@ struct Trial {
     opt: Options,
 }
 
+#[cfg(feature = "bench")]
 impl Trial {
     fn parse(mut args: impl Iterator<Item = String>) -> Result<Self> {
         let alias = args.next();
@@ -367,6 +410,7 @@ impl Trial {
     }
 }
 
+#[cfg(feature = "bench")]
 fn quality_args(mut args: impl Iterator<Item = String>) -> Result<Options> {
     let preset = match args.next().as_deref() {
         Some("p2") => Preset::P2,
@@ -400,6 +444,7 @@ fn quality_args(mut args: impl Iterator<Item = String>) -> Result<Options> {
     })
 }
 
+#[cfg(feature = "bench")]
 pub fn run_cli() -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
     if matches!(args.peek().map(String::as_str), Some("--help" | "-h")) {
@@ -504,6 +549,7 @@ pub fn run_cli() -> Result<()> {
     bail!("GPU benchmark needs Windows x64 and an NVIDIA driver. No GPU samples recorded.\n{USAGE}")
 }
 
+#[cfg(feature = "bench")]
 #[cfg(test)]
 mod tests {
     use super::*;

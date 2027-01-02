@@ -2,21 +2,26 @@
 //! encoder owns one private GPU allocation across changes and heartbeats.
 use super::{
     clock::Clock,
-    direct::{HEIGHT, WIDTH},
     gpu::{Gpu, Surface},
-    idd::swapchain::chain,
     nvenc::BgraEncoder,
     vdd_client::{Device, VddTarget},
+};
+#[cfg(feature = "bench")]
+use super::{
+    direct::{HEIGHT, WIDTH},
+    idd::swapchain::chain,
     window::{Pattern, Presenter},
 };
 use crate::{
     cadence::{SECOND, Sequence},
     vdd_stream::*,
 };
+#[cfg(feature = "bench")]
+use ::windows::Win32::Graphics::Dxgi::IDXGISwapChain1;
 use ::windows::{
     Win32::Graphics::{
         Direct3D11::{D3D11_USAGE_DEFAULT, ID3D11Texture2D},
-        Dxgi::{IDXGIResource, IDXGISwapChain1},
+        Dxgi::IDXGIResource,
     },
     core::{IUnknown, Interface},
 };
@@ -166,6 +171,7 @@ impl Producer {
 
 // The control owns an unattached swap chain, never a desktop or a WDF device.
 // Exercise the same admission, packet layout, validation and refresh handling.
+#[cfg(feature = "bench")]
 struct Control {
     producer: Option<Producer>,
     bridge: Bridge,
@@ -173,6 +179,7 @@ struct Control {
     gpu: Gpu,
     id: u32,
 }
+#[cfg(feature = "bench")]
 impl Control {
     fn step(&mut self, clock: &Clock) -> Result<()> {
         let texture: ID3D11Texture2D = unsafe { self.chain.GetBuffer(0)? };
@@ -194,10 +201,12 @@ impl Control {
 
 enum Input {
     Device(Device),
+    #[cfg(feature = "bench")]
     Control(Box<Control>),
 }
 pub struct VddSource {
     input: Input,
+    #[cfg(feature = "bench")]
     pattern: Option<Presenter>,
     ticket: Ticket,
     buf: Vec<u8>,
@@ -230,6 +239,7 @@ impl VddSource {
     pub fn open(fps: u32, bitrate: u32) -> Result<Self> {
         Self::new(Input::Device(Device::open()?), fps, bitrate)
     }
+    #[cfg(feature = "bench")]
     /// Local hardware validation only. Pin our non-activating test window
     /// before starting the stream. Never choose a different display.
     pub fn pattern(fps: u32, bitrate: u32) -> Result<Self> {
@@ -254,6 +264,7 @@ impl VddSource {
         source.pattern = Some(presenter);
         Ok(source)
     }
+    #[cfg(feature = "bench")]
     pub fn offscreen(fps: u32, bitrate: u32) -> Result<Self> {
         let gpu = Gpu::new(true)?;
         let control = Control {
@@ -268,6 +279,7 @@ impl VddSource {
     fn new(input: Input, fps: u32, bitrate: u32) -> Result<Self> {
         let generation = match &input {
             Input::Device(d) => d.generation,
+            #[cfg(feature = "bench")]
             Input::Control(_) => 1,
         };
         let ticket = Ticket {
@@ -285,6 +297,7 @@ impl VddSource {
             };
         let mut s = Self {
             input,
+            #[cfg(feature = "bench")]
             pattern: None,
             ticket,
             buf: vec![0; size],
@@ -300,6 +313,7 @@ impl VddSource {
     pub fn target(&self) -> Option<VddTarget> {
         match &self.input {
             Input::Device(d) => Some(d.target),
+            #[cfg(feature = "bench")]
             Input::Control(_) => None,
         }
     }
@@ -307,12 +321,14 @@ impl VddSource {
     /// lock, wait including reacquisition, remaining driver work and return.
     pub fn read_timing(&self) -> Option<[u32; 5]> {
         match &self.input {
+            #[cfg(feature = "bench")]
             Input::Control(_) => None,
             Input::Device(d) => d.timing,
         }
     }
     fn exchange(&mut self, action: u32) -> Result<Option<Picture>> {
         let reply = match &mut self.input {
+            #[cfg(feature = "bench")]
             Input::Control(c) => {
                 let n = c.bridge.exchange(action, self.ticket, &mut self.buf)?;
                 self.buf.get(..n).context("oversize VDD response")?
@@ -322,6 +338,7 @@ impl VddSource {
         decode_reply(reply, self.ticket.generation, self.expected)
     }
     pub fn poll(&mut self, bitrate: u32, refresh: bool) -> Result<Option<VddFrame>> {
+        #[cfg(feature = "bench")]
         if let Some(presenter) = &self.pattern {
             ensure!(
                 presenter.active() && presenter.counts().occluded == 0,
@@ -332,13 +349,16 @@ impl VddSource {
         self.ticket.refresh = refresh;
         self.ticket.validate()?;
         // Submit the request before drawing the next synthetic picture.
-        let mut picture = self.exchange(READ)?;
+        let picture = self.exchange(READ)?;
         self.ticket.refresh = false;
-        if let Input::Control(c) = &mut self.input {
+        #[cfg(feature = "bench")]
+        let picture = if let Input::Control(c) = &mut self.input {
             ensure!(picture.is_none(), "undrained synthetic packet");
             c.step(&self.clock)?;
-            picture = self.exchange(READ)?;
-        }
+            self.exchange(READ)?
+        } else {
+            picture
+        };
         let Some(pic) = picture else { return Ok(None) };
         self.expected = self.expected.wrapping_add(1);
         let sampled = if pic.sampled == 0 {

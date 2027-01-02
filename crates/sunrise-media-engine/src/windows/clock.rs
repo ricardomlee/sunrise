@@ -1,11 +1,15 @@
+#[cfg(feature = "bench")]
+use ::windows::Win32::System::Threading::{SetEvent, WaitForSingleObject};
 use ::windows::Win32::{
     Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::{
         Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
-        Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject},
+        Threading::{CreateEventW, WaitForMultipleObjects},
     },
 };
-use anyhow::{Result, bail, ensure};
+#[cfg(feature = "bench")]
+use anyhow::bail;
+use anyhow::{Result, ensure};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 pub struct Clock(u64);
@@ -49,9 +53,11 @@ impl Event {
     pub fn handle(&self) -> HANDLE {
         HANDLE(self.0.as_raw_handle())
     }
+    #[cfg(feature = "bench")]
     pub fn signal(&self) -> ::windows::core::Result<()> {
         unsafe { SetEvent(self.handle()) }
     }
+    #[cfg(feature = "bench")]
     pub fn poll(&self) -> Result<bool> {
         match unsafe { WaitForSingleObject(self.handle(), 0) } {
             WAIT_OBJECT_0 => Ok(true),

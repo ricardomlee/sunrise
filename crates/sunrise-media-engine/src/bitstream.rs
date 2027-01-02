@@ -1,6 +1,9 @@
+#[cfg(any(test, feature = "bench"))]
 use crate::metrics::{allocations, distribution};
 use anyhow::{Result, ensure};
+#[cfg(any(test, feature = "bench"))]
 use serde_json::json;
+#[cfg(any(test, feature = "bench"))]
 use std::{hint::black_box, time::Instant};
 
 // Three- and four-byte Annex B prefixes. Do not scan the rest of an IDR
@@ -45,6 +48,7 @@ pub fn validate_picture(data: &[u8], first: bool) -> Result<()> {
 
 // Same sink for the synchronous and asynchronous encoders. No packet
 // may escape the lock. A transport retaining a packet needs its own storage.
+#[cfg(any(test, feature = "bench"))]
 pub fn consume(data: &[u8], copy: bool) -> usize {
     if copy {
         let packet = black_box(data.to_vec());
@@ -54,6 +58,7 @@ pub fn consume(data: &[u8], copy: bool) -> usize {
     }
 }
 
+#[cfg(any(test, feature = "bench"))]
 pub fn replay(data: &[u8], warmup: usize, frames: usize) -> Result<()> {
     let mut offsets: Vec<_> = headers(data)
         .filter_map(|(i, k)| (k == 9).then_some(i))

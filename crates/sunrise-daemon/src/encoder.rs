@@ -1027,9 +1027,7 @@ mod native_nvenc_impl {
             guids::{NV_ENC_CODEC_H264_GUID, NV_ENC_PRESET_P3_GUID},
         },
     };
-    use sunrise_media_engine::capture::{
-        TextureStage as NvencInputStage, needs_bgra_gpu_conversion,
-    };
+    use sunrise_media_engine::capture::TextureStage as NvencInputStage;
     use tracing::{info, warn};
     use windows::Win32::Graphics::{
         Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11DeviceContext},
@@ -1845,7 +1843,9 @@ mod native_nvenc_impl {
 
         #[test]
         fn routes_hdr_formats_through_gpu_converter() {
-            assert!(needs_bgra_gpu_conversion(DxgiDuplicationFormat::Rgba16F));
+            assert!(sunrise_media_engine::capture::needs_bgra_gpu_conversion(
+                DxgiDuplicationFormat::Rgba16F
+            ));
             assert_eq!(
                 nvenc_format_name(DxgiDuplicationFormat::Rgba16F, true).unwrap(),
                 "ARGB via GPU BGRA8 conversion"

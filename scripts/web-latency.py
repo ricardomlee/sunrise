@@ -494,7 +494,7 @@ def rate_step_summary(folder):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("host", type=Path)
+    parser.add_argument("host", type=Path, nargs="?", default=Path("target/release/sunrise-bench.exe"))
     parser.add_argument("--chrome", required=True, type=Path)
     parser.add_argument("--seconds", type=int, default=30)
     parser.add_argument("--fps", type=int, choices=(60, 120), help="isolate a single game rate")
@@ -605,9 +605,7 @@ def main():
     with tempfile.TemporaryDirectory(dir="target") as tmp:
         fixture = None
         if args.backlog:
-            fixture = (Path(tmp) / "rtc-backlog.exe").resolve()
-            subprocess.run(["rustc", "--edition=2024", "-O", Path(__file__).with_name("rtc-backlog.rs"),
-                            "-o", fixture], check=True)
+            fixture = args.host.with_name("rtc-backlog.exe").resolve(strict=True)
             fixture = [fixture] + (["--burst"] if args.backlog_burst else [])
             if args.backlog_trickle:
                 fixture.append("--trickle")

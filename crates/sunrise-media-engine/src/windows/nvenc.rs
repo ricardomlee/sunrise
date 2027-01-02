@@ -86,6 +86,7 @@ impl Session {
             // NVENC names packed ARGB by word, DXGI names BGRA by byte.
             format: match opt.input {
                 Input::Bgra => NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB,
+                #[cfg(feature = "bench")]
                 Input::Nv12 => NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12,
             },
             api,
@@ -97,6 +98,7 @@ impl Session {
 
     fn configure(&self, opt: &Options, mode: Mode, reconfigure: bool) -> Result<()> {
         let guid = match opt.preset {
+            #[cfg(feature = "bench")]
             Preset::P1 => NV_ENC_PRESET_P1_GUID,
             Preset::P2 => NV_ENC_PRESET_P2_GUID,
             Preset::P3 => NV_ENC_PRESET_P3_GUID,
@@ -342,6 +344,7 @@ impl Slot {
 
 /// A move-only borrow of a single external-input slot. Its lifetime keeps
 /// the owning session, DLL, output buffer and event alive across both threads.
+#[cfg(feature = "bench")]
 pub(super) struct Lane<'s> {
     session: &'s Session,
     slot: &'s mut Slot,
@@ -354,8 +357,10 @@ pub(super) struct Lane<'s> {
 // another slot on the same NVENC session, as supported by the Windows async
 // API. Both D3D11 devices use multithread protection. Session teardown needs
 // exclusive access to the encoder and therefore follows the thread join.
+#[cfg(feature = "bench")]
 unsafe impl Send for Lane<'_> {}
 
+#[cfg(feature = "bench")]
 impl Lane<'_> {
     pub fn submit(&mut self, texture: &ID3D11Texture2D, id: u32) -> Result<()> {
         let slot = &mut self.slot;
@@ -395,6 +400,7 @@ pub struct Encoder {
     // Drop session before freeing any textures/events even on a driver failure.
     session: Session,
     slots: Vec<Slot>,
+    #[cfg(feature = "bench")]
     mode: Mode,
     width: u32,
     height: u32,
@@ -404,6 +410,7 @@ pub struct Encoder {
 impl Encoder {
     // On a failed synthetic input, ask the session before any cleanup call
     // can replace the diagnostic. Never retrieve vendor text for display IO.
+    #[cfg(feature = "bench")]
     pub(super) fn last_error(&self) -> String {
         let Some(get) = self.session.api.nvEncGetLastErrorString else {
             return String::new();
@@ -427,6 +434,7 @@ impl Encoder {
         }
     }
 
+    #[cfg(feature = "bench")]
     pub fn new(gpu: &Gpu, opt: &Options, mode: Mode) -> Result<Self> {
         Self::create(
             gpu,
@@ -437,10 +445,12 @@ impl Encoder {
         )
     }
 
+    #[cfg(feature = "bench")]
     pub(super) fn borrowed(gpu: &Gpu, opt: &Options) -> Result<Self> {
         Self::create(gpu, opt, Mode::Serial, true, 1)
     }
 
+    #[cfg(feature = "bench")]
     pub(super) fn shared(gpu: &Gpu, opt: &Options, asynchronous: bool) -> Result<Self> {
         let mode = if asynchronous {
             Mode::Async
@@ -450,6 +460,7 @@ impl Encoder {
         Self::create(gpu, opt, mode, true, 4)
     }
 
+    #[cfg(feature = "bench")]
     pub(super) fn lanes(&mut self) -> Result<Vec<Lane<'_>>> {
         ensure!(
             self.slots.len() == 4 && self.slots.iter().all(|s| s.input.is_none()),
@@ -467,6 +478,7 @@ impl Encoder {
             .collect())
     }
 
+    #[cfg(feature = "bench")]
     fn create(gpu: &Gpu, opt: &Options, mode: Mode, external: bool, count: usize) -> Result<Self> {
         Self::allocate(&gpu.device, opt, mode, count, (!external).then_some(gpu))
     }
@@ -481,6 +493,7 @@ impl Encoder {
         let mut enc = Self {
             session: Session::new(device, opt, mode)?,
             slots: Vec::with_capacity(4),
+            #[cfg(feature = "bench")]
             mode,
             width: opt.width,
             height: opt.height,
@@ -528,12 +541,15 @@ impl Encoder {
         Ok(enc)
     }
 
+    #[cfg(feature = "bench")]
     pub fn len(&self) -> usize {
         self.slots.len()
     }
+    #[cfg(feature = "bench")]
     pub fn event(&self, i: usize) -> Option<&Event> {
         self.slots[i].event.as_ref()
     }
+    #[cfg(feature = "bench")]
     pub fn input(&self, i: usize) -> Result<&Surface> {
         let slot = &self.slots[i];
         ensure!(
@@ -545,10 +561,12 @@ impl Encoder {
             .context("no internal input for borrowed encoder")
     }
 
+    #[cfg(feature = "bench")]
     pub fn submit(&mut self, i: usize, id: u32) -> Result<()> {
         self.submit_input(i, id, None)
     }
 
+    #[cfg(feature = "bench")]
     fn submit_input(
         &mut self,
         i: usize,
@@ -573,6 +591,7 @@ impl Encoder {
 
     // Borrow only for this synchronous operation. The caller tears down
     // this encoder on error before releasing the OS frame.
+    #[cfg(feature = "bench")]
     pub(super) fn encode_borrowed(
         &mut self,
         texture: &ID3D11Texture2D,
@@ -593,6 +612,7 @@ impl Encoder {
     }
 
     // Called in submission order, after the corresponding async event if any.
+    #[cfg(feature = "bench")]
     pub fn retire(
         &mut self,
         i: usize,
@@ -610,6 +630,7 @@ impl Encoder {
         )
     }
 
+    #[cfg(feature = "bench")]
     pub fn finish(&self) -> Result<()> {
         ensure!(
             self.slots.iter().all(|s| !s.pending),
@@ -786,11 +807,13 @@ impl BgraEncoder {
         Ok(data)
     }
 
+    #[cfg(feature = "bench")]
     pub(super) fn finish(&self) -> Result<()> {
         self.encoder.finish()
     }
 }
 
+#[cfg(feature = "bench")]
 #[cfg(test)]
 mod tests {
     use super::*;

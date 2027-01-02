@@ -14,6 +14,7 @@ use str0m::{
     rtp::Extension,
 };
 use tokio::net::UdpSocket;
+#[cfg(feature = "bench")]
 mod trace;
 
 fn allowed(local: IpAddr, peer: IpAddr, pinned: Option<IpAddr>) -> bool {
@@ -82,8 +83,10 @@ pub fn accept(
         "expected a single receive-only video transceiver"
     );
     let offer = SdpOffer::from_sdp_string(sdp)?;
-    let routed_mtu =
-        paired && addr.ip().is_loopback() && std::env::var_os("SUNRISE_BENCH_ROUTED_MTU").is_some();
+    #[cfg(feature = "bench")]
+    let routed_mtu = paired && addr.ip().is_loopback() && crate::benchmark::config().routed_mtu;
+    #[cfg(not(feature = "bench"))]
+    let routed_mtu = false;
     let mut config = transport_config(addr.ip(), immediate, routed_mtu);
     if desktop {
         config = config.set_stats_interval(Some(crate::network::INTERVAL));
@@ -110,6 +113,7 @@ pub async fn run(
     let local = socket.local_addr()?;
     let mut buffer = [0; 4096];
     let start = Instant::now();
+    #[cfg(feature = "bench")]
     let mut trace = trace::Trace::begin(source.source.label(), start);
     let mut deadline = start + Duration::from_secs(15);
     let mut track = None;
@@ -134,6 +138,7 @@ pub async fn run(
     let mut next_echo = start;
     while rtc.is_alive() {
         // Drain all RTC output before the next input, including writes.
+        #[cfg(feature = "bench")]
         let polled = trace.as_ref().map(|_| Instant::now());
         let timeout = match rtc.poll_output()? {
             Output::Transmit(pkt) => {
@@ -151,6 +156,7 @@ pub async fn run(
                     if rtp && rtx_pt == Some(pkt.contents[1] & 0x7f) {
                         retransmits = retransmits.saturating_add(1);
                     }
+                    #[cfg(feature = "bench")]
                     let ready = polled.map(|_| Instant::now());
                     if rtp && let Some(b) = &mut burst {
                         let due = b.deadline(pkt.contents.len());
@@ -168,17 +174,23 @@ pub async fn run(
                     }
                     // The socket is normally writable. Avoid an async budget
                     // yield between fragments but never spin on backpressure.
+                    #[cfg(feature = "bench")]
                     let sending = ready.map(|t| if burst.is_some() { Instant::now() } else { t });
+                    #[cfg(feature = "bench")]
                     let mut blocked = false;
                     let result = match socket.try_send_to(&pkt.contents, pkt.destination) {
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            blocked = true;
+                            #[cfg(feature = "bench")]
+                            {
+                                blocked = true;
+                            }
                             socket.send_to(&pkt.contents, pkt.destination).await
                         }
                         other => other,
                     };
                     let n = result?;
                     ensure!(n == pkt.contents.len(), "partial UDP datagram");
+                    #[cfg(feature = "bench")]
                     if rtp
                         && let (Some(trace), Some(t0), Some(t1), Some(t2)) =
                             (&mut trace, polled, ready, sending)
@@ -254,6 +266,7 @@ pub async fn run(
                         source.stats.request_idr.store(true, Ordering::Relaxed);
                     }
                     Event::MediaEgressStats(s) => {
+                        #[cfg(feature = "bench")]
                         let loss = if local.ip().is_loopback()
                             && trace.as_mut().is_some_and(|t| t.rate_step(s.timestamp))
                         {
@@ -261,6 +274,8 @@ pub async fn run(
                         } else {
                             s.loss
                         };
+                        #[cfg(not(feature = "bench"))]
+                        let loss = s.loss;
                         let mut refresh = false;
                         let next = if let Some((net, control)) = &mut adaptive {
                             let next = control.update(
@@ -330,6 +345,7 @@ pub async fn run(
         // Only one bypass per write. Idle and future deadlines still yield.
         if std::mem::take(&mut wrote_frame) {
             let now = Instant::now();
+            #[cfg(feature = "bench")]
             if let Some(log) = &mut trace {
                 log.dispatch(timeout, now);
             }
@@ -339,43 +355,45 @@ pub async fn run(
             }
         }
         tokio::select! {
-            incoming=socket.recv_from(&mut buffer)=>{
-                let (n,peer)=incoming?;
-                if !allowed(local.ip(),peer.ip(),pinned){ continue; }
-                let Ok(contents)=(&buffer[..n]).try_into() else { continue };
-                let packet=Input::Receive(Instant::now(), Receive {
-                    proto:Protocol::Udp,source:peer,destination:local,contents
-                });
-                if rtc.accepts(&packet){rtc.handle_input(packet)?;}
-            }
-            frame=async {feed.as_mut().unwrap().frames.recv().await}, if feed.is_some()=>{
-                let frame=frame.context("capture worker stopped")??;
-                let now=Instant::now();
-                let (mid,pt,immediate)=track.context("no track")?;
-                // Use the exact 32-bit RTP timestamp the browser sees for this access unit.
-                let ticks=(now.duration_since(start).as_micros()*90/1000) as u64;
-                if let Some(trace)=&mut trace {
-                    trace.frame(ticks as u32, now, &frame, source.stats.bitrate.load(Ordering::Relaxed));
+                    incoming=socket.recv_from(&mut buffer)=>{
+                        let (n,peer)=incoming?;
+                        if !allowed(local.ip(),peer.ip(),pinned){ continue; }
+                        let Ok(contents)=(&buffer[..n]).try_into() else { continue };
+                        let packet=Input::Receive(Instant::now(), Receive {
+                            proto:Protocol::Udp,source:peer,destination:local,contents
+                        });
+                        if rtc.accepts(&packet){rtc.handle_input(packet)?;}
+                    }
+                    frame=async {feed.as_mut().unwrap().frames.recv().await}, if feed.is_some()=>{
+                        let frame=frame.context("capture worker stopped")??;
+                        let now=Instant::now();
+                        let (mid,pt,immediate)=track.context("no track")?;
+                        // Use the exact 32-bit RTP timestamp the browser sees for this access unit.
+                        let ticks=(now.duration_since(start).as_micros()*90/1000) as u64;
+        #[cfg(feature="bench")]
+                        if let Some(trace)=&mut trace {
+                            trace.frame(ticks as u32, now, &frame, source.stats.bitrate.load(Ordering::Relaxed));
+                        }
+                        source.stats.meter.record(frame.timing, frame.ready, u64::from(ticks as u32));
+                        let mut writer=rtc.writer(mid).context("missing writer")?;
+                        if immediate {
+                            // Request no smoothing, including after an IDR or a lost first packet.
+                            let zero = MediaTime::from_hundredths(0);
+                            writer = writer.playout_delay(zero, zero);
+                        }
+                        burst=rate.burst(now, frame.data.len(), source.game120());
+                        writer.write(pt,now,MediaTime::from_90khz(ticks),frame.data)?;
+                        wrote_frame = true;
+        #[cfg(feature="bench")]
+                        if let Some(log) = &mut trace {
+                            log.written();
+                        }
+                        deadline=now+Duration::from_secs(10);
+                    }
+                    _=tokio::time::sleep_until(timeout.min(deadline).into())=>{
+                        rtc.handle_input(Input::Timeout(Instant::now()))?;
+                    }
                 }
-                source.stats.meter.record(frame.timing, frame.ready, u64::from(ticks as u32));
-                let mut writer=rtc.writer(mid).context("missing writer")?;
-                if immediate {
-                    // Request no smoothing, including after an IDR or a lost first packet.
-                    let zero = MediaTime::from_hundredths(0);
-                    writer = writer.playout_delay(zero, zero);
-                }
-                burst=rate.burst(now, frame.data.len(), source.game120());
-                writer.write(pt,now,MediaTime::from_90khz(ticks),frame.data)?;
-                wrote_frame = true;
-                if let Some(log) = &mut trace {
-                    log.written();
-                }
-                deadline=now+Duration::from_secs(10);
-            }
-            _=tokio::time::sleep_until(timeout.min(deadline).into())=>{
-                rtc.handle_input(Input::Timeout(Instant::now()))?;
-            }
-        }
     }
     Ok(())
 }

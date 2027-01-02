@@ -1,0 +1,13 @@
+[package]
+name = "sunrise-bench"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version = "1.89"
+publish = false
+default-run = "sunrise-bench"
+
+[dependencies]
+anyhow = "1"
+sunrise-web = { path = "../sunrise-web", features = ["bench"] }

@@ -1,6 +1,7 @@
 # Windows x64. Prerequisites: Rust, wasm32-unknown-unknown, wasm-bindgen-cli 0.2.121.
 [CmdletBinding()]
-param([switch]$DesktopRelease)
+param([switch]$DesktopRelease, [switch]$Benchmark)
+if ($DesktopRelease -and $Benchmark) { throw 'Select either the desktop or benchmark build' }
 $ErrorActionPreference = "Stop"
 $previousViewer = $env:SUNRISE_VIEWER_DIR
 Push-Location (Split-Path -Parent $PSScriptRoot)
@@ -23,11 +24,14 @@ try {
     if($DesktopRelease){
         $res=& "$PSScriptRoot\build-version.ps1" -FileName sunrise-web.exe -OutputDirectory $targetDir
         & cargo rustc --locked --release -p sunrise-web --bin sunrise-web --features $features -- -C "link-arg=$res"
+    } elseif ($Benchmark) {
+        & cargo build --locked --release -p sunrise-bench --bins
     } else {
         & cargo build --locked --release -p sunrise-web --features $features
     }
     if ($LASTEXITCODE -ne 0) { throw "Host build failed" }
-    Write-Host (Join-Path $targetDir "release/sunrise-web.exe")
+    $binary = if ($Benchmark) { 'sunrise-bench' } else { 'sunrise-web' }
+    Write-Host (Join-Path $targetDir "release/$binary.exe")
 } finally {
     $env:SUNRISE_VIEWER_DIR = $previousViewer
     Pop-Location

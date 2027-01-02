@@ -1,16 +1,19 @@
 //! Private ABI between the WDK callbacks and the Rust NVENC worker. Only
 //! the explicit live interface exports compressed pictures.
+#[cfg(feature = "bench")]
 mod benchmark;
+#[cfg(feature = "bench")]
 mod shared;
+#[cfg(feature = "bench")]
 pub(super) mod swapchain;
+#[cfg(feature = "bench")]
 pub(crate) use benchmark::pipeline_control;
+#[cfg(feature = "bench")]
 pub(crate) use swapchain::worker_control;
 
-use super::{
-    clock::Clock,
-    direct::{Origin, Run},
-    gpu::Gpu,
-};
+#[cfg(feature = "bench")]
+use super::direct::{Origin, Run};
+use super::{clock::Clock, gpu::Gpu};
 use ::windows::{
     Win32::{
         Foundation::LUID,
@@ -18,7 +21,9 @@ use ::windows::{
     },
     core::Interface,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::Result;
+#[cfg(feature = "bench")]
+use anyhow::{Context, ensure};
 use std::{
     ffi::c_void,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -39,6 +44,7 @@ unsafe extern "C" fn sunrise_mode(index: u32, out: *mut u32) -> u32 {
 }
 
 struct Worker {
+    #[cfg(feature = "bench")]
     run: Option<Run>,
     bridge: std::sync::Arc<crate::vdd_stream::Bridge>,
     live: Option<super::live::Producer>,
@@ -46,8 +52,10 @@ struct Worker {
     gpu: Gpu,
     clock: Clock,
     // Only the in-process verification benchmark can set this.
+    #[cfg(feature = "bench")]
     control: Option<Control>,
 }
+#[cfg(feature = "bench")]
 struct Control {
     origin: Origin,
     verify: bool,
@@ -64,15 +72,18 @@ impl Worker {
         )?;
         let dxgi = gpu.device.cast()?;
         Ok(Box::new(Self {
+            #[cfg(feature = "bench")]
             run: None,
             bridge: std::sync::Arc::default(),
             live: None,
             dxgi,
             gpu,
             clock: Clock::new()?,
+            #[cfg(feature = "bench")]
             control: None,
         }))
     }
+    #[cfg(feature = "bench")]
     fn accept(
         &mut self,
         begin: bool,
@@ -204,6 +215,7 @@ unsafe extern "C" fn sunrise_live_frame(
 // The C++ callback retains the original COM reference until this function
 // returns, then releases it and acknowledges the frame, including on error.
 // A null resource denotes an E_PENDING poll, never an encoded frame.
+#[cfg(feature = "bench")]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sunrise_worker_frame(
     worker: *mut c_void,

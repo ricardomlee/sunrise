@@ -13,7 +13,9 @@
 
 extern "C" UINT sunrise_mode(UINT, UINT*);
 extern "C" void* sunrise_worker_open(UINT, LONG, IDXGIDevice**);
+#ifdef SUNRISE_BENCH
 extern "C" int sunrise_worker_frame(void*, UINT, IDXGIResource*, UINT, UINT, BYTE*, UINT);
+#endif
 extern "C" void sunrise_worker_close(void*);
 extern "C" const void* sunrise_worker_bridge(void*);
 extern "C" void sunrise_live_cancel(const void*);
@@ -26,7 +28,9 @@ constexpr GUID InterfaceId = {0x7478a052,0x35f7,0x4d35,{0x85,0xf4,0x7d,0x4c,0x7b
 constexpr ULONG Query = CTL_CODE(FILE_DEVICE_UNKNOWN,0x800,METHOD_BUFFERED,FILE_READ_ACCESS);
 // A separate read-only query confirms support before a temporary modeset.
 constexpr ULONG Modes = CTL_CODE(FILE_DEVICE_UNKNOWN,0x804,METHOD_BUFFERED,FILE_READ_ACCESS);
+#ifdef SUNRISE_BENCH
 constexpr ULONG Arm = CTL_CODE(FILE_DEVICE_UNKNOWN,0x801,METHOD_BUFFERED,FILE_READ_ACCESS|FILE_WRITE_ACCESS);
+#endif
 constexpr ULONG Live = CTL_CODE(FILE_DEVICE_UNKNOWN,0x802,METHOD_BUFFERED,FILE_READ_ACCESS|FILE_WRITE_ACCESS);
 // Opt-in, fixed-size prefix of five QPC samples. The original Live ABI
 // stays synchronous and non-waiting for older hosts.
@@ -96,15 +100,22 @@ void offline(Device* d,HRESULT hr) {
 HRESULT pump(Device* d,void* worker) {
     const auto& chain=d->chain;
     const HANDLE events[]={d->stop,chain.hNextSurfaceAvailable};
-    bool active=false,wasLive=false;
+    bool wasLive=false;
+#ifdef SUNRISE_BENCH
+    bool active=false;
+#endif
+#ifdef SUNRISE_BENCH
     BYTE text[4096]{};
+#endif
     while (WaitForSingleObject(d->stop,0)==WAIT_TIMEOUT) {
         AcquireSRWLockExclusive(&d->lock);
         if (d->owner && GetTickCount64()-d->lastRead>2000) cancelLive(d);
         const bool live=d->owner!=nullptr;
         const auto generation=d->reply.generation;
+#ifdef SUNRISE_BENCH
         bool begin=d->reply.phase==Armed;
         if (begin) { d->reply.phase=Running; active=true; }
+#endif
         ReleaseSRWLockExclusive(&d->lock);
         IDARG_OUT_RELEASEANDACQUIREBUFFER next{};
         HRESULT hr=IddCxSwapChainReleaseAndAcquireBuffer(chain.hSwapChain,&next);
@@ -115,7 +126,9 @@ HRESULT pump(Device* d,void* worker) {
             (void)IddCxSwapChainFinishedProcessingFrame(chain.hSwapChain);
             return E_UNEXPECTED;
         }
+#ifdef SUNRISE_BENCH
         int written=0;
+#endif
         int liveResult=0;
         if (live || wasLive) {
             liveResult=sunrise_live_frame(worker,live && !pending?frame.pSurface:nullptr,
@@ -129,10 +142,12 @@ HRESULT pump(Device* d,void* worker) {
             }
         }
         wasLive=live;
+#ifdef SUNRISE_BENCH
         if (active) {
             written=sunrise_worker_frame(worker,begin,pending?nullptr:frame.pSurface,
                 frame.PresentationFrameNumber,frame.HwProtectedSurface!=FALSE,text,sizeof(text));
         }
+#endif
         if (!pending) {
             frame.pSurface->Release();
             hr=IddCxSwapChainFinishedProcessingFrame(chain.hSwapChain);
@@ -143,6 +158,7 @@ HRESULT pump(Device* d,void* worker) {
             if (d->reply.generation==generation) cancelLive(d);
             ReleaseSRWLockExclusive(&d->lock);
         }
+#ifdef SUNRISE_BENCH
         if (written!=0) {
             if (written>4096 || written< -4096) return E_UNEXPECTED;
             active=false;
@@ -153,6 +169,7 @@ HRESULT pump(Device* d,void* worker) {
             r.phase=written>0?Complete:Failed;
             ReleaseSRWLockExclusive(&d->lock);
         }
+#endif
         if (pending) {
             DWORD status=WaitForMultipleObjects(2,events,FALSE,live?8:50);
             if (status==WAIT_FAILED) return HRESULT_FROM_WIN32(GetLastError());
@@ -238,7 +255,11 @@ void liveIo(Device* d,WDFREQUEST request,size_t outSize,size_t inSize,bool timed
     const bool start=args[0]==1;
     if (!d->arrived || !d->assigned || !d->bridge) s=STATUS_DEVICE_NOT_READY;
     else if (d->waiting && args[0]!=3) s=STATUS_DEVICE_BUSY;
-    else if (start ? (d->owner || r.phase==Running || r.phase==Armed || args[1]!=r.generation+1)
+    else if (start ? (d->owner ||
+#ifdef SUNRISE_BENCH
+                       r.phase==Running || r.phase==Armed ||
+#endif
+                       args[1]!=r.generation+1)
                     : (d->owner!=file || args[1]!=r.generation)) s=STATUS_DEVICE_BUSY;
     else {
         n=sunrise_live_io(d->bridge,args,out,MaxReply);
@@ -284,7 +305,11 @@ void liveIo(Device* d,WDFREQUEST request,size_t outSize,size_t inSize,bool timed
 // or arbitrary output paths are accepted. Return only header and used bytes.
 void ioctl(WDFDEVICE device,WDFREQUEST request,size_t outSize,size_t inSize,ULONG op) {
     if (op==Live || op==LiveWait) { liveIo(context(device),request,outSize,inSize,op==LiveWait); return; }
-    if ((op!=Query && op!=Modes && op!=Arm) || inSize!=0 || outSize!=sizeof(Reply)) {
+    if ((op!=Query && op!=Modes
+#ifdef SUNRISE_BENCH
+         && op!=Arm
+#endif
+        ) || inSize!=0 || outSize!=sizeof(Reply)) {
         WdfRequestComplete(request,STATUS_INVALID_DEVICE_REQUEST);
         return;
     }
@@ -295,10 +320,12 @@ void ioctl(WDFDEVICE device,WDFREQUEST request,size_t outSize,size_t inSize,ULON
     size_t bytes=0;
     AcquireSRWLockExclusive(&d->lock);
     Reply& r=d->reply;
+#ifdef SUNRISE_BENCH
     if (op==Arm) {
         if (!d->arrived || !d->assigned || d->owner || r.phase==Running || r.phase==Armed) s=STATUS_DEVICE_BUSY;
         else { ++r.generation; r.phase=Armed; r.length=0; }
     }
+#endif
     if (NT_SUCCESS(s)) {
         bytes=offsetof(Reply,json)+r.length;
         CopyMemory(buffer,&r,bytes);

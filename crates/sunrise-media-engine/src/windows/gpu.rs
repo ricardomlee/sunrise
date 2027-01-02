@@ -1,7 +1,9 @@
 use ::windows::Win32::Foundation::LUID;
+#[cfg(feature = "bench")]
+use ::windows::Win32::Foundation::RECT;
 use ::windows::{
     Win32::{
-        Foundation::{HMODULE, RECT},
+        Foundation::HMODULE,
         Graphics::{
             Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
             Direct3D11::*,
@@ -15,17 +17,21 @@ use anyhow::{Context, Result, bail, ensure};
 pub struct Gpu {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext1,
+    #[cfg(feature = "bench")]
     pub factory: IDXGIFactory2,
+    #[cfg(feature = "bench")]
     pub name: String,
 }
 pub struct Surface {
     pub texture: ID3D11Texture2D,
+    #[cfg(feature = "bench")]
     pub view: ID3D11RenderTargetView,
     width: u32,
     height: u32,
 }
 
 impl Gpu {
+    #[cfg(feature = "bench")]
     pub fn new(shared: bool) -> Result<Self> {
         Self::for_adapter(shared, None)
     }
@@ -43,6 +49,7 @@ impl Gpu {
                 if desc.VendorId != 0x10de || selected.is_some_and(|id| id != desc.AdapterLuid) {
                     continue;
                 }
+                #[cfg(feature = "bench")]
                 let name = String::from_utf16_lossy(&desc.Description)
                     .trim_end_matches('\0')
                     .to_owned();
@@ -69,7 +76,9 @@ impl Gpu {
                 return Ok(Self {
                     device,
                     context,
+                    #[cfg(feature = "bench")]
                     factory,
+                    #[cfg(feature = "bench")]
                     name,
                 });
             }
@@ -77,6 +86,7 @@ impl Gpu {
         bail!("no NVIDIA DXGI adapter found")
     }
 
+    #[cfg(feature = "bench")]
     pub fn view(&self, texture: &ID3D11Texture2D) -> Result<ID3D11RenderTargetView> {
         let mut view = None;
         unsafe {
@@ -115,6 +125,7 @@ impl Gpu {
         Ok(Surface {
             width,
             height,
+            #[cfg(feature = "bench")]
             view: self.view(&texture)?,
             texture,
         })
@@ -141,6 +152,7 @@ impl Gpu {
 
     // One deterministic workload for both the off-screen and window runs.
     // The CPU submits rectangles only. No pixel buffer is mapped or uploaded.
+    #[cfg(feature = "bench")]
     pub fn draw(&self, view: &ID3D11RenderTargetView, w: u32, h: u32, id: u32) {
         let (w, h) = (w as i32, h as i32);
         unsafe {
