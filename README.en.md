@@ -58,6 +58,8 @@ Check the ZIP’s SHA-256 against the release page, then run `.\Start-Sunrise.ps
 
 Development happens on `main`. Follow a frame from the [virtual display](drivers/sunrise-vdd) through [capture and NVENC](crates/sunrise-media-engine) and the [WebRTC host](crates/sunrise-web) to the [browser player](crates/sunrise-viewer). The [GameStream experiments](docs/gamestream.md) are separate. Browser streaming requires neither Moonlight nor Sunshine.
 
-[Build and test](docs/web.md#repeatable-tests) · [Latency tests](docs/web.md#local-web-latency-test) · [Packaging](docs/signpath.md) · [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
+Download `desktop-preview` from a [Windows build](https://github.com/ricardomlee/sunrise/actions/workflows/desktop-preview.yml) for the unsigned ZIP and its SHA-256 file. The workflow publishes a prerelease only after a new `vX.Y.Z-preview.N` tag passes all checks.
+
+[Build and test](docs/web.md#repeatable-tests) · [Latency tests](docs/web.md#local-web-latency-test) · [Packaging and releases](docs/signpath.md) · [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
 
 **[Code signing policy](docs/code-signing.md)** · Sunrise has applied to [SignPath Foundation](https://signpath.org/) for free open source signing through [SignPath.io](https://signpath.io/). The application is pending. The public preview is unsigned.

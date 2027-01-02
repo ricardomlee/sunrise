@@ -58,6 +58,8 @@ cargo install wasm-bindgen-cli --version 0.2.121 --locked
 
 `main` 是当前开发主线。[虚拟显示驱动](drivers/sunrise-vdd) → [采集与 NVENC](crates/sunrise-media-engine) → [WebRTC 主机](crates/sunrise-web) → [浏览器播放器](crates/sunrise-viewer)。[GameStream 兼容实验](docs/gamestream.md)单独保留，浏览器串流无需 Moonlight 或 Sunshine。
 
-[构建与测试](docs/web.md#repeatable-tests) · [延迟测试](docs/web.md#local-web-latency-test) · [从源码打包](docs/signpath.md) · [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)
+[Windows 构建记录](https://github.com/ricardomlee/sunrise/actions/workflows/desktop-preview.yml)中的 `desktop-preview` 包含未签名 ZIP 和 SHA-256 校验文件。只有推送新的 `vX.Y.Z-preview.N` 标签并通过检查后，工作流才会发布预览版。
+
+[构建与测试](docs/web.md#repeatable-tests) · [延迟测试](docs/web.md#local-web-latency-test) · [打包与发布](docs/signpath.md) · [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)
 
 **[Code signing policy](docs/code-signing.md)** · 已向 [SignPath Foundation](https://signpath.org/) 申请 [SignPath.io](https://signpath.io/) 免费开源签名，正在等待审核。当前公开预览版未签名。

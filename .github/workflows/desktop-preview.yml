@@ -1,18 +1,54 @@
 name: Windows desktop preview
+
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/desktop-preview.yml
+      - Cargo.toml
+      - Cargo.lock
+      - crates/**
+      - drivers/sunrise-vdd/**
+      - scripts/*.ps1
+      - docs/windows-package.md
+      - docs/unsigned-preview.md
+      - docs/code-signing.md
+    # GitHub ignores path filters for tag pushes.
+    tags: ['v*.*.*-preview.*']
 
 permissions:
   contents: read
 
+env:
+  RUSTUP_TOOLCHAIN: 1.95.0-x86_64-pc-windows-msvc
+
 jobs:
-  build:
+  test:
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
     runs-on: windows-2025
-    timeout-minutes: 60
-    env:
-      RUSTUP_TOOLCHAIN: 1.95.0-x86_64-pc-windows-msvc
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test the workspace with desktop features
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust setup failed' }
+          cargo test --workspace --locked --features sunrise-web/desktop-release
+
+  build:
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
+    runs-on: windows-2025
+    timeout-minutes: 60
+    outputs:
+      revision: ${{ steps.source.outputs.commit }}
+      digest: ${{ steps.package.outputs.digest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        id: source
         with:
           persist-credentials: false
       - name: Install the pinned build tools
@@ -20,9 +56,17 @@ jobs:
         run: |
           rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --target wasm32-unknown-unknown
           if ($LASTEXITCODE) { throw 'Rust setup failed' }
-          cargo install wasm-bindgen-cli --version 0.2.121 --locked
-          if ($LASTEXITCODE) { throw 'wasm-bindgen setup failed' }
+          $name = 'wasm-bindgen-0.2.121-x86_64-pc-windows-msvc'
+          $archive = Join-Path $env:RUNNER_TEMP "$name.tar.gz"
+          Invoke-WebRequest "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.121/$name.tar.gz" -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive).Hash -ne '643af23c391340a1069b22a34806c0a0969389ad8fe088160c08d7c53d1b79c4') {
+            throw 'wasm-bindgen archive checksum mismatch'
+          }
+          tar -xzf $archive -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE) { throw 'wasm-bindgen extraction failed' }
+          Join-Path $env:RUNNER_TEMP $name >> $env:GITHUB_PATH
       - name: Build the host, local setup and unsigned display package
+        id: package
         shell: pwsh
         run: |
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -31,6 +75,11 @@ jobs:
           .\scripts\package-web.ps1 -UnsignedPreview -RestoreWdk
           $zip = @(Get-ChildItem -LiteralPath target\packages -Filter '*-unsigned-preview.zip')
           if ($zip.Count -ne 1) { throw 'Expected one preview package' }
+          $digest = (Get-FileHash -LiteralPath $zip[0].FullName).Hash
+          if ((Get-Content -LiteralPath "$($zip[0].FullName).sha256" -Raw).TrimEnd() -cne "$digest  $($zip[0].Name)") {
+            throw 'Preview checksum mismatch'
+          }
+          "digest=$digest" >> $env:GITHUB_OUTPUT
           Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath target\signing-input
       - name: Archive the unsigned build for review
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -51,3 +100,46 @@ jobs:
             target/signing-input/driver/SunriseVdd.inf
             target/signing-input/driver/SunriseVdd.dll
             target/signing-input/driver/SunriseVdd.cat
+
+  publish:
+    needs: [test, build]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-preview
+      - name: Publish the verified unsigned Windows preview
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ needs.build.outputs.revision }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-preview\.[1-9][0-9]*$ ]] || { echo 'Invalid preview tag'; exit 1; }
+          version="${BASH_REMATCH[1]}"
+          files=(Sunrise-"$version"-windows-x64-vdd-*-unsigned-preview.zip)
+          [[ ${#files[@]} == 1 && -f "${files[0]}" ]] || { echo 'Tag must match the packaged host version'; exit 1; }
+          zip="${files[0]}"
+          [[ "$zip" =~ ^Sunrise-[0-9.]+-windows-x64-vdd-([0-9]+\.){3}[0-9]+-unsigned-preview\.zip$ ]]
+          hash=$(sha256sum "$zip" | cut -d' ' -f1)
+          [[ "${hash^^}" == "$DIGEST" && "$(tr -d '\r' < "$zip.sha256")" == "$DIGEST  $zip" ]] || { echo 'Artifact checksum mismatch'; exit 1; }
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha)" == "$REVISION" ]] || { echo 'Tag moved'; exit 1; }
+          src="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$REVISION"
+          cat > notes.md <<EOF
+          **Unsigned Windows x64 preview.** The host, installer and Sunrise virtual display driver are unsigned.
+          The installer will refuse this driver. Keep an existing compatible driver or use a physical display for local development.
+
+          [Setup guide]($src/docs/windows-package.md) · [Code signing policy]($src/docs/code-signing.md)
+
+          SHA-256 for $zip
+
+              $DIGEST
+          EOF
+          gh release create "$tag" "$zip" "$zip.sha256" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --prerelease --latest=false --title "Sunrise $tag · Windows x64 (unsigned)" --notes-file notes.md
