@@ -1,6 +1,6 @@
 # Code signing policy
 
-Sunrise publishes Windows x64 desktop builds from [ricardomlee/sunrise](https://github.com/ricardomlee/sunrise). The project currently has no production signing certificate. The intended free signing provider is [SignPath.io](https://signpath.io/) through [SignPath Foundation](https://signpath.org/). No approval, signature or endorsement by either is claimed.
+Sunrise publishes Windows x64 desktop builds from [ricardomlee/sunrise](https://github.com/ricardomlee/sunrise). The [first public preview](https://github.com/ricardomlee/sunrise/releases/tag/v0.1.0-preview.1) is unsigned. We have applied to [SignPath Foundation](https://signpath.org/) for free code signing through [SignPath.io](https://signpath.io/). Approval and eligibility of the virtual display driver catalog are pending.
 
 ## Release checks
 

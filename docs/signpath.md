@@ -16,7 +16,7 @@ The package script retrieves a checksum-pinned WDK archive when missing, builds 
 
 ## Signing plan
 
-When enrollment is approved, enable the manual build on the default branch. GitHub dispatch requires the workflow to exist on that branch. Use a GitHub-hosted runner and the [SignPath trusted GitHub integration](https://docs.signpath.io/trusted-build-systems/github). Review the source revision and approve every request individually. Do not upload a ZIP built on a personal computer as a trusted CI build.
+The manual build on `main` produces unsigned artifacts. The [first preview](https://github.com/ricardomlee/sunrise/releases/tag/v0.1.0-preview.1) was built locally and verified by GitHub Actions before publication. If enrollment is approved, use a GitHub-hosted runner and the [SignPath trusted GitHub integration](https://docs.signpath.io/trusted-build-systems/github) for signing. Review the source revision and approve every request individually. Do not upload a ZIP built on a personal computer as a trusted CI build.
 
 The workflow separates the public preview from the five signing inputs. The [draft artifact configuration](../signing/desktop.xml) scopes the certificate to the two Windows executables and driver catalog. The INF and DLL remain byte-for-byte identical to the files cataloged by Inf2Cat. The DLL is covered by that catalog. If embedded DLL signing is required, sign it first and rebuild the catalog before submitting it separately. Confirm catalog support with the Foundation before enabling signing.
 

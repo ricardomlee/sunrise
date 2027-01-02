@@ -1,6 +1,6 @@
 # sunrise agent guide
 
-This repository is a Windows-first, Rust 2024, clean-room Moonlight/GameStream host implementation.
+Sunrise is a Windows-first Rust 2024 game streaming host with a Rust/WebAssembly browser player. The main product uses Sunrise VDD, NVENC and WebRTC. The Moonlight/GameStream daemon is a separate compatibility experiment.
 
 Before changing code, read:
 
@@ -23,7 +23,11 @@ Fast confidence path:
 cargo test --workspace
 ```
 
-Agent-friendly full local check:
+The browser host build and playback checks are in [the Web guide](docs/web.md#repeatable-tests).
+
+## Optional GameStream compatibility daemon
+
+Local compatibility check:
 
 ```powershell
 .\scripts\agent-check.ps1

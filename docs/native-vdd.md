@@ -3,7 +3,16 @@
 Sunrise VDD 0.3.0.1 exposes one SDR display with 16 sizes and six refresh
 rates. 1920×1080 at 120 Hz remains the preferred mode and the reference
 for the older fixed-size benchmarks. The [Windows desktop package](windows-package.md)
-includes the signed driver files and a separate offline installer.
+includes the driver files and a separate offline installer. The public
+[v0.1.0-preview.1](https://github.com/ricardomlee/sunrise/releases/tag/v0.1.0-preview.1)
+is unsigned. Setup will only stage a driver with a trusted catalog.
+
+The [VDD INF](../drivers/sunrise-vdd/SunriseVdd.inf) and
+[installer](../scripts/Install-SunriseVdd.ps1) require Windows 11 22H2
+or later on x64 (build 22621+). This minimum applies to the virtual
+display host. A [local preview on an existing display](../README.en.md#try-it-without-a-virtual-display)
+does not install the VDD.
+
 The following media-engine commands run without a network listener.
 The [Web host](#stream-the-sunrise-display) can also consume the driver's
 live H.264 output.
